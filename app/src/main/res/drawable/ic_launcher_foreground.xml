@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A white folder with rustyfiles' bolt ("never waits on the disk"), inside the adaptive icon's safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M33,38 C33,35.8 34.8,34 37,34 L47,34 C48.2,34 49.3,34.5 50.1,35.4 L53,38.6 L71,38.6 C73.2,38.6 75,40.4 75,42.6 L75,70 C75,72.2 73.2,74 71,74 L37,74 C34.8,74 33,72.2 33,70 Z" />
+    <path android:fillColor="#FFFF6A1A"
+        android:pathData="M56.5,44 L46,59 L53,59 L50.5,69 L62,53.5 L55,53.5 Z" />
+</vector>

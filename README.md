@@ -1,1 +1,73 @@
-# Files-Rusty-V-android
+# rustyfiles for Android
+
+An Android port of [rustyfiles](https://github.com/gelenmedya/rustyfiles), built for **Android 17 (API 37)**.
+The UI is written fresh in Jetpack Compose with an iOS-style look. The archive engine and the
+**Ferry** nearby-transfer feature (the AirDrop-like sending) reuse upstream's own Rust crates
+(`rf-archive`, `rf-nearby`), so an Android phone can send to and receive from rustyfiles on
+Windows, macOS and Linux.
+
+| Files | Ferry | Offer |
+| --- | --- | --- |
+| ![](docs/screenshots/03-folder-list.png) | ![](docs/screenshots/05-ferry.png) | ![](docs/screenshots/06-ferry-offer.png) |
+| ![](docs/screenshots/04-folder-grid-dark.png) | ![](docs/screenshots/07-settings.png) | ![](docs/screenshots/08-tablet.png) |
+
+## Features
+
+- **File manager**: internal storage and SD cards, list/grid, natural sort, hidden files,
+  search, recents, favorites, copy/move/rename/delete with progress and cancel, new
+  folder/file, Quick Look preview (images, video thumbnails, text), share, open with.
+- **Archives** (Rust, `rf-archive`): browse zip, 7z, rar, tar, tar.gz/xz/zst/bz2 and more
+  like folders; extract all or selected items, smart extract (no doubled folder),
+  password-protected archives; compress to zip, 7z, tar.zst, tar, tar.gz with optional password.
+- **Ferry** (Rust, `rf-nearby`): devices on the same Wi-Fi find each other over mDNS
+  (`_rustyfiles._udp`), send over QUIC with mutual TLS 1.3 and BLAKE3 checks, six-digit
+  pairing, visibility Off / Paired only / Everyone, auto-accept from paired devices,
+  send to an address when mDNS is blocked, link speed test. Incoming files go to
+  `Download/Ferry`. "Share → rustyfiles" from any app sends with Ferry.
+- **Android 17**: targetSdk 37, edge-to-edge, predictive back, local network permission
+  (`ACCESS_LOCAL_NETWORK`), connected-device foreground service while Ferry runs,
+  16 KB page-aligned native libraries, adaptive layout (sidebar + two panes on tablets
+  and foldables).
+
+## Requirements
+
+- Android 11 (API 30) or newer; designed and tested against API 37.
+- "All files access" (`MANAGE_EXTERNAL_STORAGE`) — the app asks on first run.
+- For Ferry: notifications and, on Android 17, the "nearby devices on local network" permission.
+
+## Building
+
+Tools: JDK 17+, Android SDK with platform `android-37.2` and NDK `30.0.16248370`,
+Rust (stable) with the Android targets, and `cargo-ndk`.
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cargo install cargo-ndk
+echo "sdk.dir=$ANDROID_HOME" > local.properties
+./gradlew assembleRelease       # app/build/outputs/apk/release/app-release.apk
+```
+
+Gradle builds the Rust library (`rust/`) through `cargo ndk` before compiling the app.
+Release builds are signed with the key given by `RUSTY_KEYSTORE`, `RUSTY_KEYSTORE_PASSWORD`,
+`RUSTY_KEY_ALIAS` and `RUSTY_KEY_PASSWORD`; without them the debug key is used.
+
+Tests:
+
+```sh
+(cd rust && cargo test)          # archive engine + a real Ferry transfer over loopback
+./gradlew testDebugUnitTest      # data layer + Robolectric screenshots (app/build/outputs/roborazzi)
+```
+
+## Layout
+
+- `rust/` — `rf-android`, a JNI bridge over upstream `rf-archive` and `rf-nearby`
+  (pinned to a fixed upstream commit).
+- `app/src/main/java/com/rustyfiles/android/`
+  - `core/` — Kotlin side of the JNI bridge
+  - `data/` — file system, archives, operations, settings
+  - `ferry/` — Ferry manager and foreground service
+  - `ui/` — Compose screens and the iOS-style components
+
+## License
+
+MIT, same as upstream. rustyfiles is © Özer Güzel (gelenmedya); see [LICENSE](LICENSE).

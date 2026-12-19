@@ -1,0 +1,492 @@
+package com.rustyfiles.android.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.rustyfiles.android.ui.theme.Ios
+import com.rustyfiles.android.ui.theme.IosType
+
+/** iOS rows darken while pressed instead of showing a ripple. */
+@Composable
+fun Modifier.iosPress(onClick: () -> Unit, onLongClick: (() -> Unit)? = null, enabled: Boolean = true): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val haptic = LocalHapticFeedback.current
+    val c = Ios.colors
+    return this
+        .background(if (pressed) c.fill else Color.Transparent)
+        .combinedClickable(
+            interactionSource = source,
+            indication = null,
+            enabled = enabled,
+            onClick = onClick,
+            onLongClick = onLongClick?.let { { haptic.performHapticFeedback(HapticFeedbackType.LongPress); it() } },
+        )
+}
+
+/** Buttons and icons dim while pressed. */
+@Composable
+fun Modifier.iosTap(onClick: () -> Unit, enabled: Boolean = true): Modifier {
+    val source = remember { MutableInteractionSource() }
+    val pressed by source.collectIsPressedAsState()
+    val alpha by animateFloatAsState(if (!enabled) 0.35f else if (pressed) 0.35f else 1f, tween(if (pressed) 0 else 200), label = "tap")
+    return this
+        .clickable(interactionSource = source, indication = null, enabled = enabled, onClick = onClick)
+        .alpha(alpha)
+}
+
+
+/** A navigation bar's text button ("Edit", "Done", "Select"). */
+@Composable
+fun BarButton(text: String, bold: Boolean = false, enabled: Boolean = true, color: Color = Ios.colors.tint, onClick: () -> Unit) {
+    Text(
+        text,
+        style = IosType.body.copy(fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal),
+        color = color,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp).iosTap(onClick, enabled),
+    )
+}
+
+@Composable
+fun BarIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Ios.colors.tint, onClick: () -> Unit) {
+    Box(Modifier.size(44.dp).iosTap(onClick, enabled), contentAlignment = Alignment.Center) {
+        Icon(icon, description, tint = tint, modifier = Modifier.size(24.dp))
+    }
+}
+
+@Composable
+fun BackButton(label: String, onClick: () -> Unit) {
+    Row(Modifier.heightIn(min = 44.dp).iosTap(onClick).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(Icons.Rounded.ChevronLeft, "Back", tint = Ios.colors.tint, modifier = Modifier.size(32.dp).offset(x = (-6).dp))
+        Text(label, style = IosType.body, color = Ios.colors.tint, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.offset(x = (-8).dp).widthIn(max = 140.dp))
+    }
+}
+
+
+/**
+ * The translucent top bar of a page. The small centered title fades in once the large title has scrolled away (`collapsed`).
+ */
+@Composable
+fun NavBar(
+    title: String,
+    collapsed: Boolean,
+    leading: @Composable RowScope.() -> Unit = {},
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
+    val c = Ios.colors
+    val titleAlpha by animateFloatAsState(if (collapsed) 1f else 0f, tween(180), label = "title")
+    Column(Modifier.fillMaxWidth().background(if (collapsed) c.bar else c.background).windowInsetsPadding(WindowInsets.statusBars)) {
+        Box(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 8.dp)) {
+            Row(Modifier.align(Alignment.CenterStart), verticalAlignment = Alignment.CenterVertically, content = leading)
+            Text(
+                title,
+                style = IosType.headline,
+                color = c.label,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 96.dp).alpha(titleAlpha),
+            )
+            Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, content = trailing)
+        }
+        if (collapsed) HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+    }
+}
+
+
+@Composable
+fun LargeTitle(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text,
+        style = IosType.largeTitle,
+        color = Ios.colors.label,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier.padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 8.dp),
+    )
+}
+
+/** The rounded gray search field of iOS. */
+@Composable
+fun SearchField(value: String, onChange: (String) -> Unit, placeholder: String = "Search", modifier: Modifier = Modifier, onSubmit: () -> Unit = {}) {
+    val c = Ios.colors
+    Row(
+        modifier.fillMaxWidth().height(36.dp).clip(RoundedCornerShape(10.dp)).background(c.fill).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(Icons.Rounded.Search, null, tint = c.secondaryLabel, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(6.dp))
+        Box(Modifier.weight(1f)) {
+            if (value.isEmpty()) Text(placeholder, style = IosType.body, color = c.secondaryLabel, maxLines = 1)
+            BasicTextField(
+                value = value,
+                onValueChange = onChange,
+                singleLine = true,
+                textStyle = IosType.body.copy(color = c.label),
+                cursorBrush = SolidColor(c.tint),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (value.isNotEmpty()) {
+            Icon(Icons.Rounded.Cancel, "Clear", tint = c.tertiaryLabel, modifier = Modifier.size(18.dp).iosTap({ onChange("") }))
+        }
+    }
+}
+
+/** A grouped, inset section: optional header and footer around rounded rows. */
+@Composable
+fun Section(
+    header: String? = null,
+    footer: String? = null,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    val c = Ios.colors
+    Column(modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+        if (header != null) {
+            Text(header.uppercase(), style = IosType.footnote, color = c.secondaryLabel, modifier = Modifier.padding(start = 16.dp, bottom = 6.dp, top = 8.dp))
+        }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.card)) { content() }
+        if (footer != null) {
+            Text(footer, style = IosType.footnote, color = c.secondaryLabel, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
+        }
+        Spacer(Modifier.height(20.dp))
+    }
+}
+
+/** A colored rounded-square icon, as in iOS Settings. */
+@Composable
+fun SettingsIcon(icon: ImageVector, color: Color) {
+    Box(Modifier.size(29.dp).clip(RoundedCornerShape(7.dp)).background(color), contentAlignment = Alignment.Center) {
+        Icon(icon, null, tint = Color.White, modifier = Modifier.size(19.dp))
+    }
+}
+
+/** One row of a [Section]. `divider`: draw the hairline under it (off for the last row). */
+@Composable
+fun Cell(
+    title: String,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
+    value: String? = null,
+    icon: (@Composable () -> Unit)? = null,
+    titleColor: Color = Ios.colors.label,
+    chevron: Boolean = false,
+    divider: Boolean = true,
+    onClick: (() -> Unit)? = null,
+    trailing: (@Composable () -> Unit)? = null,
+) {
+    val c = Ios.colors
+    Column(if (onClick != null) modifier.iosPress(onClick) else modifier) {
+        Row(Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null) {
+                icon()
+                Spacer(Modifier.width(14.dp))
+            }
+            Column(Modifier.weight(1f)) {
+                Text(title, style = IosType.body, color = titleColor, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (subtitle != null) Text(subtitle, style = IosType.footnote, color = c.secondaryLabel, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (value != null) Text(value, style = IosType.body, color = c.secondaryLabel, maxLines = 1, modifier = Modifier.padding(start = 8.dp))
+            trailing?.invoke()
+            if (chevron) Icon(Icons.Rounded.ChevronRight, null, tint = c.tertiaryLabel, modifier = Modifier.size(22.dp).padding(start = 2.dp))
+        }
+        if (divider) HorizontalDivider(thickness = 0.5.dp, color = c.separator, modifier = Modifier.padding(start = if (icon != null) 59.dp else 16.dp))
+    }
+}
+
+/** The iOS toggle: green track, white knob with a shadow, springy. */
+@Composable
+fun IosSwitch(checked: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = true) {
+    val c = Ios.colors
+    val haptic = LocalHapticFeedback.current
+    val x by animateDpAsState(if (checked) 20.dp else 0.dp, spring(dampingRatio = 0.7f, stiffness = Spring.StiffnessMediumLow), label = "knob")
+    val track by androidx.compose.animation.animateColorAsState(if (checked) c.green else c.fill, tween(200), label = "track")
+    Box(
+        Modifier.size(51.dp, 31.dp).clip(CircleShape).background(track)
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null, enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onChange(!checked)
+            }
+            .padding(2.dp),
+    ) {
+        Box(Modifier.offset(x = x).size(27.dp).shadow(3.dp, CircleShape).clip(CircleShape).background(Color.White))
+    }
+}
+
+/** The segmented control: a sliding white thumb on a gray track. */
+@Composable
+fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
+    val c = Ios.colors
+    BoxWithConstraints(modifier.fillMaxWidth().height(32.dp).clip(RoundedCornerShape(9.dp)).background(c.fill).padding(2.dp)) {
+        val w = maxWidth / options.size
+        val x by animateDpAsState(w * selected, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow), label = "seg")
+        Box(Modifier.offset(x = x).width(w).fillMaxHeight().shadow(2.dp, RoundedCornerShape(7.dp)).clip(RoundedCornerShape(7.dp)).background(if (c.dark) Color(0xFF636366) else Color.White))
+        Row(Modifier.fillMaxSize()) {
+            options.forEachIndexed { i, o ->
+                Box(
+                    Modifier.weight(1f).fillMaxHeight().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(o, style = IosType.footnote.copy(fontWeight = if (i == selected) FontWeight.SemiBold else FontWeight.Medium), color = c.label, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+
+data class TabItem(val key: String, val label: String, val icon: ImageVector, val badge: Int = 0)
+
+/** The bottom tab bar: icons over small labels, the selected one tinted. */
+@Composable
+fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit) {
+    val c = Ios.colors
+    Column(Modifier.fillMaxWidth().background(c.bar)) {
+        HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).height(50.dp)) {
+            for (t in items) {
+                val sel = t.key == selected
+                Column(
+                    Modifier.weight(1f).fillMaxHeight().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(t.key) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Box {
+                        Icon(t.icon, t.label, tint = if (sel) c.tint else c.gray, modifier = Modifier.size(26.dp))
+                        if (t.badge > 0) {
+                            Box(Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-4).dp).size(18.dp).clip(CircleShape).background(c.red), contentAlignment = Alignment.Center) {
+                                Text("${t.badge}", style = IosType.caption2.copy(fontWeight = FontWeight.Bold), color = Color.White)
+                            }
+                        }
+                    }
+                    Text(t.label, style = IosType.caption2.copy(fontWeight = FontWeight.Medium), color = if (sel) c.tint else c.gray)
+                }
+            }
+        }
+    }
+}
+
+data class SheetAction(val label: String, val icon: ImageVector? = null, val destructive: Boolean = false, val onClick: () -> Unit)
+
+/** The iOS action sheet: a floating rounded group of actions over a separate Cancel. */
+@Composable
+fun ActionSheet(visible: Boolean, title: String?, message: String? = null, actions: List<SheetAction>, onDismiss: () -> Unit) {
+    if (!visible) return
+    val c = Ios.colors
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onDismiss() }, contentAlignment = Alignment.BottomCenter) {
+            AnimatedVisibility(shown, enter = slideInVertically(spring(dampingRatio = 0.86f, stiffness = 500f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
+                Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(8.dp)) {
+                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.elevated)) {
+                        if (title != null || message != null) {
+                            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                if (title != null) Text(title, style = IosType.footnote.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (message != null) Text(message, style = IosType.footnote, color = c.secondaryLabel, textAlign = TextAlign.Center)
+                            }
+                            HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+                        }
+                        actions.forEachIndexed { i, a ->
+                            Row(
+                                Modifier.fillMaxWidth().height(56.dp).iosPress({ onDismiss(); a.onClick() }).padding(horizontal = 20.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Text(a.label, style = IosType.title3.copy(fontWeight = FontWeight.Normal), color = if (a.destructive) c.red else c.tint, modifier = Modifier.weight(1f), textAlign = if (a.icon != null) TextAlign.Start else TextAlign.Center)
+                                if (a.icon != null) Icon(a.icon, null, tint = if (a.destructive) c.red else c.tint, modifier = Modifier.size(22.dp))
+                            }
+                            if (i < actions.lastIndex) HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Box(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(14.dp)).background(c.elevated).iosPress(onDismiss), contentAlignment = Alignment.Center) {
+                        Text("Cancel", style = IosType.title3, color = c.tint)
+                    }
+                }
+            }
+        }
+    }
+}
+
+data class AlertButton(val label: String, val bold: Boolean = false, val destructive: Boolean = false, val onClick: () -> Unit)
+
+/** The iOS alert: centered, title and message, an optional text field, buttons divided by hairlines. */
+@Composable
+fun IosAlert(
+    title: String,
+    message: String? = null,
+    field: String? = null,
+    onFieldChange: (String) -> Unit = {},
+    fieldPlaceholder: String = "",
+    password: Boolean = false,
+    buttons: List<AlertButton>,
+    onDismiss: () -> Unit,
+) {
+    val c = Ios.colors
+    val focus = remember { FocusRequester() }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(Modifier.width(280.dp).clip(RoundedCornerShape(14.dp)).background(c.elevated)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(title, style = IosType.headline, color = c.label, textAlign = TextAlign.Center)
+                if (message != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(message, style = IosType.footnote, color = c.label, textAlign = TextAlign.Center)
+                }
+                if (field != null) {
+                    Spacer(Modifier.height(14.dp))
+                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(c.card).padding(horizontal = 8.dp, vertical = 7.dp)) {
+                        if (field.isEmpty()) Text(fieldPlaceholder, style = IosType.subhead, color = c.tertiaryLabel)
+                        BasicTextField(
+                            value = field,
+                            onValueChange = onFieldChange,
+                            singleLine = true,
+                            textStyle = IosType.subhead.copy(color = c.label),
+                            cursorBrush = SolidColor(c.tint),
+                            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { buttons.lastOrNull()?.let { onDismiss(); it.onClick() } }),
+                            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                        )
+                    }
+                    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+                }
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+            if (buttons.size == 2) {
+                Row(Modifier.fillMaxWidth().height(44.dp)) {
+                    buttons.forEachIndexed { i, b ->
+                        AlertButtonView(b, Modifier.weight(1f), onDismiss)
+                        if (i == 0) Box(Modifier.width(0.5.dp).fillMaxHeight().background(c.separator))
+                    }
+                }
+            } else {
+                buttons.forEachIndexed { i, b ->
+                    AlertButtonView(b, Modifier.fillMaxWidth(), onDismiss)
+                    if (i < buttons.lastIndex) HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlertButtonView(b: AlertButton, modifier: Modifier, onDismiss: () -> Unit) {
+    val c = Ios.colors
+    Box(modifier.height(44.dp).iosPress({ onDismiss(); b.onClick() }), contentAlignment = Alignment.Center) {
+        Text(b.label, style = IosType.body.copy(fontWeight = if (b.bold) FontWeight.SemiBold else FontWeight.Normal), color = if (b.destructive) c.red else c.tint)
+    }
+}
+
+/** A capsule button (filled tint), as iOS uses for prominent actions. */
+@Composable
+fun PillButton(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, filled: Boolean = true, color: Color = Ios.colors.tint, enabled: Boolean = true, onClick: () -> Unit) {
+    Row(
+        modifier.height(50.dp).clip(RoundedCornerShape(14.dp)).background(if (filled) color else color.copy(alpha = 0.15f)).iosTap(onClick, enabled).padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center,
+    ) {
+        if (icon != null) {
+            Icon(icon, null, tint = if (filled) Color.White else color, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(text, style = IosType.headline, color = if (filled) Color.White else color)
+    }
+}
+
+/** A banner that slides down from the top (notices, errors). */
+@Composable
+fun Banner(text: String?, isError: Boolean, action: String? = null, onAction: () -> Unit = {}) {
+    val c = Ios.colors
+    AnimatedVisibility(text != null, enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
+        Row(
+            Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth()
+                .shadow(12.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)).background(c.elevated).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(if (isError) c.red else c.green))
+            Spacer(Modifier.width(10.dp))
+            Text(text ?: "", style = IosType.subhead, color = c.label, modifier = Modifier.weight(1f), maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (action != null) Text(action, style = IosType.subhead.copy(fontWeight = FontWeight.SemiBold), color = c.tint, modifier = Modifier.padding(start = 10.dp).iosTap(onAction))
+        }
+    }
+}
+
+val PagePadding = PaddingValues(bottom = 24.dp)
