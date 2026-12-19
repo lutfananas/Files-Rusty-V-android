@@ -51,6 +51,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -110,35 +111,43 @@ fun Modifier.iosTap(onClick: () -> Unit, enabled: Boolean = true): Modifier {
 }
 
 
-/** A navigation bar's text button ("Edit", "Done", "Select"). */
+/** A navigation bar's text button ("Edit", "Done", "Select"): a glass capsule of its own, or part of the bar's glass group. */
 @Composable
 fun BarButton(text: String, bold: Boolean = false, enabled: Boolean = true, color: Color = Ios.colors.tint, onClick: () -> Unit) {
-    Text(
-        text,
-        style = IosType.body.copy(fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Normal),
-        color = color,
-        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp).iosTap(onClick, enabled),
-    )
-}
-
-@Composable
-fun BarIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Ios.colors.tint, onClick: () -> Unit) {
-    Box(Modifier.size(44.dp).iosTap(onClick, enabled), contentAlignment = Alignment.Center) {
-        Icon(icon, description, tint = tint, modifier = Modifier.size(24.dp))
+    val grouped = LocalGlassGroup.current
+    Box(
+        (if (grouped) Modifier else Modifier.glass(CircleShape)).heightIn(min = 40.dp).iosTap(onClick, enabled).padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            style = IosType.body.copy(fontWeight = if (bold) FontWeight.SemiBold else FontWeight.Medium),
+            color = if (enabled) color else Ios.colors.tertiaryLabel,
+            modifier = Modifier.padding(vertical = 9.dp),
+        )
     }
 }
 
+@Composable
+fun BarIcon(icon: ImageVector, description: String, enabled: Boolean = true, tint: Color = Ios.colors.label, onClick: () -> Unit) {
+    val grouped = LocalGlassGroup.current
+    Box((if (grouped) Modifier else Modifier.glass(CircleShape)).size(40.dp).iosTap(onClick, enabled), contentAlignment = Alignment.Center) {
+        Icon(icon, description, tint = if (enabled) tint else Ios.colors.tertiaryLabel, modifier = Modifier.size(22.dp))
+    }
+}
+
+/** iOS 26 back: a chevron in a glass circle (the parent's name is read out, not shown). */
 @Composable
 fun BackButton(label: String, onClick: () -> Unit) {
-    Row(Modifier.heightIn(min = 44.dp).iosTap(onClick).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Rounded.ChevronLeft, "Back", tint = Ios.colors.tint, modifier = Modifier.size(32.dp).offset(x = (-6).dp))
-        Text(label, style = IosType.body, color = Ios.colors.tint, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.offset(x = (-8).dp).widthIn(max = 140.dp))
+    val grouped = LocalGlassGroup.current
+    Box((if (grouped) Modifier else Modifier.glass(CircleShape)).size(40.dp).iosTap(onClick), contentAlignment = Alignment.Center) {
+        Icon(Icons.Rounded.ChevronLeft, "Back to $label", tint = Ios.colors.label, modifier = Modifier.size(30.dp))
     }
 }
 
-
 /**
- * The translucent top bar of a page. The small centered title fades in once the large title has scrolled away (`collapsed`).
+ * The top bar of a page, iOS 26 style: no bar of its own, its buttons float in glass capsules (leading and trailing, each one
+ * group). The small centered title fades in once the large title has scrolled away (`collapsed`).
  */
 @Composable
 fun NavBar(
@@ -149,9 +158,11 @@ fun NavBar(
 ) {
     val c = Ios.colors
     val titleAlpha by animateFloatAsState(if (collapsed) 1f else 0f, tween(180), label = "title")
-    Column(Modifier.fillMaxWidth().background(if (collapsed) c.bar else c.background).windowInsetsPadding(WindowInsets.statusBars)) {
-        Box(Modifier.fillMaxWidth().height(44.dp).padding(horizontal = 8.dp)) {
-            Row(Modifier.align(Alignment.CenterStart), verticalAlignment = Alignment.CenterVertically, content = leading)
+    Column(Modifier.fillMaxWidth().background(c.background).windowInsetsPadding(WindowInsets.statusBars)) {
+        Box(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 12.dp)) {
+            CompositionLocalProvider(LocalGlassGroup provides true) {
+                Row(Modifier.align(Alignment.CenterStart).glass(CircleShape), verticalAlignment = Alignment.CenterVertically, content = leading)
+            }
             Text(
                 title,
                 style = IosType.headline,
@@ -159,11 +170,12 @@ fun NavBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.align(Alignment.Center).padding(horizontal = 96.dp).alpha(titleAlpha),
+                modifier = Modifier.align(Alignment.Center).padding(horizontal = 104.dp).alpha(titleAlpha),
             )
-            Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically, content = trailing)
+            CompositionLocalProvider(LocalGlassGroup provides true) {
+                Row(Modifier.align(Alignment.CenterEnd).glass(CircleShape), verticalAlignment = Alignment.CenterVertically, content = trailing)
+            }
         }
-        if (collapsed) HorizontalDivider(thickness = 0.5.dp, color = c.separator)
     }
 }
 
@@ -180,12 +192,12 @@ fun LargeTitle(text: String, modifier: Modifier = Modifier) {
     )
 }
 
-/** The rounded gray search field of iOS. */
+/** The search field of iOS 26: a glass capsule. */
 @Composable
 fun SearchField(value: String, onChange: (String) -> Unit, placeholder: String = "Search", modifier: Modifier = Modifier, onSubmit: () -> Unit = {}) {
     val c = Ios.colors
     Row(
-        modifier.fillMaxWidth().height(36.dp).clip(RoundedCornerShape(10.dp)).background(c.fill).padding(horizontal = 8.dp),
+        modifier.fillMaxWidth().height(42.dp).glass(CircleShape).padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(Icons.Rounded.Search, null, tint = c.secondaryLabel, modifier = Modifier.size(20.dp))
@@ -220,9 +232,9 @@ fun Section(
     val c = Ios.colors
     Column(modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         if (header != null) {
-            Text(header.uppercase(), style = IosType.footnote, color = c.secondaryLabel, modifier = Modifier.padding(start = 16.dp, bottom = 6.dp, top = 8.dp))
+            Text(header, style = IosType.subhead.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel, modifier = Modifier.padding(start = 20.dp, bottom = 6.dp, top = 8.dp))
         }
-        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(c.card)) { content() }
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(26.dp)).background(c.card)) { content() }
         if (footer != null) {
             Text(footer, style = IosType.footnote, color = c.secondaryLabel, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp))
         }
@@ -286,18 +298,22 @@ fun IosSwitch(checked: Boolean, onChange: (Boolean) -> Unit, enabled: Boolean = 
             }
             .padding(2.dp),
     ) {
-        Box(Modifier.offset(x = x).size(27.dp).shadow(3.dp, CircleShape).clip(CircleShape).background(Color.White))
+        Box(Modifier.offset(x = x).size(27.dp).shadow(3.dp, CircleShape).glass(CircleShape, tint = Color.White))
     }
 }
 
-/** The segmented control: a sliding white thumb on a gray track. */
+/** The segmented control of iOS 26: a capsule track with a glass thumb that slides. */
 @Composable
 fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
     val c = Ios.colors
-    BoxWithConstraints(modifier.fillMaxWidth().height(32.dp).clip(RoundedCornerShape(9.dp)).background(c.fill).padding(2.dp)) {
+    BoxWithConstraints(modifier.fillMaxWidth().height(36.dp).clip(CircleShape).background(c.fill).padding(3.dp)) {
         val w = maxWidth / options.size
-        val x by animateDpAsState(w * selected, spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow), label = "seg")
-        Box(Modifier.offset(x = x).width(w).fillMaxHeight().shadow(2.dp, RoundedCornerShape(7.dp)).clip(RoundedCornerShape(7.dp)).background(if (c.dark) Color(0xFF636366) else Color.White))
+        val x by animateDpAsState(w * selected, spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow), label = "seg")
+        Box(
+            Modifier.offset(x = x).width(w).fillMaxHeight()
+                .shadow(3.dp, CircleShape, ambientColor = Color.Black.copy(alpha = 0.2f), spotColor = Color.Black.copy(alpha = 0.2f))
+                .glass(CircleShape, tint = if (c.dark) Color(0xFF636366) else Color.White),
+        )
         Row(Modifier.fillMaxSize()) {
             options.forEachIndexed { i, o ->
                 Box(
@@ -314,29 +330,43 @@ fun Segmented(options: List<String>, selected: Int, onSelect: (Int) -> Unit, mod
 
 data class TabItem(val key: String, val label: String, val icon: ImageVector, val badge: Int = 0)
 
-/** The bottom tab bar: icons over small labels, the selected one tinted. */
+/** Room the floating tab bar takes at the bottom of the screen (without the system navigation bar). */
+val TabBarSpace = 86.dp
+
+/**
+ * The iOS 26 tab bar: a capsule of liquid glass floating over the content, which scrolls on beneath it. The selected tab sits in a
+ * lighter pill that slides between tabs.
+ */
 @Composable
-fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit) {
+fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit, modifier: Modifier = Modifier) {
     val c = Ios.colors
-    Column(Modifier.fillMaxWidth().background(c.bar)) {
-        HorizontalDivider(thickness = 0.5.dp, color = c.separator)
-        Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).height(50.dp)) {
-            for (t in items) {
-                val sel = t.key == selected
-                Column(
-                    Modifier.weight(1f).fillMaxHeight().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(t.key) },
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                ) {
-                    Box {
-                        Icon(t.icon, t.label, tint = if (sel) c.tint else c.gray, modifier = Modifier.size(26.dp))
-                        if (t.badge > 0) {
-                            Box(Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-4).dp).size(18.dp).clip(CircleShape).background(c.red), contentAlignment = Alignment.Center) {
-                                Text("${t.badge}", style = IosType.caption2.copy(fontWeight = FontWeight.Bold), color = Color.White)
+    val index = items.indexOfFirst { it.key == selected }.coerceAtLeast(0)
+    Box(
+        modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(start = 20.dp, end = 20.dp, bottom = 10.dp)
+            .widthIn(max = 520.dp).fillMaxWidth().height(64.dp).liquidGlass(CircleShape),
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize().padding(4.dp)) {
+            val w = maxWidth / items.size
+            val x by animateDpAsState(w * index, spring(dampingRatio = 0.72f, stiffness = 420f), label = "tab")
+            Box(Modifier.offset(x = x).width(w).fillMaxHeight().clip(CircleShape).background(if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.07f)))
+            Row(Modifier.fillMaxSize()) {
+                for (t in items) {
+                    val sel = t.key == selected
+                    Column(
+                        Modifier.weight(1f).fillMaxHeight().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(t.key) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Box {
+                            Icon(t.icon, t.label, tint = if (sel) c.tint else c.label, modifier = Modifier.size(25.dp))
+                            if (t.badge > 0) {
+                                Box(Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-4).dp).size(18.dp).clip(CircleShape).background(c.red), contentAlignment = Alignment.Center) {
+                                    Text("${t.badge}", style = IosType.caption2.copy(fontWeight = FontWeight.Bold), color = Color.White)
+                                }
                             }
                         }
+                        Text(t.label, style = IosType.caption2.copy(fontWeight = FontWeight.SemiBold), color = if (sel) c.tint else c.label)
                     }
-                    Text(t.label, style = IosType.caption2.copy(fontWeight = FontWeight.Medium), color = if (sel) c.tint else c.gray)
                 }
             }
         }
@@ -353,10 +383,11 @@ fun ActionSheet(visible: Boolean, title: String?, message: String? = null, actio
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val fill = c.dialogFill(dialogGlass())
         Box(Modifier.fillMaxSize().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onDismiss() }, contentAlignment = Alignment.BottomCenter) {
             AnimatedVisibility(shown, enter = slideInVertically(spring(dampingRatio = 0.86f, stiffness = 500f)) { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
-                Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(8.dp)) {
-                    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.elevated)) {
+                Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).padding(10.dp)) {
+                    Column(Modifier.fillMaxWidth().glass(RoundedCornerShape(30.dp), tint = fill, elevated = true).clip(RoundedCornerShape(30.dp))) {
                         if (title != null || message != null) {
                             Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 if (title != null) Text(title, style = IosType.footnote.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -377,7 +408,7 @@ fun ActionSheet(visible: Boolean, title: String?, message: String? = null, actio
                         }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Box(Modifier.fillMaxWidth().height(56.dp).clip(RoundedCornerShape(14.dp)).background(c.elevated).iosPress(onDismiss), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxWidth().height(58.dp).glass(CircleShape, tint = fill, elevated = true).clip(CircleShape).iosPress(onDismiss), contentAlignment = Alignment.Center) {
                         Text("Cancel", style = IosType.title3, color = c.tint)
                     }
                 }
@@ -403,8 +434,9 @@ fun IosAlert(
     val c = Ios.colors
     val focus = remember { FocusRequester() }
     Dialog(onDismissRequest = onDismiss) {
-        Column(Modifier.width(280.dp).clip(RoundedCornerShape(14.dp)).background(c.elevated)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        val fill = c.dialogFill(dialogGlass())
+        Column(Modifier.width(300.dp).glass(RoundedCornerShape(34.dp), tint = fill, elevated = true).padding(bottom = 14.dp)) {
+            Column(Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 22.dp, bottom = 16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(title, style = IosType.headline, color = c.label, textAlign = TextAlign.Center)
                 if (message != null) {
                     Spacer(Modifier.height(4.dp))
@@ -412,7 +444,7 @@ fun IosAlert(
                 }
                 if (field != null) {
                     Spacer(Modifier.height(14.dp))
-                    Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(c.card).padding(horizontal = 8.dp, vertical = 7.dp)) {
+                    Box(Modifier.fillMaxWidth().clip(CircleShape).background(c.fill).padding(horizontal = 14.dp, vertical = 10.dp)) {
                         if (field.isEmpty()) Text(fieldPlaceholder, style = IosType.subhead, color = c.tertiaryLabel)
                         BasicTextField(
                             value = field,
@@ -429,18 +461,13 @@ fun IosAlert(
                     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
                 }
             }
-            HorizontalDivider(thickness = 0.5.dp, color = c.separator)
             if (buttons.size == 2) {
-                Row(Modifier.fillMaxWidth().height(44.dp)) {
-                    buttons.forEachIndexed { i, b ->
-                        AlertButtonView(b, Modifier.weight(1f), onDismiss)
-                        if (i == 0) Box(Modifier.width(0.5.dp).fillMaxHeight().background(c.separator))
-                    }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    buttons.forEach { b -> AlertButtonView(b, Modifier.weight(1f), onDismiss) }
                 }
             } else {
-                buttons.forEachIndexed { i, b ->
-                    AlertButtonView(b, Modifier.fillMaxWidth(), onDismiss)
-                    if (i < buttons.lastIndex) HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    buttons.forEach { b -> AlertButtonView(b, Modifier.fillMaxWidth(), onDismiss) }
                 }
             }
         }
@@ -450,16 +477,24 @@ fun IosAlert(
 @Composable
 private fun AlertButtonView(b: AlertButton, modifier: Modifier, onDismiss: () -> Unit) {
     val c = Ios.colors
-    Box(modifier.height(44.dp).iosPress({ onDismiss(); b.onClick() }), contentAlignment = Alignment.Center) {
-        Text(b.label, style = IosType.body.copy(fontWeight = if (b.bold) FontWeight.SemiBold else FontWeight.Normal), color = if (b.destructive) c.red else c.tint)
+    // iOS 26: capsules; the preferred action is the tinted one
+    val prominent = b.bold && !b.destructive
+    Box(
+        modifier.height(48.dp).glass(CircleShape, tint = if (prominent) c.tint else c.fill).clip(CircleShape).iosPress({ onDismiss(); b.onClick() }),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            b.label, style = IosType.body.copy(fontWeight = if (b.bold) FontWeight.SemiBold else FontWeight.Medium),
+            color = when { prominent -> Color.White; b.destructive -> c.red; else -> c.label }, maxLines = 1,
+        )
     }
 }
 
-/** A capsule button (filled tint), as iOS uses for prominent actions. */
+/** A glass capsule button: tinted ("glass prominent") or clear, as iOS 26 uses for actions. */
 @Composable
 fun PillButton(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, filled: Boolean = true, color: Color = Ios.colors.tint, enabled: Boolean = true, onClick: () -> Unit) {
     Row(
-        modifier.height(50.dp).clip(RoundedCornerShape(14.dp)).background(if (filled) color else color.copy(alpha = 0.15f)).iosTap(onClick, enabled).padding(horizontal = 20.dp),
+        modifier.height(52.dp).glass(CircleShape, tint = if (filled) color else color.copy(alpha = 0.14f)).clip(CircleShape).iosTap(onClick, enabled).padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
@@ -478,7 +513,7 @@ fun Banner(text: String?, isError: Boolean, action: String? = null, onAction: ()
     AnimatedVisibility(text != null, enter = slideInVertically { -it } + fadeIn(), exit = slideOutVertically { -it } + fadeOut()) {
         Row(
             Modifier.windowInsetsPadding(WindowInsets.statusBars).padding(horizontal = 12.dp, vertical = 6.dp).fillMaxWidth()
-                .shadow(12.dp, RoundedCornerShape(16.dp)).clip(RoundedCornerShape(16.dp)).background(c.elevated).padding(horizontal = 16.dp, vertical = 12.dp),
+                .liquidGlass(RoundedCornerShape(26.dp), tint = c.dialogFill(true)).padding(horizontal = 18.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(8.dp).clip(CircleShape).background(if (isError) c.red else c.green))

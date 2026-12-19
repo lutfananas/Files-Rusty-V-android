@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.browse
 
+import com.rustyfiles.android.ui.components.dialogGlass
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -59,12 +60,13 @@ import java.io.File
 fun PageSheet(title: String, onDismiss: () -> Unit, action: String? = null, actionEnabled: Boolean = true, onAction: () -> Unit = {}, content: @Composable () -> Unit) {
     val c = Ios.colors
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        dialogGlass(dim = 0.25f)
         Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp), contentAlignment = Alignment.BottomCenter) {
             Column(
-                Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxSize().clip(RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp)).background(c.background)
+                Modifier.widthIn(max = 640.dp).fillMaxWidth().fillMaxSize().clip(RoundedCornerShape(topStart = 34.dp, topEnd = 34.dp)).background(c.background)
                     .windowInsetsPadding(WindowInsets.ime),
             ) {
-                Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp)) {
+                Box(Modifier.fillMaxWidth().height(64.dp).padding(horizontal = 14.dp)) {
                     Box(Modifier.align(Alignment.CenterStart)) { BarButton(if (action == null) "Done" else "Cancel", bold = action == null) { onDismiss() } }
                     Text(title, style = IosType.headline, color = c.label, modifier = Modifier.align(Alignment.Center), maxLines = 1)
                     if (action != null) Box(Modifier.align(Alignment.CenterEnd)) { BarButton(action, bold = true, enabled = actionEnabled) { onAction() } }

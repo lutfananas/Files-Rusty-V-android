@@ -69,6 +69,7 @@ import com.rustyfiles.android.ui.components.SearchField
 import com.rustyfiles.android.ui.components.SheetAction
 import com.rustyfiles.android.ui.components.iosTap
 import com.rustyfiles.android.ui.theme.Ios
+import com.rustyfiles.android.ui.components.glass
 import com.rustyfiles.android.ui.theme.IosType
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -245,7 +246,7 @@ fun ArchivePage(stack: BrowseStack, loc: Loc.Archive, bottomPadding: Dp) {
                 },
             )
             opening?.let {
-                Box(Modifier.align(Alignment.Center).clip(RoundedCornerShape(14.dp)).background(c.elevated).padding(20.dp), contentAlignment = Alignment.Center) {
+                Box(Modifier.align(Alignment.Center).glass(RoundedCornerShape(28.dp), elevated = true).padding(24.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = c.tint, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
                         Spacer(Modifier.height(10.dp))
@@ -255,9 +256,8 @@ fun ArchivePage(stack: BrowseStack, loc: Loc.Archive, bottomPadding: Dp) {
             }
         }
         if (selecting) {
-            Column(Modifier.fillMaxWidth().background(c.bar)) {
-                HorizontalDivider(thickness = 0.5.dp, color = c.separator)
-                Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     PillButton(
                         if (selection.isEmpty()) "Extract" else "Extract ${selection.size}",
                         icon = Icons.Rounded.Unarchive,
@@ -271,7 +271,7 @@ fun ArchivePage(stack: BrowseStack, loc: Loc.Archive, bottomPadding: Dp) {
                 }
             }
         }
-        Spacer(Modifier.height(bottomPadding))
+        if (selecting) Spacer(Modifier.height(bottomPadding))
     }
 
     itemMenu?.let { it ->

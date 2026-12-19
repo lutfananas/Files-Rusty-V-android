@@ -1,5 +1,8 @@
 package com.rustyfiles.android.ui.ferry
 
+import com.rustyfiles.android.ui.components.dialogFill
+import com.rustyfiles.android.ui.components.glass
+import com.rustyfiles.android.ui.components.liquidGlass
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -183,7 +186,7 @@ fun TransferCard(t: Transfer, onCancel: () -> Unit, onDismiss: () -> Unit, onSho
 fun OfferCard(name: String, id: String, os: String, trusted: Boolean, what: String, detail: String, onDecline: () -> Unit, onAccept: () -> Unit) {
     val c = Ios.colors
     Column(
-        Modifier.widthIn(max = 360.dp).fillMaxWidth().shadow(24.dp, RoundedCornerShape(22.dp)).clip(RoundedCornerShape(22.dp)).background(c.elevated).padding(20.dp),
+        Modifier.widthIn(max = 360.dp).fillMaxWidth().liquidGlass(RoundedCornerShape(36.dp), tint = c.dialogFill(true)).padding(22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text("Ferry", style = IosType.footnote.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel)
@@ -199,10 +202,10 @@ fun OfferCard(name: String, id: String, os: String, trusted: Boolean, what: Stri
         }
         Spacer(Modifier.height(18.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.weight(1f).height(46.dp).clip(RoundedCornerShape(12.dp)).background(c.fill).iosTap(onDecline), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).height(50.dp).glass(CircleShape, tint = c.fill).clip(CircleShape).iosTap(onDecline), contentAlignment = Alignment.Center) {
                 Text("Decline", style = IosType.headline, color = c.label)
             }
-            Box(Modifier.weight(1f).height(46.dp).clip(RoundedCornerShape(12.dp)).background(c.blue).iosTap(onAccept), contentAlignment = Alignment.Center) {
+            Box(Modifier.weight(1f).height(50.dp).glass(CircleShape, tint = c.tint).clip(CircleShape).iosTap(onAccept), contentAlignment = Alignment.Center) {
                 Text("Accept", style = IosType.headline, color = Color.White)
             }
         }

@@ -163,6 +163,18 @@ class ScreenshotTest {
     }
 
     @Test
+    fun browserReceive() {
+        com.rustyfiles.android.share.WebShare.showForTest(com.rustyfiles.android.share.WebShare.State(running = true, url = "http://192.168.1.34:8800/k7m2qd"))
+        shoot("13-browser-receive", "Receive from your Mac") {
+            RustyTheme(ThemeMode.Dark) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
+                    com.rustyfiles.android.ui.share.WebShareSheet(emptyList(), {}, autoStart = false)
+                }
+            }
+        }
+    }
+
+    @Test
     fun ferryOffer() {
         FerryManager.showForTest(
             FerryState(

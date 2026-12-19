@@ -42,7 +42,7 @@ data class IosColors(
 
 val LightIos = IosColors(
     dark = false,
-    tint = Color(0xFFFF6A1A),
+    tint = Color(0xFF007AFF),
     background = Color(0xFFF2F2F7),
     card = Color(0xFFFFFFFF),
     elevated = Color(0xFFFFFFFF),
@@ -66,7 +66,7 @@ val LightIos = IosColors(
 
 val DarkIos = IosColors(
     dark = true,
-    tint = Color(0xFFFF7A33),
+    tint = Color(0xFF0A84FF),
     background = Color(0xFF000000),
     card = Color(0xFF1C1C1E),
     elevated = Color(0xFF2C2C2E),

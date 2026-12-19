@@ -1,5 +1,11 @@
 package com.rustyfiles.android.ui
 
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.shape.CircleShape
+import com.rustyfiles.android.ui.components.glass
+import com.rustyfiles.android.ui.components.dialogFill
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -68,6 +74,12 @@ import com.rustyfiles.android.ui.browse.PasswordPrompt
 import com.rustyfiles.android.ui.browse.PreviewScreen
 import com.rustyfiles.android.ui.components.Banner
 import com.rustyfiles.android.ui.components.TabBar
+import com.rustyfiles.android.ui.components.TabBarSpace
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.rustyfiles.android.ui.components.liquidGlass
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.asPaddingValues
 import com.rustyfiles.android.ui.components.TabItem
 import com.rustyfiles.android.ui.components.iosPress
 import com.rustyfiles.android.ui.components.iosTap
@@ -149,29 +161,32 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
         TabItem("settings", "Settings", Icons.Rounded.Settings),
     )
 
+    // everything the floating glass (tab bar, operations, banners, offers) refracts: the content under it
+    val backdrop = rememberLayerBackdrop()
+    val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides actions) {
         BoxWithConstraints(Modifier.fillMaxSize().background(c.background)) {
             val wide = maxWidth >= 840.dp
             val opsBar = ops.isNotEmpty()
-            if (wide) {
-                Row(Modifier.fillMaxSize()) {
-                    Sidebar(tabs, tab, dual, onDual = { dual = !dual }) { tab = it }
-                    Box(Modifier.width(0.5.dp).fillMaxHeight().background(c.separator))
-                    Box(Modifier.weight(1f)) {
-                        Content(tab, left, right, dual && tab == "browse", 0.dp, shell)
+            Box(Modifier.fillMaxSize().layerBackdrop(backdrop).background(c.background)) {
+                if (wide) {
+                    Row(Modifier.fillMaxSize()) {
+                        Sidebar(tabs, tab, dual, onDual = { dual = !dual }) { tab = it }
+                        Box(Modifier.weight(1f)) {
+                            Content(tab, left, right, dual && tab == "browse", navInset, shell)
+                        }
                     }
-                }
-            } else {
-                Column(Modifier.fillMaxSize()) {
-                    Box(Modifier.weight(1f)) { Content(tab, left, right, false, 0.dp, shell) }
-                    TabBar(tabs, tab) { tab = it }
+                } else {
+                    Content(tab, left, right, false, TabBarSpace + navInset, shell)
                 }
             }
+            androidx.compose.runtime.CompositionLocalProvider(com.rustyfiles.android.ui.components.LocalBackdrop provides backdrop) {
+            if (!wide) TabBar(tabs, tab, onSelect = { tab = it }, modifier = Modifier.align(Alignment.BottomCenter))
             // operations, above the tab bar
-            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = if (wide) 16.dp else 96.dp).widthIn(max = 520.dp).fillMaxWidth()) {
+            Column(Modifier.align(Alignment.BottomCenter).padding(bottom = if (wide) 16.dp + navInset else TabBarSpace + navInset + 4.dp).widthIn(max = 520.dp).fillMaxWidth()) {
                 AnimatedVisibility(opsBar, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
                     Column(
-                        Modifier.padding(horizontal = 12.dp).fillMaxWidth().shadow(16.dp, RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp)).background(c.elevated).padding(vertical = 6.dp),
+                        Modifier.padding(horizontal = 16.dp).fillMaxWidth().liquidGlass(RoundedCornerShape(28.dp), tint = c.dialogFill(true)).padding(vertical = 8.dp, horizontal = 4.dp),
                     ) {
                         ops.take(3).forEach { op ->
                             Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
@@ -228,6 +243,7 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
                     notice = null
                 }
             }
+            }
         }
 
         preview?.let { f ->
@@ -268,12 +284,16 @@ private fun Content(tab: String, left: BrowseStack, right: BrowseStack, dual: Bo
 @Composable
 private fun Sidebar(tabs: List<TabItem>, selected: String, dual: Boolean, onDual: () -> Unit, onSelect: (String) -> Unit) {
     val c = Ios.colors
-    Column(Modifier.width(260.dp).fillMaxHeight().background(c.card).windowInsetsPadding(WindowInsets.statusBars).padding(top = 12.dp)) {
+    // iPadOS 26: the sidebar floats as a glass panel inset from the window's edges
+    Column(
+        Modifier.width(280.dp).fillMaxHeight().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
+            .padding(10.dp).glass(RoundedCornerShape(30.dp), elevated = true).padding(top = 12.dp),
+    ) {
         Text("rustyfiles", style = IosType.title2, color = c.label, modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp))
         tabs.forEach { t ->
             val sel = t.key == selected
             Row(
-                Modifier.padding(horizontal = 10.dp, vertical = 2.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                Modifier.padding(horizontal = 10.dp, vertical = 2.dp).fillMaxWidth().clip(CircleShape)
                     .background(if (sel) c.tint.copy(alpha = 0.15f) else Color.Transparent).iosPress({ onSelect(t.key) }).padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -285,7 +305,7 @@ private fun Sidebar(tabs: List<TabItem>, selected: String, dual: Boolean, onDual
         }
         Spacer(Modifier.weight(1f))
         Row(
-            Modifier.padding(10.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(if (dual) c.tint.copy(alpha = 0.15f) else c.fill).iosPress(onDual).padding(12.dp),
+            Modifier.padding(10.dp).fillMaxWidth().clip(CircleShape).background(if (dual) c.tint.copy(alpha = 0.15f) else c.fill).iosPress(onDual).padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(Icons.Rounded.VerticalSplit, null, tint = c.tint, modifier = Modifier.size(22.dp))

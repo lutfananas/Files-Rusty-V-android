@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
@@ -90,6 +91,7 @@ import com.rustyfiles.android.ui.components.SearchField
 import com.rustyfiles.android.ui.components.SheetAction
 import com.rustyfiles.android.ui.components.iosTap
 import com.rustyfiles.android.ui.theme.Ios
+import com.rustyfiles.android.ui.components.glass
 import com.rustyfiles.android.ui.theme.IosType
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -235,7 +237,8 @@ fun FolderPage(stack: BrowseStack, loc: Loc.Folder, bottomPadding: androidx.comp
         } else if (Clipboard.files.isNotEmpty()) {
             PasteBar(loc.path)
         }
-        Spacer(Modifier.height(bottomPadding))
+        // the list runs on under the floating tab bar; a bar of the page sits above it
+        if (selecting || Clipboard.files.isNotEmpty()) Spacer(Modifier.height(bottomPadding))
     }
 
     // the ••• menu
@@ -371,8 +374,7 @@ private fun SortBar() {
 fun SelectionToolbar(count: Int, onShare: () -> Unit, onFerry: () -> Unit, onCopy: () -> Unit, onCut: () -> Unit, onCompress: () -> Unit, onDelete: () -> Unit) {
     val c = Ios.colors
     val on = count > 0
-    Column(Modifier.fillMaxWidth().background(c.bar)) {
-        HorizontalDivider(thickness = 0.5.dp, color = c.separator)
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().glass(RoundedCornerShape(30.dp), elevated = true).padding(vertical = 4.dp)) {
         Text(if (on) "$count selected" else "Select items", style = IosType.caption.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp))
         Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             ToolIcon(Icons.Rounded.IosShare, "Share", on, onShare)
@@ -389,8 +391,8 @@ fun SelectionToolbar(count: Int, onShare: () -> Unit, onFerry: () -> Unit, onCop
 private fun ToolIcon(icon: ImageVector, label: String, enabled: Boolean, onClick: () -> Unit, destructive: Boolean = false) {
     val c = Ios.colors
     Column(Modifier.iosTap(onClick, enabled).padding(horizontal = 6.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Icon(icon, label, tint = if (destructive) c.red else c.tint, modifier = Modifier.size(24.dp))
-        Text(label, style = IosType.caption2, color = if (destructive) c.red else c.tint)
+        Icon(icon, label, tint = if (destructive) c.red else c.label, modifier = Modifier.size(24.dp))
+        Text(label, style = IosType.caption2.copy(fontWeight = FontWeight.Medium), color = if (destructive) c.red else c.label)
     }
 }
 
@@ -399,7 +401,7 @@ private fun PasteBar(dest: String) {
     val c = Ios.colors
     val n = Clipboard.files.size
     Row(
-        Modifier.fillMaxWidth().background(c.bar).padding(horizontal = 16.dp, vertical = 10.dp),
+        Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().glass(CircleShape, elevated = true).padding(start = 18.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(if (Clipboard.move) Icons.Rounded.ContentCut else Icons.Rounded.ContentCopy, null, tint = c.secondaryLabel, modifier = Modifier.size(18.dp))
@@ -410,10 +412,10 @@ private fun PasteBar(dest: String) {
         )
         Text("Cancel", style = IosType.subhead, color = c.secondaryLabel, modifier = Modifier.iosTap({ Clipboard.clear() }).padding(horizontal = 10.dp))
         Row(
-            Modifier.clip(RoundedCornerShape(50)).background(c.tint).iosTap({
+            Modifier.glass(CircleShape, tint = c.tint).clip(CircleShape).iosTap({
                 Operations.copy(Clipboard.files, File(dest), Clipboard.move)
                 Clipboard.clear()
-            }).padding(horizontal = 14.dp, vertical = 7.dp),
+            }).padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(Icons.Rounded.ContentPaste, null, tint = androidx.compose.ui.graphics.Color.White, modifier = Modifier.size(16.dp))

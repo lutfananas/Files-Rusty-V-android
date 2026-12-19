@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
@@ -206,8 +207,9 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                 }
             }
             item {
-                Section(header = "No rustyfiles on the other device?", footer = "The Mac or PC opens an address from this phone in Safari or any browser to download the files, and can drop files back. Nothing to install.") {
-                    Cell("Share with a Browser…", icon = { SettingsIcon(Icons.Rounded.Language, c.blue) }, titleColor = c.tint, divider = false, onClick = { pickForBrowser.launch(arrayOf("*/*")) })
+                Section(header = "No rustyfiles on the other device?", footer = "The Mac or PC opens an address from this phone in Safari or any browser: to download what you share, or only to drop files onto this phone. Nothing to install.") {
+                    Cell("Share with a Browser…", subtitle = "Send files from this phone", icon = { SettingsIcon(Icons.Rounded.Language, c.blue) }, titleColor = c.tint, onClick = { pickForBrowser.launch(arrayOf("*/*")) })
+                    Cell("Receive from a Browser…", subtitle = "Only take files from the Mac or PC", icon = { SettingsIcon(Icons.Rounded.Download, c.green) }, titleColor = c.tint, divider = false, onClick = { actions.shareWithBrowser(emptyList()) })
                 }
             }
             if (s.transfers.isNotEmpty()) item {

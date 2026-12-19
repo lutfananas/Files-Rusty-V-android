@@ -131,6 +131,28 @@ class WebShareServerTest {
     }
 
     @Test
+    fun receiveOnlySharesNothing() {
+        val only = WebShareServer(emptyList(), inbox, InetAddress.getLoopbackAddress(), "Pixel", ports = 0..0)
+        try {
+            val url = "http://127.0.0.1:${only.port}/${only.key}"
+            val c = URI(url).toURL().openConnection() as HttpURLConnection
+            val html = c.inputStream.use { String(it.readBytes()) }
+            assertTrue(html.contains("Ready to receive"))
+            assertTrue(html.contains("Drop files here"))
+            assertFalse(html.contains("/${only.key}/f/"))
+            assertFalse(html.contains("Download All"))
+            assertEquals(404, (URI("$url/f/0").toURL().openConnection() as HttpURLConnection).responseCode)
+            val up = URI("$url/up?name=from-mac.txt").toURL().openConnection() as HttpURLConnection
+            up.requestMethod = "POST"; up.doOutput = true; up.setFixedLengthStreamingMode(5)
+            up.outputStream.use { it.write("hello".toByteArray()) }
+            assertEquals(200, up.responseCode)
+            assertEquals("hello", File(inbox, "from-mac.txt").readText())
+        } finally {
+            only.close()
+        }
+    }
+
+    @Test
     fun safeNames() {
         assertEquals("evil.sh", WebShareServer.safeName("../../evil.sh"))
         assertEquals("b.txt", WebShareServer.safeName("C:\\a\\b.txt"))

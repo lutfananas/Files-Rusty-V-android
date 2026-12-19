@@ -66,17 +66,19 @@ fun WebShareSheet(paths: List<String>, onDismiss: () -> Unit, autoStart: Boolean
         if (autoStart) WebShare.start(ctx, paths)
         onDispose { if (autoStart) WebShare.stop(ctx) }
     }
-    PageSheet("Share with a Browser", onDismiss) {
+    val receiveOnly = paths.isEmpty() && s.items.isEmpty()
+    PageSheet(if (receiveOnly) "Receive from a Browser" else "Share with a Browser", onDismiss) {
         Column {
             Column(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Box(
-                    Modifier.size(84.dp).clip(CircleShape).background(Brush.linearGradient(listOf(Color(0xFFFF9F0A), c.tint))),
+                    Modifier.size(84.dp).clip(CircleShape).background(Brush.linearGradient(listOf(Color(0xFF5AC8FA), c.tint))),
                     contentAlignment = Alignment.Center,
-                ) { Icon(Icons.Rounded.Laptop, null, tint = Color.White, modifier = Modifier.size(44.dp)) }
+                ) { Icon(if (receiveOnly) Icons.Rounded.Download else Icons.Rounded.Laptop, null, tint = Color.White, modifier = Modifier.size(44.dp)) }
                 Spacer(Modifier.height(14.dp))
-                Text("Open on your Mac or PC", style = IosType.title3, color = c.label)
+                Text(if (receiveOnly) "Receive from your Mac or PC" else "Open on your Mac or PC", style = IosType.title3, color = c.label)
                 Text(
-                    "No app needed there: type this address in Safari, Chrome or any browser.",
+                    if (receiveOnly) "Nothing is shared from this phone: the page only takes files. Type this address in Safari, Chrome or any browser."
+                    else "No app needed there: type this address in Safari, Chrome or any browser.",
                     style = IosType.footnote, color = c.secondaryLabel, textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 32.dp, vertical = 4.dp),
                 )
@@ -114,16 +116,18 @@ fun WebShareSheet(paths: List<String>, onDismiss: () -> Unit, autoStart: Boolean
                 Column(Modifier.padding(horizontal = 16.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Step(1, "Put the Mac and this phone on the same Wi-Fi.")
                     Step(2, "On the Mac, open Safari and type the address above (the letters after the / are its key).")
-                    Step(3, "Click a file to download it, or Download All. Drop files on the page to send them to this phone.")
+                    Step(3, if (receiveOnly) "Drop files on the page, or click it to choose them. They arrive here, in ${shortInbox()}."
+                        else "Click a file to download it, or Download All. Drop files on the page to send them to this phone.")
                     Step(4, "Keep this sheet open until you're done. Closing it stops sharing.")
                 }
             }
             Section(header = "Activity", footer = "Files from the browser go to ${shortInbox()}. The connection is plain HTTP on your Wi-Fi: use it on networks you trust.") {
-                Cell(
+                if (!receiveOnly) Cell(
                     "Shared", subtitle = "${s.items.size} item${if (s.items.size == 1) "" else "s"}",
                     trailing = { Text("${s.downloads} download${if (s.downloads == 1) "" else "s"}", style = IosType.subhead, color = c.secondaryLabel) },
                     divider = s.received.isNotEmpty(),
                 )
+                if (receiveOnly && s.received.isEmpty()) Cell("Waiting for files…", titleColor = c.secondaryLabel, divider = false)
                 s.received.forEachIndexed { i, f ->
                     Cell(
                         f.name, subtitle = "Received · ${WebShareServer.human(f.length())}",

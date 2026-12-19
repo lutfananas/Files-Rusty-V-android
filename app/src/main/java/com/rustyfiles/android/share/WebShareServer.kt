@@ -248,11 +248,13 @@ class WebShareServer(
             """<a class="row" href="/$key/f/$i" download><span class="ic${if (f.isDirectory) " dir" else ""}">${esc(ext)}</span><span class="tx"><b>${esc(f.name)}</b><small>$size</small></span><span class="dl">↓</span></a>"""
         }.joinToString("\n")
         val all = if (items.size > 1) """<a class="btn" href="/$key/all" download>Download All (${items.size} items, zip)</a>""" else ""
+        // receive only: nothing to download, the page is just the drop zone
+        val list = if (items.isEmpty()) "" else "<div class=\"card\">\n$rows\n</div>\n<h2>Send to this phone</h2>"
         return PAGE
             .replace("{{device}}", esc(deviceName.ifBlank { "Android phone" }))
-            .replace("{{summary}}", if (items.isEmpty()) "Nothing shared yet" else "${items.size} item${if (items.size == 1) "" else "s"} · ${human(total)}")
+            .replace("{{summary}}", if (items.isEmpty()) "Ready to receive: drop files below to send them to this phone." else "${items.size} item${if (items.size == 1) "" else "s"} · ${human(total)}")
             .replace("{{all}}", all)
-            .replace("{{rows}}", rows)
+            .replace("{{list}}", list)
             .replace("{{key}}", key)
     }
 
@@ -312,23 +314,23 @@ class WebShareServer(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{device}} · rustyfiles</title>
 <style>
-:root{--bg:#f2f2f7;--card:#fff;--label:#000;--sec:#6e6e73;--sep:#e5e5ea;--tint:#ff6a1a;--fill:#e9e9ee}
-@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--label:#fff;--sec:#98989f;--sep:#38383a;--fill:#2c2c2e}}
+:root{--bg:#f2f2f7;--card:#fff;--label:#000;--sec:#6e6e73;--sep:#e5e5ea;--tint:#007aff;--fill:#e9e9ee}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--label:#fff;--sec:#98989f;--sep:#38383a;--fill:#2c2c2e;--tint:#0a84ff}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--label);font:17px/1.35 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Roboto,sans-serif;-webkit-font-smoothing:antialiased}
 main{max-width:680px;margin:0 auto;padding:40px 20px 60px}
 .brand{color:var(--tint);font-weight:600;font-size:15px;letter-spacing:.2px}
 h1{font-size:34px;line-height:1.1;margin:6px 0 4px;font-weight:700;letter-spacing:-.4px}
 .sub{color:var(--sec);margin:0 0 22px}
 h2{font-size:13px;font-weight:400;text-transform:uppercase;color:var(--sec);margin:28px 16px 8px;letter-spacing:.3px}
-.card{background:var(--card);border-radius:12px;overflow:hidden}
+.card{background:var(--card);border-radius:26px;overflow:hidden}
 .row{display:flex;align-items:center;gap:12px;padding:10px 16px;color:inherit;text-decoration:none;border-bottom:.5px solid var(--sep)}
 .row:last-child{border-bottom:0}.row:active{background:var(--fill)}
-.ic{flex:none;width:40px;height:40px;border-radius:9px;background:linear-gradient(135deg,#ff9f0a,#ff6a1a);color:#fff;font-size:11px;font-weight:700;text-transform:uppercase;display:flex;align-items:center;justify-content:center}
+.ic{flex:none;width:40px;height:40px;border-radius:9px;background:linear-gradient(135deg,#5ac8fa,#007aff);color:#fff;font-size:11px;font-weight:700;text-transform:uppercase;display:flex;align-items:center;justify-content:center}
 .ic.dir{background:linear-gradient(135deg,#64d2ff,#0a84ff);font-size:20px}
 .tx{flex:1;min-width:0;display:flex;flex-direction:column}.tx b{font-weight:400;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.tx small{color:var(--sec);font-size:13px}
 .dl{flex:none;width:30px;height:30px;border-radius:15px;background:var(--fill);color:var(--tint);display:flex;align-items:center;justify-content:center;font-weight:700}
-.btn{display:block;text-align:center;background:var(--tint);color:#fff;text-decoration:none;font-weight:600;padding:14px;border-radius:14px;margin:0 0 14px;border:0;width:100%;font-size:17px;cursor:pointer}
-.drop{display:block;border:2px dashed var(--sep);border-radius:12px;padding:28px 16px;text-align:center;color:var(--sec);background:var(--card);cursor:pointer}
+.btn{display:block;text-align:center;background:var(--tint);color:#fff;text-decoration:none;font-weight:600;padding:15px;border-radius:999px;box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px rgba(0,122,255,.25);margin:0 0 14px;border:0;width:100%;font-size:17px;cursor:pointer}
+.drop{display:block;border:2px dashed var(--sep);border-radius:26px;padding:28px 16px;text-align:center;color:var(--sec);background:var(--card);cursor:pointer}
 .drop.on{border-color:var(--tint);color:var(--tint)}
 .drop b{display:block;color:var(--label);font-size:17px;margin-bottom:4px}
 .up{display:flex;justify-content:space-between;gap:12px;padding:10px 16px;border-bottom:.5px solid var(--sep);font-size:15px}
@@ -342,10 +344,7 @@ input[type=file]{display:none}
 <h1>{{device}}</h1>
 <p class="sub">{{summary}}</p>
 {{all}}
-<div class="card">
-{{rows}}
-</div>
-<h2>Send to this phone</h2>
+{{list}}
 <label class="drop" id="drop"><b>Drop files here</b>or click to choose. They go to the phone's Download/Ferry folder.<input id="pick" type="file" multiple></label>
 <div class="card" id="ups" style="margin-top:10px"></div>
 <footer>Keep the share open on the phone until you're done. Both devices must be on the same Wi-Fi.</footer>

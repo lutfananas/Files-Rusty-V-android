@@ -1,7 +1,9 @@
 # rustyfiles for Android
 
 An Android port of [rustyfiles](https://github.com/gelenmedya/rustyfiles), built for **Android 17 (API 37)**.
-The UI is written fresh in Jetpack Compose with an iOS-style look. The archive engine and the
+The UI is written fresh in Jetpack Compose in the Liquid Glass style of iOS 26/27: a floating glass
+tab bar that blurs and refracts the content beneath it (via [Backdrop](https://github.com/Kyant0/AndroidLiquidGlass)),
+glass capsule buttons, rounded inset lists and blurred-behind dialogs, with iOS blue as the accent. The archive engine and the
 **Ferry** nearby-transfer feature (the AirDrop-like sending) reuse upstream's own Rust crates
 (`rf-archive`, `rf-nearby`), so an Android phone can send to and receive from rustyfiles on
 Windows, macOS and Linux.
@@ -26,7 +28,8 @@ Windows, macOS and Linux.
   `Download/Ferry`. "Share → rustyfiles" from any app sends with Ferry.
 - **Share with a browser** for a Mac or PC without rustyfiles: the phone shows an address
   (`http://192.168.x.x:8800/key`); Safari or any browser there downloads the files (one by one
-  or all as a zip) and can drop files back to the phone. Only the shared files, only under a
+  or all as a zip) and can drop files back to the phone. "Receive from a Browser" shares
+  nothing and only takes files. Only the shared files, only under a
   random key; plain HTTP on the local network.
 - **Android 17**: targetSdk 37, edge-to-edge, predictive back, local network permission
   (`ACCESS_LOCAL_NETWORK`), connected-device foreground service while Ferry runs,

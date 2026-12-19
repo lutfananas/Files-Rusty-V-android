@@ -50,6 +50,7 @@ import com.rustyfiles.android.ui.components.SearchField
 import com.rustyfiles.android.ui.components.Segmented
 import com.rustyfiles.android.ui.components.SheetAction
 import com.rustyfiles.android.ui.theme.Ios
+import com.rustyfiles.android.ui.components.glass
 import java.io.File
 
 private val filters = listOf("All", "Photos", "Videos", "Docs", "Archives")
@@ -113,7 +114,6 @@ fun RecentsScreen(bottomPadding: Dp) {
                 },
             )
         }
-        Spacer(Modifier.height(bottomPadding))
     }
     menu?.let { it ->
         val f = File(it.path)
