@@ -106,6 +106,7 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
     var info by remember { mutableStateOf<File?>(null) }
     var compress by remember { mutableStateOf<Pair<List<File>, File>?>(null) }
     var ferrySend by remember { mutableStateOf<Pair<List<String>, Boolean>?>(null) }
+    var webShare by remember { mutableStateOf<List<String>?>(null) }
     var notice by remember { mutableStateOf<Notice?>(null) }
     val ferry by FerryManager.state.collectAsState()
     val ops by Operations.operations.collectAsState()
@@ -129,6 +130,7 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
         AppActions(
             preview = { preview = it },
             sendWithFerry = { ferrySend = it to false },
+            shareWithBrowser = { webShare = it },
             info = { info = it },
             compress = { files, dir -> compress = files to dir },
             showInBrowse = { path ->
@@ -236,7 +238,10 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
         }
         info?.let { InfoSheet(it) { info = null } }
         compress?.let { (files, dir) -> CompressSheet(files, dir) { compress = null } }
-        ferrySend?.let { (paths, external) -> FerrySendSheet(paths, external) { ferrySend = null } }
+        ferrySend?.let { (paths, external) ->
+            FerrySendSheet(paths, external, onBrowser = { ferrySend = null; webShare = paths }) { ferrySend = null }
+        }
+        webShare?.let { com.rustyfiles.android.ui.share.WebShareSheet(it, { webShare = null }) }
         PasswordPrompt()
         PairingPrompt()
     }

@@ -24,6 +24,10 @@ Windows, macOS and Linux.
   pairing, visibility Off / Paired only / Everyone, auto-accept from paired devices,
   send to an address when mDNS is blocked, link speed test. Incoming files go to
   `Download/Ferry`. "Share → rustyfiles" from any app sends with Ferry.
+- **Share with a browser** for a Mac or PC without rustyfiles: the phone shows an address
+  (`http://192.168.x.x:8800/key`); Safari or any browser there downloads the files (one by one
+  or all as a zip) and can drop files back to the phone. Only the shared files, only under a
+  random key; plain HTTP on the local network.
 - **Android 17**: targetSdk 37, edge-to-edge, predictive back, local network permission
   (`ACCESS_LOCAL_NETWORK`), connected-device foreground service while Ferry runs,
   16 KB page-aligned native libraries, adaptive layout (sidebar + two panes on tablets

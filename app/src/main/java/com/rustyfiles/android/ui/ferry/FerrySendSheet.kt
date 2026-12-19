@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material3.Text
@@ -48,7 +49,7 @@ import java.io.File
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun FerrySendSheet(paths: List<String>, external: Boolean, onDismiss: () -> Unit) {
+fun FerrySendSheet(paths: List<String>, external: Boolean, onBrowser: () -> Unit = {}, onDismiss: () -> Unit) {
     val c = Ios.colors
     val s by FerryManager.state.collectAsState()
     val settings by Prefs.settings.collectAsState()
@@ -92,7 +93,8 @@ fun FerrySendSheet(paths: List<String>, external: Boolean, onDismiss: () -> Unit
                 }
             }
         }
-        Section {
+        Section(footer = "No rustyfiles on the Mac or PC? Share with a browser: it opens an address from this phone, nothing to install.") {
+            Cell("Share with a Browser (Mac, PC…)", icon = { SettingsIcon(Icons.Rounded.Language, c.blue) }, titleColor = c.tint, onClick = onBrowser)
             Cell("Send to Address…", icon = { SettingsIcon(Icons.AutoMirrored.Rounded.Send, c.green) }, titleColor = c.tint, divider = external, onClick = { address = "" })
             if (external) Cell("Save to Downloads", icon = { SettingsIcon(Icons.Rounded.Save, c.blue) }, titleColor = c.tint, divider = false, onClick = {
                 @Suppress("DEPRECATION")

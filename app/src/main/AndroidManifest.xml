@@ -17,6 +17,7 @@
     <!-- Android 17: reaching devices of the local network is a runtime permission for apps that target it -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
@@ -58,6 +59,11 @@
 
         <service
             android:name=".ferry.FerryService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name=".share.WebShareService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
 

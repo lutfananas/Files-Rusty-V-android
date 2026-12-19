@@ -94,7 +94,7 @@ class ScreenshotTest {
     @Test
     fun browseHome() = shoot("02-browse-home", "Locations") {
         RustyTheme(ThemeMode.Light) {
-            androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, { _, _ -> }, {})) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
                 BrowsePane(BrowseStack(), 0.dp)
             }
         }
@@ -103,7 +103,7 @@ class ScreenshotTest {
     @Test
     fun folderList() = shoot("03-folder-list", "budget") {
         RustyTheme(ThemeMode.Light) {
-            androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, { _, _ -> }, {})) {
+            androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
                 val s = BrowseStack().apply { openPath(File(root, "Download").path, root.path, "On My Phone") }
                 BrowsePane(s, 0.dp)
             }
@@ -115,7 +115,7 @@ class ScreenshotTest {
         Prefs.update { it.copy(theme = ThemeMode.Dark, viewMode = ViewMode.Grid) }
         shoot("04-folder-grid-dark", "budget") {
             RustyTheme(ThemeMode.Dark) {
-                androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, { _, _ -> }, {})) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
                     val s = BrowseStack().apply { openPath(File(root, "Download").path, root.path, "On My Phone") }
                     BrowsePane(s, 0.dp)
                 }
@@ -142,6 +142,24 @@ class ScreenshotTest {
     fun ferryNothingFound() {
         FerryManager.showForTest(FerryState(running = true, ready = true, myId = "5f3a9c0e1b2d4f6a8c7e", port = 52114, address = "192.168.1.34", visibility = 2))
         shoot("10-ferry-empty", "Looking for devices") { RustyTheme(ThemeMode.Light) { AppRoot(shell, "ferry", null) {} } }
+    }
+
+    @Test
+    fun browserShare() {
+        com.rustyfiles.android.share.WebShare.showForTest(
+            com.rustyfiles.android.share.WebShare.State(
+                running = true, url = "http://192.168.1.34:8800/k7m2qd", downloads = 2,
+                items = listOf(java.io.File(root, "Documents/budget.xlsx"), java.io.File(root, "Pictures")),
+                received = listOf(java.io.File(root, "Documents/notes.txt")),
+            )
+        )
+        shoot("11-browser-share", "Open on your Mac") {
+            RustyTheme(ThemeMode.Light) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
+                    com.rustyfiles.android.ui.share.WebShareSheet(emptyList(), {}, autoStart = false)
+                }
+            }
+        }
     }
 
     @Test

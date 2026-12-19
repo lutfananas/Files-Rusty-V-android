@@ -244,11 +244,7 @@ object FerryManager : FerryListener {
         call { FerryCore.setVisibility(2) }
     }
 
-    private fun localAddress(): String? {
-        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return null
-        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return null
-        return lp.linkAddresses.map { it.address }.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }?.hostAddress
-    }
+    private fun localAddress(): String? = com.rustyfiles.android.share.WebShare.wifiAddress(app)?.hostAddress
 
     private fun reportLink() {
         val cm = app.getSystemService(ConnectivityManager::class.java) ?: return

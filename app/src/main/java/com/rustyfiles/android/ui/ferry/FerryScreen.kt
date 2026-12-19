@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
@@ -96,6 +97,9 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
     var address by remember { mutableStateOf<String?>(null) }
     var pairAddress by remember { mutableStateOf<String?>(null) }
     var forget by remember { mutableStateOf<Peer?>(null) }
+    val pickForBrowser = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) scope.launch { actions.shareWithBrowser(FerryManager.stage(ctx, uris)) }
+    }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris: List<Uri> ->
         val peer = sendTo
         val addr = pickAddress
@@ -199,6 +203,11 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                             }
                         }
                     }
+                }
+            }
+            item {
+                Section(header = "No rustyfiles on the other device?", footer = "The Mac or PC opens an address from this phone in Safari or any browser to download the files, and can drop files back. Nothing to install.") {
+                    Cell("Share with a Browser…", icon = { SettingsIcon(Icons.Rounded.Language, c.blue) }, titleColor = c.tint, divider = false, onClick = { pickForBrowser.launch(arrayOf("*/*")) })
                 }
             }
             if (s.transfers.isNotEmpty()) item {
