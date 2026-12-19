@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,6 +42,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.rustyfiles.android.data.Format
 import com.rustyfiles.android.data.Prefs
 import com.rustyfiles.android.ferry.FerryManager
@@ -100,6 +108,24 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
     }
     val needPermission = FerryManager.needsLocalNetworkPermission(ctx)
 
+    // visible to everyone while this screen is on screen, like the Mac's Settings › Ferry page
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        var shown = false
+        fun show(on: Boolean) {
+            if (on != shown) { shown = on; FerryManager.screenShowing(on) }
+        }
+        val observer = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_START) show(true) else if (e == Lifecycle.Event.ON_STOP) show(false)
+        }
+        lifecycle.addObserver(observer)
+        show(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        onDispose {
+            lifecycle.removeObserver(observer)
+            show(false)
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(c.background)) {
         NavBar("Ferry", collapsed, trailing = { BarIcon(Icons.Rounded.Refresh, "Look again", enabled = s.running) { FerryManager.refresh() } })
         LazyColumn(state = list, modifier = Modifier.weight(1f)) {
@@ -116,7 +142,7 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                             !s.running -> s.problem ?: "Starting…"
                             s.visibility == 0 -> "Receiving off · you can still send"
                             s.visibility == 1 -> "Paired devices can send to you"
-                            else -> "Everyone nearby can send to you for 10 minutes"
+                            else -> "Visible to everyone nearby while Ferry is open (at most 10 minutes)"
                         },
                         style = IosType.footnote, color = c.secondaryLabel, textAlign = TextAlign.Center,
                         modifier = Modifier.padding(horizontal = 32.dp),
@@ -147,17 +173,23 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                 val sendable = s.peers
                 Section(header = "Nearby devices") {
                     if (sendable.isEmpty()) {
-                        Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            androidx.compose.material3.Icon(if (s.ready) Icons.Rounded.Wifi else Icons.Rounded.WifiOff, null, tint = c.tertiaryLabel)
-                            Spacer(Modifier.height(8.dp))
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 20.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                androidx.compose.material3.Icon(if (s.ready) Icons.Rounded.Wifi else Icons.Rounded.WifiOff, null, tint = c.secondaryLabel)
+                                Spacer(Modifier.width(8.dp))
+                                Text(
+                                    if (s.ready) "Looking for devices…" else (s.problem ?: "Discovery is not available on this network"),
+                                    style = IosType.headline, color = c.label,
+                                )
+                            }
                             Text(
-                                if (s.ready) "Looking for devices…" else (s.problem ?: "Discovery is not available on this network"),
-                                style = IosType.subhead, color = c.secondaryLabel, textAlign = TextAlign.Center,
+                                "A Mac or PC shows up here once it is visible to everyone or paired with this phone.",
+                                style = IosType.footnote, color = c.secondaryLabel, modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
                             )
-                            Text(
-                                "Open rustyfiles on the other device and turn its Ferry on. Unpaired devices need visibility Everyone on at least one side.",
-                                style = IosType.footnote, color = c.tertiaryLabel, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 4.dp),
-                            )
+                            HelpStep(1, "Both on the same Wi-Fi (a guest network usually keeps devices apart).")
+                            HelpStep(2, "On the Mac, open rustyfiles › Settings › Ferry: while that page is open the Mac is visible to everyone. Or set “Who can see this Mac” to “Everyone (10 minutes)”.")
+                            HelpStep(3, "Tap the Mac here, choose Pair and check that both screens show the same code. Paired devices always find each other.")
+                            HelpStep(4, "macOS: allow rustyfiles in System Settings › Privacy & Security › Local Network. Windows: allow it through the firewall for private networks.")
                         }
                     } else {
                         FlowRow(Modifier.fillMaxWidth().padding(8.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
@@ -198,7 +230,7 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
             }
             if (s.running) item {
                 Text(
-                    "This device: ${s.myId} · port ${s.port}\nFingerprint ${s.fingerprint.chunked(4).take(8).joinToString(" ")}…",
+                    "This device: ${s.address?.let { "$it:${s.port}" } ?: "port ${s.port}"} · ${s.myId}\nFingerprint ${s.fingerprint.chunked(4).take(8).joinToString(" ")}…",
                     style = IosType.caption, color = c.tertiaryLabel, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 8.dp),
                 )
@@ -224,7 +256,7 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
     }
     address?.let { a ->
         IosAlert(
-            "Send to Address", "The other device's address and Ferry port, as host:port (rustyfiles shows it in its Ferry settings).",
+            "Send to Address", "The other device's address and Ferry port, as host:port. Another Android phone shows it at the bottom of its Ferry screen.",
             field = a, onFieldChange = { address = it }, fieldPlaceholder = "192.168.1.20:52000",
             buttons = listOf(AlertButton("Cancel") {}, AlertButton("Choose Files", bold = true) {
                 sendTo = null
@@ -246,3 +278,16 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
 
 /** The address a "Send to Address" picker sends to (the picker's result has no other way to carry it). */
 internal var pickAddress: String? = null
+
+/** One numbered step of the "nothing found" help. */
+@Composable
+private fun HelpStep(n: Int, text: String) {
+    val c = Ios.colors
+    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+        Box(Modifier.size(20.dp).background(c.tint, CircleShape), contentAlignment = Alignment.Center) {
+            Text("$n", style = IosType.caption, color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.width(10.dp))
+        Text(text, style = IosType.subhead, color = c.secondaryLabel, modifier = Modifier.weight(1f))
+    }
+}

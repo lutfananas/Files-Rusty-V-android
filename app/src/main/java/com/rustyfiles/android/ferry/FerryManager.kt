@@ -84,6 +84,8 @@ data class FerryState(
     val myId: String = "",
     val fingerprint: String = "",
     val port: Int = 0,
+    /** This phone's Wi-Fi address, for "Send to Address" from another device. */
+    val address: String? = null,
     val visibility: Int = 1,
     val peers: List<Peer> = emptyList(),
     val trusted: List<Peer> = emptyList(),
@@ -107,6 +109,12 @@ object FerryManager : FerryListener {
     private val _state = MutableStateFlow(FerryState())
     val state: StateFlow<FerryState> = _state
     private var multicast: WifiManager.MulticastLock? = null
+    /** Started while Android 17 still blocked the local network: mDNS and QUIC sockets made then stay deaf, so start again once allowed. */
+    @Volatile private var startedWithoutLan = false
+    private val starting = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** Ferry screens on screen, and the visibility to put back when the last one goes (see [screenShowing]). */
+    private var screens = 0
+    @Volatile private var restoreVisibility: Int? = null
 
     /** For screenshot tests: draw the screens with a given state, no network. */
     @androidx.annotation.VisibleForTesting
@@ -130,6 +138,12 @@ object FerryManager : FerryListener {
         }
         val s = Prefs.settings.value
         if (!s.ferryEnabled) return
+        // asked from several places at once (permission result, resume): one start at a time
+        if (!starting.compareAndSet(false, true)) return
+        startedWithoutLan = needsLocalNetworkPermission(app)
+        // Everyone does not outlive the app, as on the desktop: it starts as paired only
+        val vis = if (s.ferryVisibility == 2) 1 else s.ferryVisibility
+        if (vis != s.ferryVisibility) Prefs.update { it.copy(ferryVisibility = vis) }
         scope.launch {
             try {
                 val wifi = app.getSystemService(WifiManager::class.java)
@@ -140,7 +154,7 @@ object FerryManager : FerryListener {
                 val stateDir = File(app.filesDir, "ferry").apply { mkdirs() }
                 File(s.ferryInbox).mkdirs()
                 FerryCore.start(s.ferryName, stateDir.absolutePath, s.ferryInbox, s.ferryAutoAcceptTrusted, 10, this@FerryManager)
-                FerryCore.setVisibility(s.ferryVisibility)
+                FerryCore.setVisibility(vis)
                 reportLink()
                 val info = JSONObject(FerryCore.info())
                 _state.update {
@@ -149,13 +163,17 @@ object FerryManager : FerryListener {
                         myId = info.getString("id"),
                         fingerprint = info.getString("fingerprint"),
                         port = info.getInt("port"),
+                        address = localAddress(),
                         visibility = info.getInt("visibility"),
                         trusted = parsePeers(FerryCore.trusted()),
                     )
                 }
                 FerryService.start(app)
+                becomeVisibleForScreen()
             } catch (e: Exception) {
                 _state.update { it.copy(running = false, problem = e.message ?: "Ferry could not start") }
+            } finally {
+                starting.set(false)
             }
         }
     }
@@ -174,18 +192,63 @@ object FerryManager : FerryListener {
     fun restart() {
         scope.launch {
             runCatching { FerryCore.stop() }
+            multicast?.let { if (it.isHeld) it.release() }
+            multicast = null
             _state.update { FerryState(visibility = it.visibility) }
             start()
         }
     }
 
     fun setVisibility(v: Int) {
+        restoreVisibility = null
         Prefs.update { it.copy(ferryVisibility = v) }
         _state.update { it.copy(visibility = v) }
         call { FerryCore.setVisibility(v) }
     }
 
-    fun refresh() = call { FerryCore.refresh() }
+    fun refresh() {
+        _state.update { it.copy(address = localAddress()) }
+        call { FerryCore.refresh() }
+    }
+
+    /** The local network permission may have changed (asked, or allowed in Settings): start, or start again if Ferry ran without it. */
+    fun localNetworkChanged() {
+        if (!Prefs.settings.value.ferryEnabled) return
+        if (_state.value.running && startedWithoutLan && !needsLocalNetworkPermission(app)) restart() else start()
+    }
+
+    /**
+     * A Ferry screen came on or went off screen. While one is, this phone can be seen by everyone, as a Mac is while its
+     * Settings › Ferry page (or Finder's AirDrop window) is open: a Mac or PC that was never paired then lists it and can pair.
+     * Leaving puts back "Paired Only" (the ten-minute limit still applies). "Off" is left alone.
+     */
+    @Synchronized
+    fun screenShowing(showing: Boolean) {
+        if (showing) {
+            if (++screens == 1) becomeVisibleForScreen()
+        } else if (screens > 0 && --screens == 0) {
+            val previous = restoreVisibility ?: return
+            restoreVisibility = null
+            if (_state.value.visibility == 2) {
+                _state.update { it.copy(visibility = previous) }
+                call { FerryCore.setVisibility(previous) }
+            }
+        }
+    }
+
+    @Synchronized
+    private fun becomeVisibleForScreen() {
+        if (screens == 0 || !_state.value.running || _state.value.visibility != 1) return
+        restoreVisibility = 1
+        _state.update { it.copy(visibility = 2) }
+        call { FerryCore.setVisibility(2) }
+    }
+
+    private fun localAddress(): String? {
+        val cm = app.getSystemService(ConnectivityManager::class.java) ?: return null
+        val lp = cm.getLinkProperties(cm.activeNetwork) ?: return null
+        return lp.linkAddresses.map { it.address }.firstOrNull { it is java.net.Inet4Address && !it.isLoopbackAddress }?.hostAddress
+    }
 
     private fun reportLink() {
         val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
@@ -380,6 +443,7 @@ object FerryManager : FerryListener {
                 }
                 "visibility" -> {
                     val v = o!!.getInt("visibility")
+                    restoreVisibility = null
                     Prefs.update { it.copy(ferryVisibility = v) }
                     _state.update { it.copy(visibility = v) }
                 }

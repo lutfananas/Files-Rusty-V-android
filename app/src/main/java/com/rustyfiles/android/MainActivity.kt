@@ -30,7 +30,15 @@ class MainActivity : ComponentActivity() {
     private val shared = mutableStateOf<List<String>?>(null)
 
     private val askPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (Prefs.settings.value.ferryEnabled) FerryManager.start()
+        FerryManager.localNetworkChanged()
+    }
+
+    /** From the Ferry screen. Once denied twice Android stops asking: then the app's settings page is the only way. */
+    private val askLocalNetwork = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) FerryManager.localNetworkChanged()
+        else if (!shouldShowRequestPermissionRationale(FerryManager.LOCAL_NETWORK_PERMISSION)) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -49,7 +57,7 @@ class MainActivity : ComponentActivity() {
                             hasAllFiles = access,
                             requestAllFiles = ::openAllFilesSettings,
                             requestNotifications = ::openNotificationSettings,
-                            requestLocalNetwork = { askPermissions.launch(arrayOf(FerryManager.LOCAL_NETWORK_PERMISSION)) },
+                            requestLocalNetwork = { askLocalNetwork.launch(FerryManager.LOCAL_NETWORK_PERMISSION) },
                         ),
                         tabRequest = tabRequest.value,
                         shared = shared.value,
@@ -65,6 +73,8 @@ class MainActivity : ComponentActivity() {
         val had = hasAllFiles.value
         hasAllFiles.value = Environment.isExternalStorageManager()
         if (hasAllFiles.value && !had) firstRun()
+        // back from the app's settings, where local network access may have been allowed
+        else if (hasAllFiles.value) FerryManager.localNetworkChanged()
     }
 
     override fun onNewIntent(intent: Intent) {

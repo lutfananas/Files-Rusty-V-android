@@ -139,6 +139,12 @@ class ScreenshotTest {
     }
 
     @Test
+    fun ferryNothingFound() {
+        FerryManager.showForTest(FerryState(running = true, ready = true, myId = "5f3a9c0e1b2d4f6a8c7e", port = 52114, address = "192.168.1.34", visibility = 2))
+        shoot("10-ferry-empty", "Looking for devices") { RustyTheme(ThemeMode.Light) { AppRoot(shell, "ferry", null) {} } }
+    }
+
+    @Test
     fun ferryOffer() {
         FerryManager.showForTest(
             FerryState(
