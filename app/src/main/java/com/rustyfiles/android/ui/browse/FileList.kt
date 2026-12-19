@@ -1,5 +1,13 @@
 package com.rustyfiles.android.ui.browse
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import com.rustyfiles.android.ui.components.ContextMenu
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.shrinkHorizontally
@@ -81,7 +89,8 @@ private fun SelectMark(selected: Boolean) {
 @Composable
 fun FileRow(item: FileItem, selecting: Boolean, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit, divider: Boolean = true, meta: String = item.meta()) {
     val c = Ios.colors
-    Column(Modifier.fillMaxWidth().iosPress(onClick, onLongClick)) {
+    var bounds by remember { mutableStateOf(Rect.Zero) }
+    Column(Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.iosPress(onClick, { ContextMenu.lastAnchor = bounds; onLongClick() })) {
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             AnimatedVisibility(selecting, enter = expandHorizontally(), exit = shrinkHorizontally()) {
                 Row { SelectMark(selected); Spacer(Modifier.width(12.dp)) }
@@ -101,8 +110,10 @@ fun FileRow(item: FileItem, selecting: Boolean, selected: Boolean, onClick: () -
 @Composable
 fun FileTile(item: FileItem, selecting: Boolean, selected: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
     val c = Ios.colors
+    var bounds by remember { mutableStateOf(Rect.Zero) }
     Column(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).iosPress(onClick, onLongClick).padding(vertical = 10.dp, horizontal = 4.dp),
+        Modifier.fillMaxWidth().onGloballyPositioned { bounds = it.boundsInRoot() }.clip(RoundedCornerShape(12.dp))
+            .iosPress(onClick, { ContextMenu.lastAnchor = bounds; onLongClick() }).padding(vertical = 10.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box {

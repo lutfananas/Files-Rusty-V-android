@@ -22,6 +22,18 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.CreateNewFolder
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderZip
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LibraryAdd
+import androidx.compose.material.icons.outlined.StarOutline
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material.icons.outlined.Wifi
+import com.rustyfiles.android.ui.components.ContextMenu
+import com.rustyfiles.android.ui.components.MenuAction
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -263,28 +275,52 @@ fun FolderPage(stack: BrowseStack, loc: Loc.Folder, bottomPadding: androidx.comp
         onDismiss = { menu = false },
     )
 
-    // long press on an item
-    itemMenu?.let { it ->
+    // long press on an item: the iOS 26 context menu, lifted over the item
+    LaunchedEffect(itemMenu) {
+        val it = itemMenu ?: return@LaunchedEffect
+        itemMenu = null
         val f = File(it.path)
-        val list = buildList {
-            if (!it.isDir) add(SheetAction("Open With…", Icons.AutoMirrored.Rounded.OpenInNew) { Opener.open(ctx, f) })
-            if (!it.isDir) add(SheetAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) })
-            add(SheetAction("Send with $SHARE_NAME", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) })
-            add(SheetAction("Copy", Icons.Rounded.ContentCopy) { Clipboard.set(listOf(f), false) })
-            add(SheetAction("Move", Icons.Rounded.ContentCut) { Clipboard.set(listOf(f), true) })
-            add(SheetAction("Rename", Icons.Rounded.DriveFileRenameOutline) { field = it.name; ask = Ask.Rename(it) })
-            if (it.kind == FileKind.Archive && RustyCore.isArchive(it.path)) {
-                add(SheetAction("Extract Here", Icons.Rounded.Unarchive) { extractWithPassword(f, File(loc.path)) })
-            }
-            add(SheetAction("Compress", Icons.Rounded.FolderZip) { actions.compress(listOf(f), File(loc.path)) })
-            if (it.isDir) add(
-                if (it.path in s.favorites) SheetAction("Remove from Favorites", Icons.Rounded.StarBorder) { Prefs.update { p -> p.copy(favorites = p.favorites - it.path) } }
-                else SheetAction("Add to Favorites", Icons.Rounded.Star) { Prefs.update { p -> p.copy(favorites = p.favorites + it.path) } }
-            )
-            add(SheetAction("Get Info", Icons.Rounded.Info) { actions.info(f) })
-            add(SheetAction("Delete", Icons.Rounded.Delete, destructive = true) { ask = Ask.Delete(listOf(f)) })
-        }
-        ActionSheet(true, it.name, it.meta(), list) { itemMenu = null }
+        val here = File(loc.path)
+        ContextMenu.show(
+            top = listOf(
+                MenuAction("Copy", Icons.Rounded.ContentCopy) { Clipboard.set(listOf(f), false) },
+                MenuAction("Move", Icons.Rounded.Folder) { Clipboard.set(listOf(f), true) },
+                if (it.isDir) MenuAction("Send", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) }
+                else MenuAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) },
+            ),
+            groups = listOf(
+                buildList {
+                    if (!it.isDir) add(MenuAction("Open With…", Icons.AutoMirrored.Outlined.OpenInNew) { Opener.open(ctx, f) })
+                    if (!it.isDir) add(MenuAction("Send with $SHARE_NAME", Icons.Outlined.Wifi) { actions.sendWithFerry(listOf(it.path)) })
+                },
+                buildList {
+                    add(MenuAction("Get Info", Icons.Outlined.Info) { actions.info(f) })
+                    add(MenuAction("Rename", Icons.Outlined.Edit) { field = it.name; ask = Ask.Rename(it) })
+                    if (it.kind == FileKind.Archive && RustyCore.isArchive(it.path)) {
+                        add(MenuAction("Extract Here", Icons.Outlined.Unarchive) { extractWithPassword(f, here) })
+                    }
+                    add(MenuAction("Compress", Icons.Outlined.FolderZip) { actions.compress(listOf(f), here) })
+                    add(MenuAction("Duplicate", Icons.Outlined.LibraryAdd) { Operations.copy(listOf(f), here, move = false) })
+                    add(MenuAction("New Folder with Item", Icons.Outlined.CreateNewFolder) {
+                        scope.launch {
+                            try {
+                                val dir = FileRepository.createFolder(here.path, FileRepository.freeName(here, "New Folder").name)
+                                Operations.copy(listOf(f), dir, move = true)
+                            } catch (e: Exception) {
+                                Operations.notify(Notice(e.message ?: "The folder could not be created.", isError = true))
+                            }
+                        }
+                    })
+                },
+                buildList {
+                    if (it.isDir) add(
+                        if (it.path in s.favorites) MenuAction("Unfavorite", Icons.Outlined.StarOutline) { Prefs.update { p -> p.copy(favorites = p.favorites - it.path) } }
+                        else MenuAction("Favorite", Icons.Outlined.StarOutline) { Prefs.update { p -> p.copy(favorites = p.favorites + it.path) } },
+                    )
+                },
+                listOf(MenuAction("Delete", Icons.Outlined.Delete, destructive = true) { ask = Ask.Delete(listOf(f)) }),
+            ),
+        )
     }
 
     when (val a = ask) {

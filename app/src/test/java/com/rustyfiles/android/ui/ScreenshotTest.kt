@@ -14,6 +14,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.padding
 import androidx.test.core.app.ApplicationProvider
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.kyant.backdrop.backdrops.layerBackdrop
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.performTouchInput
 import com.rustyfiles.android.data.Prefs
 import com.rustyfiles.android.data.ThemeMode
 import com.rustyfiles.android.data.ViewMode
@@ -203,4 +206,88 @@ class ScreenshotTest {
             }
         }
     }
+
+    /** A second of silence as a WAV file, so the player has something real to open. */
+    private fun wav(f: File) {
+        val rate = 8000
+        val data = ByteArray(rate * 2)
+        val b = java.nio.ByteBuffer.allocate(44 + data.size).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        b.put("RIFF".toByteArray()).putInt(36 + data.size).put("WAVEfmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
+            .putInt(rate).putInt(rate * 2).putShort(2).putShort(16).put("data".toByteArray()).putInt(data.size).put(data)
+        f.parentFile!!.mkdirs()
+        f.writeBytes(b.array())
+    }
+
+    @Test
+    fun musicPlayer() {
+        val song = File(root, "Music/Night Drive.wav").also(::wav)
+        wav(File(root, "Music/Morning Run.wav"))
+        shoot("14-music", "Now Playing") {
+            RustyTheme(ThemeMode.Light) { androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) { com.rustyfiles.android.ui.browse.PreviewScreen(song) {} } }
+        }
+    }
+
+    @Test
+    fun videoPlayer() {
+        val clip = File(root, "Download/Holiday video.mp4")
+        shoot("15-video") { RustyTheme(ThemeMode.Light) { androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) { com.rustyfiles.android.ui.browse.PreviewScreen(clip) {} } } }
+    }
+
+    @Test
+    fun pdfViewer() {
+        val pdf = File(root, "Download/Laporan.pdf")
+        pdf.writeBytes(javaClass.classLoader!!.getResourceAsStream("office/laporan.pdf")!!.readBytes())
+        shoot("16-pdf") { RustyTheme(ThemeMode.Light) { androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) { com.rustyfiles.android.ui.browse.PreviewScreen(pdf) {} } } }
+    }
+
+    @Test
+    fun swipeBetweenTabs() {
+        FerryManager.showForTest(FerryState())
+        rule.setContent { RustyTheme(ThemeMode.Light) { AppRoot(shell, "browse", null) {} } }
+        rule.waitUntil(5_000) { rule.onAllNodes(hasText("Locations", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        rule.mainClock.autoAdvance = false
+        rule.onRoot().performTouchInput {
+            down(center)
+            moveBy(androidx.compose.ui.geometry.Offset(-width * 0.12f, 0f))
+            moveBy(androidx.compose.ui.geometry.Offset(-width * 0.3f, 0f))
+        }
+        rule.mainClock.advanceTimeBy(600)
+        rule.onRoot().captureRoboImage("$out/17-swipe-tabs.png")
+        rule.onRoot().performTouchInput { up() }
+        rule.mainClock.autoAdvance = true
+        rule.waitForIdle()
+        rule.onRoot().captureRoboImage("$out/18-swiped-to-recents.png")
+    }
+
+    private fun contextMenu(name: String, mode: ThemeMode) {
+        Prefs.update { it.copy(theme = mode, viewMode = ViewMode.List) }
+        rule.setContent {
+            RustyTheme(mode) {
+                androidx.compose.runtime.CompositionLocalProvider(LocalAppActions provides AppActions({}, {}, {}, {}, { _, _ -> }, {})) {
+                    val backdrop = com.kyant.backdrop.backdrops.rememberLayerBackdrop()
+                    Box(Modifier.fillMaxSize()) {
+                        Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
+                            val s = BrowseStack().apply { openPath(File(root, "Download").path, root.path, "On My Phone") }
+                            BrowsePane(s, 0.dp)
+                        }
+                        androidx.compose.runtime.CompositionLocalProvider(com.rustyfiles.android.ui.components.LocalBackdrop provides backdrop) {
+                            com.rustyfiles.android.ui.components.ContextMenuHost()
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitUntil(5_000) { rule.onAllNodes(hasText("budget", substring = true)).fetchSemanticsNodes().isNotEmpty() }
+        rule.onNode(hasText("budget.xlsx")).performTouchInput { longClick() }
+        rule.waitForIdle()
+        rule.mainClock.advanceTimeBy(800)
+        rule.onRoot().captureRoboImage("$out/$name.png")
+    }
+
+    @Test
+    fun contextMenuDark() = contextMenu("19-context-menu-dark", ThemeMode.Dark)
+
+    @Test
+    fun contextMenuLight() = contextMenu("20-context-menu-light", ThemeMode.Light)
 }
+

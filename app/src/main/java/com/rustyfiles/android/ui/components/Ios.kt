@@ -1,5 +1,18 @@
 package com.rustyfiles.android.ui.components
 
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.highlight.Highlight
+import com.kyant.backdrop.shadow.Shadow
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -337,21 +350,54 @@ val TabBarSpace = 86.dp
  * The iOS 26 tab bar: a capsule of liquid glass floating over the content, which scrolls on beneath it. The selected tab sits in a
  * lighter pill that slides between tabs.
  */
+/**
+ * The iOS 26 tab bar: a floating glass capsule whose selection is a drop of liquid glass. The drop follows the pages
+ * as they are swiped ([position] is the pager's page plus its offset), can be dragged along the bar itself, and while
+ * it moves it lifts and swells into a convex lens that magnifies the icons under it.
+ */
 @Composable
-fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit, modifier: Modifier = Modifier) {
+fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit, modifier: Modifier = Modifier, position: Float? = null) {
     val c = Ios.colors
     val index = items.indexOfFirst { it.key == selected }.coerceAtLeast(0)
+    val outer = LocalBackdrop.current
+    val real = outer != null && GlassConfig.realGlass
+    val icons = rememberLayerBackdrop()
+    var dragging by remember { mutableStateOf(false) }
+    var dragX by remember { mutableFloatStateOf(0f) }
+    val settled by animateFloatAsState(index.toFloat(), spring(dampingRatio = 0.72f, stiffness = 420f), label = "tab")
     Box(
         modifier.windowInsetsPadding(WindowInsets.navigationBars).padding(start = 20.dp, end = 20.dp, bottom = 10.dp)
             .widthIn(max = 520.dp).fillMaxWidth().height(64.dp).liquidGlass(CircleShape),
     ) {
-        BoxWithConstraints(Modifier.fillMaxSize().padding(4.dp)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().padding(4.dp).pointerInput(items.size) {
+                val w = size.width / items.size.toFloat()
+                detectHorizontalDragGestures(
+                    onDragStart = { o -> dragging = true; dragX = o.x },
+                    onDragEnd = {
+                        dragging = false
+                        onSelect(items[(dragX / w).toInt().coerceIn(0, items.lastIndex)].key)
+                    },
+                    onDragCancel = { dragging = false },
+                ) { change, amount ->
+                    change.consume()
+                    dragX = (dragX + amount).coerceIn(0f, size.width.toFloat())
+                }
+            },
+        ) {
             val w = maxWidth / items.size
-            val x by animateDpAsState(w * index, spring(dampingRatio = 0.72f, stiffness = 420f), label = "tab")
-            Box(Modifier.offset(x = x).width(w).fillMaxHeight().clip(CircleShape).background(if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.07f)))
-            Row(Modifier.fillMaxSize()) {
-                for (t in items) {
-                    val sel = t.key == selected
+            val wPx = constraints.maxWidth / items.size.toFloat()
+            val pos = when {
+                dragging -> (dragX / wPx - 0.5f).coerceIn(0f, items.lastIndex.toFloat())
+                position != null -> position.coerceIn(0f, items.lastIndex.toFloat())
+                else -> settled
+            }
+            val moving = dragging || (position != null && kotlin.math.abs(position - kotlin.math.round(position)) > 0.02f)
+            val lift by animateFloatAsState(if (moving) 1f else 0f, spring(dampingRatio = 0.6f, stiffness = 380f), label = "lift")
+            val near = kotlin.math.round(pos).toInt()
+            Row(Modifier.fillMaxSize().then(if (real) Modifier.layerBackdrop(icons) else Modifier)) {
+                items.forEachIndexed { i, t ->
+                    val sel = i == near
                     Column(
                         Modifier.weight(1f).fillMaxHeight().clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onSelect(t.key) },
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -368,6 +414,32 @@ fun TabBar(items: List<TabItem>, selected: String, onSelect: (String) -> Unit, m
                         Text(t.label, style = IosType.caption2.copy(fontWeight = FontWeight.SemiBold), color = if (sel) c.tint else c.label)
                     }
                 }
+            }
+            val drop = Modifier.offset(x = w * pos).width(w).fillMaxHeight()
+            // at rest: a quiet capsule behind a sharp icon
+            Box(drop.graphicsLayer { alpha = 1f - lift }.clip(CircleShape).background(if (c.dark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.07f)))
+            // moving: the capsule lifts into a convex drop of glass that bends and magnifies what's under it
+            if (real) {
+                val both = rememberCombinedBackdrop(outer!!, icons)
+                val dark = c.dark
+                Box(
+                    drop.graphicsLayer {
+                        // pops out of the capsule and swells a little past it
+                        val s = 1.16f * lift
+                        scaleX = s
+                        scaleY = s
+                    }.drawBackdrop(
+                        backdrop = both,
+                        shape = { CircleShape },
+                        effects = {
+                            vibrancy()
+                            lens((8f + 6f * lift).dp.toPx(), (8f + 14f * lift).dp.toPx(), depthEffect = true, chromaticAberration = true)
+                        },
+                        highlight = { Highlight.Default.copy(alpha = if (dark) 0.7f else 1f) },
+                        shadow = { Shadow(radius = 16.dp, color = Color.Black.copy(alpha = if (dark) 0.35f else 0.14f)) },
+                        onDrawSurface = { drawRect(if (dark) Color.White.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.12f)) },
+                    ),
+                )
             }
         }
     }

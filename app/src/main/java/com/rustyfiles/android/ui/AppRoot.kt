@@ -1,5 +1,9 @@
 package com.rustyfiles.android.ui
 
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.snapshotFlow
 import com.rustyfiles.android.SHARE_NAME
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
@@ -162,6 +166,16 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
         TabItem("settings", "Settings", Icons.Rounded.Settings),
     )
 
+    // phones: the tabs are pages side by side, swiped like the Claude app; the tab bar's glass drop follows the swipe
+    val pager = rememberPagerState(initialPage = tabs.indexOfFirst { it.key == tab }.coerceAtLeast(0)) { tabs.size }
+    LaunchedEffect(tab) {
+        val i = tabs.indexOfFirst { it.key == tab }.coerceAtLeast(0)
+        if (pager.currentPage != i && !pager.isScrollInProgress) pager.animateScrollToPage(i, animationSpec = spring(dampingRatio = 0.86f, stiffness = 380f))
+    }
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }.collect { tab = tabs[it].key }
+    }
+
     // everything the floating glass (tab bar, operations, banners, offers) refracts: the content under it
     val backdrop = rememberLayerBackdrop()
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -178,11 +192,13 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
                         }
                     }
                 } else {
-                    Content(tab, left, right, false, TabBarSpace + navInset, shell)
+                    HorizontalPager(pager, Modifier.fillMaxSize(), key = { tabs[it].key }) { page ->
+                        Content(tabs[page].key, left, right, false, TabBarSpace + navInset, shell)
+                    }
                 }
             }
             androidx.compose.runtime.CompositionLocalProvider(com.rustyfiles.android.ui.components.LocalBackdrop provides backdrop) {
-            if (!wide) TabBar(tabs, tab, onSelect = { tab = it }, modifier = Modifier.align(Alignment.BottomCenter))
+            if (!wide) TabBar(tabs, tab, onSelect = { tab = it }, modifier = Modifier.align(Alignment.BottomCenter), position = pager.currentPage + pager.currentPageOffsetFraction)
             // operations, above the tab bar
             Column(Modifier.align(Alignment.BottomCenter).padding(bottom = if (wide) 16.dp + navInset else TabBarSpace + navInset + 4.dp).widthIn(max = 520.dp).fillMaxWidth()) {
                 AnimatedVisibility(opsBar, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
@@ -244,6 +260,8 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
                     notice = null
                 }
             }
+            // long-press menus, above everything in the window
+            com.rustyfiles.android.ui.components.ContextMenuHost()
             }
         }
 

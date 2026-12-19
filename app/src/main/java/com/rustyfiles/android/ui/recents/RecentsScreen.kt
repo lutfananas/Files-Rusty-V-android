@@ -13,6 +13,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Info
+import com.rustyfiles.android.ui.components.ContextMenu
+import com.rustyfiles.android.ui.components.MenuAction
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Info
@@ -116,14 +120,20 @@ fun RecentsScreen(bottomPadding: Dp) {
             )
         }
     }
-    menu?.let { it ->
+    LaunchedEffect(menu) {
+        val it = menu ?: return@LaunchedEffect
+        menu = null
         val f = File(it.path)
-        ActionSheet(true, it.name, it.file.parent, listOf(
-            SheetAction("Show in Folder", Icons.Rounded.Folder) { actions.showInBrowse(f.parent ?: return@SheetAction) },
-            SheetAction("Open With…", Icons.AutoMirrored.Rounded.OpenInNew) { Opener.open(ctx, f) },
-            SheetAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) },
-            SheetAction("Send with $SHARE_NAME", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) },
-            SheetAction("Get Info", Icons.Rounded.Info) { actions.info(f) },
-        )) { menu = null }
+        ContextMenu.show(
+            top = listOf(
+                MenuAction("Show", Icons.Rounded.Folder) { f.parent?.let { p -> actions.showInBrowse(p) } },
+                MenuAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) },
+                MenuAction("Send", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) },
+            ),
+            groups = listOf(
+                listOf(MenuAction("Open With…", Icons.AutoMirrored.Outlined.OpenInNew) { Opener.open(ctx, f) }),
+                listOf(MenuAction("Get Info", Icons.Outlined.Info) { actions.info(f) }),
+            ),
+        )
     }
 }

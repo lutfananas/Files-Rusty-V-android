@@ -49,6 +49,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.rustyfiles.android.data.FileKind
+import com.rustyfiles.android.data.OfficeHtml
+import com.rustyfiles.android.ui.preview.AudioPlayer
+import com.rustyfiles.android.ui.preview.DocumentView
+import com.rustyfiles.android.ui.preview.PdfView
+import com.rustyfiles.android.ui.preview.Unavailable
+import com.rustyfiles.android.ui.preview.VideoActions
+import com.rustyfiles.android.ui.preview.VideoScreen
 import com.rustyfiles.android.data.FileRepository
 import com.rustyfiles.android.data.Format
 import com.rustyfiles.android.ui.LocalAppActions
@@ -67,8 +74,9 @@ import java.io.File
 private const val TEXT_PREVIEW_BYTES = 512 * 1024
 
 /**
- * Quick Look (rustyfiles' preview on Space): pictures with pinch-zoom, text and code, and for everything else the file's
- * card with Open With. Full screen, over every tab.
+ * Quick Look (rustyfiles' preview on Space), full screen over every tab: pictures with pinch-zoom, video and music that
+ * play at once, PDFs, Word, Excel and PowerPoint documents, text and code; for anything else the file's card with
+ * Open With.
  */
 @Composable
 fun PreviewScreen(file: File, onClose: () -> Unit) {
@@ -77,9 +85,21 @@ fun PreviewScreen(file: File, onClose: () -> Unit) {
     val c = Ios.colors
     val kind = FileKind.of(file.name)
     BackHandler { onClose() }
+    val open: (File) -> Unit = { Opener.open(ctx, it) }
+    if (kind == FileKind.Video) {
+        VideoScreen(file, onClose, open) {
+            VideoActions {
+                BarIcon(Icons.Rounded.IosShare, "Share") { Opener.share(ctx, listOf(file)) }
+                BarIcon(Icons.Rounded.Wifi, "Send with $SHARE_NAME") { actions.sendWithFerry(listOf(file.absolutePath)) }
+                BarIcon(Icons.Rounded.Info, "Info") { actions.info(file) }
+                BarIcon(Icons.AutoMirrored.Rounded.OpenInNew, "Open with") { open(file) }
+            }
+        }
+        return
+    }
     Column(Modifier.fillMaxSize().background(if (kind == FileKind.Image) androidx.compose.ui.graphics.Color.Black else c.background)) {
         NavBar(
-            title = file.name,
+            title = if (kind == FileKind.Audio) "Now Playing" else file.name,
             collapsed = true,
             leading = { BarButton("Done", bold = true) { onClose() } },
             trailing = { BarIcon(Icons.Rounded.Info, "Info") { actions.info(file) } },
@@ -87,8 +107,13 @@ fun PreviewScreen(file: File, onClose: () -> Unit) {
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
                 kind == FileKind.Image && file.extension.lowercase() != "svg" -> ZoomableImage(file)
-                kind == FileKind.Text || kind == FileKind.Code || file.length() == 0L -> TextPreview(file)
-                else -> FileCard(file)
+                file.length() == 0L -> TextPreview(file)
+                kind == FileKind.Audio -> AudioPlayer(file, open)
+                kind == FileKind.Pdf -> PdfView(file, open)
+                OfficeHtml.canRender(file.name) -> DocumentView(file, open)
+                kind == FileKind.Text || kind == FileKind.Code -> TextPreview(file)
+                kind == FileKind.Document -> Unavailable(file, "Older and Apple formats (.doc, .xls, .ppt, Pages, Numbers, Keynote) can't be previewed here yet.", open)
+                else -> Unavailable(file, null, open)
             }
         }
         Column(Modifier.fillMaxWidth().background(c.bar)) {
@@ -153,22 +178,5 @@ private fun TextPreview(file: File) {
             color = c.label,
             modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()).padding(16.dp),
         )
-    }
-}
-
-@Composable
-private fun FileCard(file: File) {
-    val ctx = LocalContext.current
-    val c = Ios.colors
-    val item = com.rustyfiles.android.data.FileItem(file.name, file.absolutePath, false, file.length(), file.lastModified())
-    Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center) {
-        FileIcon(item, 120.dp)
-        Spacer(Modifier.height(20.dp))
-        Text(file.name, style = IosType.title3, color = c.label, textAlign = androidx.compose.ui.text.style.TextAlign.Center)
-        Spacer(Modifier.height(4.dp))
-        Text("${FileRepository.mimeOf(file.name)} · ${Format.size(file.length())}", style = IosType.subhead, color = c.secondaryLabel)
-        Text(Format.date(file.lastModified()), style = IosType.subhead, color = c.secondaryLabel)
-        Spacer(Modifier.height(28.dp))
-        PillButton("Open With…", icon = Icons.AutoMirrored.Rounded.OpenInNew, modifier = Modifier.size(width = 240.dp, height = 50.dp)) { Opener.open(ctx, file) }
     }
 }

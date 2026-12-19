@@ -12,12 +12,28 @@ Windows, macOS and Linux.
 | --- | --- | --- |
 | ![](docs/screenshots/03-folder-list.png) | ![](docs/screenshots/05-ferry.png) | ![](docs/screenshots/06-ferry-offer.png) |
 | ![](docs/screenshots/04-folder-grid-dark.png) | ![](docs/screenshots/07-settings.png) | ![](docs/screenshots/08-tablet.png) |
+| ![](docs/screenshots/19-context-menu-dark.png) | ![](docs/screenshots/14-music.png) | ![](docs/screenshots/office-docx.png) |
 
 ## Features
 
 - **File manager**: internal storage and SD cards, list/grid, natural sort, hidden files,
   search, recents, favorites, copy/move/rename/delete with progress and cancel, new
-  folder/file, Quick Look preview (images, video thumbnails, text), share, open with.
+  folder/file, share, open with. Swipe left and right between the tabs; the tab bar's selection is a
+  drop of liquid glass that follows the swipe (or a drag along the bar) and swells into a convex lens.
+  A long press lifts the iOS 26 context menu over the item (Copy, Move, Share; Get Info, Rename,
+  Compress, Duplicate, New Folder with Item; Favorite; Delete).
+- **Quick Look in the app**, nothing to "open with":
+  - video plays at once full screen (Media3 ExoPlayer): tap for controls, double-tap a side to skip 10 s,
+    scrubber, mute; formats the phone can't decode fall back to Open With;
+  - music plays at once in a Now Playing screen (artwork and tags from the file), Next and Previous
+    walk the other songs in the folder;
+  - PDF pages are drawn by Android's PdfRenderer: scroll, pinch or double-tap to zoom;
+  - Word, Excel and PowerPoint (`.docx`, `.xlsx`, `.pptx`), OpenDocument (`.odt`, `.ods`, `.odp`) and
+    CSV are converted on the phone into plain HTML (headings, styles, lists, tables, merged cells,
+    pictures, number/date/currency formats, sheet tabs, slides laid out from their layouts and themes)
+    and shown in a WebView with JavaScript, file and network access off. Old binary `.doc`/`.xls`/`.ppt`
+    and Apple formats still go to Open With;
+  - pictures with pinch-zoom, text and code.
 - **Archives** (Rust, `rf-archive`): browse zip, 7z, rar, tar, tar.gz/xz/zst/bz2 and more
   like folders; extract all or selected items, smart extract (no doubled folder),
   password-protected archives; compress to zip, 7z, tar.zst, tar, tar.gz with optional password.
