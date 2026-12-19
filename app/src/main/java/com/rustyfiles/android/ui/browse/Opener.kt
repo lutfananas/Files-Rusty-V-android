@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.browse
 
+import com.rustyfiles.android.SHARE_NAME
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.Context
@@ -29,7 +30,7 @@ object Opener {
     fun share(context: Context, files: List<File>) {
         val list = files.filter { it.isFile }
         if (list.isEmpty()) {
-            Operations.notify(Notice("Folders can't be shared to other apps. Compress them or send them with Ferry.", isError = true))
+            Operations.notify(Notice("Folders can't be shared to other apps. Compress them or send them with $SHARE_NAME.", isError = true))
             return
         }
         val uris = ArrayList(list.map { uri(context, it) })

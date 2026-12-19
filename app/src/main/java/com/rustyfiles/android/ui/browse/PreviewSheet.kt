@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.browse
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -94,7 +95,7 @@ fun PreviewScreen(file: File, onClose: () -> Unit) {
             HorizontalDivider(thickness = 0.5.dp, color = c.separator)
             Row(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.navigationBars).height(50.dp), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { BarIcon(Icons.Rounded.IosShare, "Share") { Opener.share(ctx, listOf(file)) } }
-                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { BarIcon(Icons.Rounded.Wifi, "Send with Ferry") { actions.sendWithFerry(listOf(file.absolutePath)) } }
+                Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { BarIcon(Icons.Rounded.Wifi, "Send with $SHARE_NAME") { actions.sendWithFerry(listOf(file.absolutePath)) } }
                 Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { BarIcon(Icons.AutoMirrored.Rounded.OpenInNew, "Open with") { Opener.open(ctx, file) } }
             }
         }

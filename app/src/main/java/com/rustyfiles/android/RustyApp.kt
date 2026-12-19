@@ -16,11 +16,11 @@ class RustyApp : Application(), SingletonImageLoader.Factory {
         Prefs.init(this)
         FerryManager.init(this)
         val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(NotificationChannel(FerryManager.CHANNEL_OFFERS, "Ferry offers", NotificationManager.IMPORTANCE_HIGH).apply {
+        nm.createNotificationChannel(NotificationChannel(FerryManager.CHANNEL_OFFERS, "$SHARE_NAME offers", NotificationManager.IMPORTANCE_HIGH).apply {
             description = "Another device wants to send you files"
         })
-        nm.createNotificationChannel(NotificationChannel(FerryManager.CHANNEL_SERVICE, "Ferry receiving", NotificationManager.IMPORTANCE_LOW).apply {
-            description = "Shown while Ferry can receive files in the background"
+        nm.createNotificationChannel(NotificationChannel(FerryManager.CHANNEL_SERVICE, "$SHARE_NAME receiving", NotificationManager.IMPORTANCE_LOW).apply {
+            description = "Shown while $SHARE_NAME can receive files in the background"
         })
     }
 

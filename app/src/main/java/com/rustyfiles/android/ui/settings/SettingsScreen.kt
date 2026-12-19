@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.settings
 
+import com.rustyfiles.android.SHARE_NAME
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -101,8 +102,8 @@ fun SettingsScreen(bottomPadding: Dp, hasAllFiles: Boolean, onAllFiles: () -> Un
                 }
             }
             item {
-                Section(header = "Ferry", footer = "Ferry sends files between rustyfiles devices on the same network, encrypted end to end (QUIC, TLS 1.3), like AirDrop.") {
-                    Cell("Ferry", icon = { SettingsIcon(Icons.Rounded.Wifi, c.tint) }) {
+                Section(header = SHARE_NAME, footer = "$SHARE_NAME sends files between this phone and rustyfiles on the same network (where it is called Ferry), encrypted end to end (QUIC, TLS 1.3), like AirDrop.") {
+                    Cell(SHARE_NAME, icon = { SettingsIcon(Icons.Rounded.Wifi, c.tint) }) {
                         IosSwitch(s.ferryEnabled, { v ->
                             Prefs.update { it.copy(ferryEnabled = v) }
                             if (v) FerryManager.start() else FerryManager.stop()
@@ -130,7 +131,7 @@ fun SettingsScreen(bottomPadding: Dp, hasAllFiles: Boolean, onAllFiles: () -> Un
             }
             item {
                 Text(
-                    "An Android port of rustyfiles (MIT). Its archive engine and Ferry are the original Rust crates.",
+                    "An Android port of rustyfiles (MIT). Its archive engine and $SHARE_NAME (Ferry) are the original Rust crates.",
                     style = IosType.footnote, color = c.tertiaryLabel, textAlign = TextAlign.Center,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp),
                 )
@@ -140,7 +141,7 @@ fun SettingsScreen(bottomPadding: Dp, hasAllFiles: Boolean, onAllFiles: () -> Un
     }
     editName?.let { n ->
         IosAlert(
-            "Device Name", "How other devices see this phone in Ferry.",
+            "Device Name", "How other devices see this phone in $SHARE_NAME.",
             field = n, onFieldChange = { editName = it },
             buttons = listOf(AlertButton("Cancel") {}, AlertButton("Save", bold = true) {
                 val v = n.trim().take(60)

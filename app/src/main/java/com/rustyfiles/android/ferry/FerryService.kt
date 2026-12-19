@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ferry
 
+import com.rustyfiles.android.SHARE_NAME
 import android.app.Notification
 import android.app.PendingIntent
 import android.app.Service
@@ -46,7 +47,7 @@ class FerryService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, FerryService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         return NotificationCompat.Builder(this, FerryManager.CHANNEL_SERVICE)
             .setSmallIcon(R.drawable.ic_ferry)
-            .setContentTitle("Ferry is on")
+            .setContentTitle("$SHARE_NAME is on")
             .setContentText("Nearby rustyfiles devices can send you files")
             .setOngoing(true)
             .setSilent(true)

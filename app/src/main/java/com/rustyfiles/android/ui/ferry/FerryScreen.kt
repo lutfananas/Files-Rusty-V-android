@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.ferry
 
+import com.rustyfiles.android.SHARE_NAME
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -132,9 +133,9 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
     }
 
     Column(Modifier.fillMaxSize().background(c.background)) {
-        NavBar("Ferry", collapsed, trailing = { BarIcon(Icons.Rounded.Refresh, "Look again", enabled = s.running) { FerryManager.refresh() } })
+        NavBar(SHARE_NAME, collapsed, trailing = { BarIcon(Icons.Rounded.Refresh, "Look again", enabled = s.running) { FerryManager.refresh() } })
         LazyColumn(state = list, modifier = Modifier.weight(1f)) {
-            item { LargeTitle("Ferry") }
+            item { LargeTitle(SHARE_NAME) }
             item {
                 Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                     Radar(active = s.running && s.ready, modifier = Modifier.height(220.dp).fillMaxWidth()) {
@@ -143,11 +144,11 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                     Text(settings.ferryName, style = IosType.title3, color = c.label)
                     Text(
                         when {
-                            !settings.ferryEnabled -> "Ferry is off"
+                            !settings.ferryEnabled -> "$SHARE_NAME is off"
                             !s.running -> s.problem ?: "Starting…"
                             s.visibility == 0 -> "Receiving off · you can still send"
                             s.visibility == 1 -> "Paired devices can send to you"
-                            else -> "Visible to everyone nearby while Ferry is open (at most 10 minutes)"
+                            else -> "Visible to everyone nearby while $SHARE_NAME is open (at most 10 minutes)"
                         },
                         style = IosType.footnote, color = c.secondaryLabel, textAlign = TextAlign.Center,
                         modifier = Modifier.padding(horizontal = 32.dp),
@@ -156,19 +157,19 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
                 }
             }
             if (needPermission) item {
-                Section(footer = "Android 17 asks before an app may talk to other devices on your Wi-Fi. Ferry needs it to find rustyfiles on your PC.") {
+                Section(footer = "Android 17 asks before an app may talk to other devices on your Wi-Fi. $SHARE_NAME needs it to find your Mac or PC.") {
                     Cell("Allow Local Network Access", icon = { SettingsIcon(Icons.Rounded.Lock, c.blue) }, titleColor = c.tint, divider = false, onClick = onRequestPermission)
                 }
             }
             if (!settings.ferryEnabled) item {
                 Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    PillButton("Turn On Ferry", icon = Icons.Rounded.Wifi, modifier = Modifier.fillMaxWidth()) {
+                    PillButton("Turn On $SHARE_NAME", icon = Icons.Rounded.Wifi, modifier = Modifier.fillMaxWidth()) {
                         Prefs.update { it.copy(ferryEnabled = true) }
                         FerryManager.start()
                     }
                 }
             } else item {
-                Section(header = "Receiving", footer = "Ferry works with rustyfiles on Windows, macOS and Linux on the same network, and other Android phones running it.") {
+                Section(header = "Receiving", footer = "$SHARE_NAME works with rustyfiles on Windows, macOS and Linux on the same network (there it is called Ferry), and with other Android phones running this app.") {
                     Box(Modifier.padding(12.dp)) {
                         Segmented(listOf("Off", "Paired Only", "Everyone"), s.visibility, { FerryManager.setVisibility(it) })
                     }
@@ -267,7 +268,7 @@ fun FerryScreen(bottomPadding: Dp, onRequestPermission: () -> Unit) {
     }
     address?.let { a ->
         IosAlert(
-            "Send to Address", "The other device's address and Ferry port, as host:port. Another Android phone shows it at the bottom of its Ferry screen.",
+            "Send to Address", "The other device's address and port, as host:port. Another Android phone shows it at the bottom of its $SHARE_NAME screen.",
             field = a, onFieldChange = { address = it }, fieldPlaceholder = "192.168.1.20:52000",
             buttons = listOf(AlertButton("Cancel") {}, AlertButton("Choose Files", bold = true) {
                 sendTo = null

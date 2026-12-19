@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.ferry
 
+import com.rustyfiles.android.SHARE_NAME
 import com.rustyfiles.android.ui.components.dialogFill
 import com.rustyfiles.android.ui.components.glass
 import com.rustyfiles.android.ui.components.liquidGlass
@@ -189,7 +190,7 @@ fun OfferCard(name: String, id: String, os: String, trusted: Boolean, what: Stri
         Modifier.widthIn(max = 360.dp).fillMaxWidth().liquidGlass(RoundedCornerShape(36.dp), tint = c.dialogFill(true)).padding(22.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("Ferry", style = IosType.footnote.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel)
+        Text(SHARE_NAME, style = IosType.footnote.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel)
         Spacer(Modifier.height(14.dp))
         PeerAvatar(name, id, os, 72.dp, trusted)
         Spacer(Modifier.height(12.dp))

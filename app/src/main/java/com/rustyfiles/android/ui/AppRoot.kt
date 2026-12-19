@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
@@ -157,7 +158,7 @@ fun AppRoot(shell: Shell, tabRequest: String?, shared: List<String>?, onSharedHa
     val tabs = listOf(
         TabItem("browse", "Browse", Icons.Rounded.Folder),
         TabItem("recents", "Recents", Icons.Rounded.History),
-        TabItem("ferry", "Ferry", Icons.Rounded.Wifi, badge = ferry.offers.size),
+        TabItem("ferry", SHARE_NAME, Icons.Rounded.Wifi, badge = ferry.offers.size),
         TabItem("settings", "Settings", Icons.Rounded.Settings),
     )
 

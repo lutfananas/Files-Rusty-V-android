@@ -256,6 +256,8 @@ class WebShareServer(
             .replace("{{all}}", all)
             .replace("{{list}}", list)
             .replace("{{key}}", key)
+            .replace("{{brand}}", com.rustyfiles.android.SHARE_NAME)
+            .replace("{{inbox}}", esc("${inbox.parentFile?.name ?: "Download"}/${inbox.name}"))
     }
 
     companion object {
@@ -340,12 +342,12 @@ footer{color:var(--sec);font-size:13px;text-align:center;margin-top:28px}
 input[type=file]{display:none}
 </style></head>
 <body><main>
-<div class="brand">rustyfiles · Ferry</div>
+<div class="brand">rustyfiles · {{brand}}</div>
 <h1>{{device}}</h1>
 <p class="sub">{{summary}}</p>
 {{all}}
 {{list}}
-<label class="drop" id="drop"><b>Drop files here</b>or click to choose. They go to the phone's Download/Ferry folder.<input id="pick" type="file" multiple></label>
+<label class="drop" id="drop"><b>Drop files here</b>or click to choose. They go to the phone's {{inbox}} folder.<input id="pick" type="file" multiple></label>
 <div class="card" id="ups" style="margin-top:10px"></div>
 <footer>Keep the share open on the phone until you're done. Both devices must be on the same Wi-Fi.</footer>
 </main>

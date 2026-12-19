@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.share
 
+import com.rustyfiles.android.SHARE_NAME
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.foundation.background
@@ -145,7 +146,7 @@ fun WebShareSheet(paths: List<String>, onDismiss: () -> Unit, autoStart: Boolean
     }
 }
 
-private fun shortInbox(): String = com.rustyfiles.android.data.Prefs.settings.value.ferryInbox.substringAfter("/emulated/0/", "").ifEmpty { "Download/Ferry" }
+private fun shortInbox(): String = com.rustyfiles.android.data.Prefs.settings.value.ferryInbox.substringAfter("/emulated/0/", "").ifEmpty { "Download/$SHARE_NAME" }
 
 @Composable
 private fun Step(n: Int, text: String) {

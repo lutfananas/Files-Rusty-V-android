@@ -74,6 +74,8 @@ class WebShareServerTest {
         // kept for a look in a real browser
         File("build/outputs/roborazzi").apply { mkdirs() }.resolve("web-share-page.html").writeText(html)
         assertTrue(html.contains("Pixel &lt;10&gt;"))
+        assertTrue(html.contains("rustyfiles · iShareXO"))
+        assertTrue(html.contains("inbox folder") || html.contains("/inbox folder"))
         assertFalse(html.contains("Pixel <10>"))
         assertTrue(html.contains("/${server.key}/f/0"))
         assertTrue(html.contains("/${server.key}/all"))

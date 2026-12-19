@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.browse
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -145,7 +146,7 @@ fun BrowseHome(stack: BrowseStack, bottomPadding: Dp) {
                     quick.forEach { (name, dir, iv) ->
                         Cell(name, icon = { SettingsIcon(iv.first, iv.second) }, chevron = true, onClick = { openIn(File(primary.path, dir).absolutePath) })
                     }
-                    Cell("Ferry Inbox", subtitle = "Files received from nearby devices", icon = { SettingsIcon(Icons.Rounded.Wifi, c.tint) }, chevron = true, divider = false, onClick = {
+                    Cell("$SHARE_NAME Inbox", subtitle = "Files received from nearby devices", icon = { SettingsIcon(Icons.Rounded.Wifi, c.tint) }, chevron = true, divider = false, onClick = {
                         File(settings.ferryInbox).mkdirs()
                         openIn(settings.ferryInbox)
                     })

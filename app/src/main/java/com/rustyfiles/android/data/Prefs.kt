@@ -20,11 +20,18 @@ data class Settings(
     val ferryName: String = Build.MODEL ?: "Android",
     val ferryVisibility: Int = 1,
     val ferryAutoAcceptTrusted: Boolean = true,
-    val ferryInbox: String = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Ferry").absolutePath,
+    val ferryInbox: String = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), com.rustyfiles.android.SHARE_NAME).absolutePath,
     val favorites: List<String> = emptyList(),
 )
 
 object Prefs {
+    /** Before the rename, received files went to Download/Ferry: keep using it where it already holds files. */
+    @Suppress("DEPRECATION")
+    private fun legacyInbox(): String? {
+        val old = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Ferry")
+        return old.absolutePath.takeIf { old.isDirectory && !old.list().isNullOrEmpty() }
+    }
+
     private lateinit var sp: SharedPreferences
     private val _settings = MutableStateFlow(Settings())
     val settings: StateFlow<Settings> = _settings
@@ -46,7 +53,7 @@ object Prefs {
             ferryName = sp.getString("ferryName", null)?.takeIf { it.isNotBlank() } ?: d.ferryName,
             ferryVisibility = sp.getInt("ferryVis", 1),
             ferryAutoAcceptTrusted = sp.getBoolean("ferryAuto", true),
-            ferryInbox = sp.getString("ferryInbox", null) ?: d.ferryInbox,
+            ferryInbox = sp.getString("ferryInbox", null) ?: legacyInbox() ?: d.ferryInbox,
             favorites = sp.getString("favorites", "")!!.split('\n').filter { it.isNotBlank() },
         )
     }

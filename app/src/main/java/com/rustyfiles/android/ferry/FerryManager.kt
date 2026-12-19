@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ferry
 
+import com.rustyfiles.android.SHARE_NAME
 import android.Manifest
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -171,7 +172,7 @@ object FerryManager : FerryListener {
                 FerryService.start(app)
                 becomeVisibleForScreen()
             } catch (e: Exception) {
-                _state.update { it.copy(running = false, problem = e.message ?: "Ferry could not start") }
+                _state.update { it.copy(running = false, problem = e.message ?: "$SHARE_NAME could not start") }
             } finally {
                 starting.set(false)
             }
@@ -349,7 +350,7 @@ object FerryManager : FerryListener {
             try {
                 if (FerryCore.isRunning()) f()
             } catch (e: Exception) {
-                Operations.notify(Notice(e.message ?: "Ferry error", isError = true))
+                Operations.notify(Notice(e.message ?: "$SHARE_NAME error", isError = true))
             }
         }
     }

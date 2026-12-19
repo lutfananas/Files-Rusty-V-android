@@ -23,8 +23,8 @@ android {
         applicationId = "com.rustyfiles.android"
         minSdk = 30
         targetSdk = 37
-        versionCode = 4
-        versionName = "1.2.0"
+        versionCode = 5
+        versionName = "1.2.1"
         ndk { abiFilters += abis }
     }
 

@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.recents
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -121,7 +122,7 @@ fun RecentsScreen(bottomPadding: Dp) {
             SheetAction("Show in Folder", Icons.Rounded.Folder) { actions.showInBrowse(f.parent ?: return@SheetAction) },
             SheetAction("Open With…", Icons.AutoMirrored.Rounded.OpenInNew) { Opener.open(ctx, f) },
             SheetAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) },
-            SheetAction("Send with Ferry", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) },
+            SheetAction("Send with $SHARE_NAME", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) },
             SheetAction("Get Info", Icons.Rounded.Info) { actions.info(f) },
         )) { menu = null }
     }

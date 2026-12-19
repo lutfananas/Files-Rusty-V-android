@@ -71,7 +71,7 @@ class ScreenshotTest {
         file("Download/budget.xlsx", 48_000)
         file("Download/main.rs", 9_000)
         file("Download/Holiday video.mp4", 92_000_000)
-        File(root, "Download/Ferry").mkdirs()
+        File(root, "Download/iShareXO").mkdirs()
     }
 
     private fun shoot(name: String, wait: String? = null, content: @Composable () -> Unit) {

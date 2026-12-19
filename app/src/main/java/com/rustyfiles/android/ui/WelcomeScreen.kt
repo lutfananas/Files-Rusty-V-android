@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -62,7 +63,7 @@ fun WelcomeScreen(onAllow: () -> Unit) {
             Spacer(Modifier.height(32.dp))
             Feature(Icons.Rounded.Bolt, c.tint, "Never waits on the disk", "Folders, thumbnails and every copy run off the screen's thread.")
             Feature(Icons.Rounded.Archive, c.purple, "Archives open like folders", "zip, 7z, rar, iso and tar, with rustyfiles' own Rust engine.")
-            Feature(Icons.Rounded.Wifi, c.blue, "Ferry", "Send files to rustyfiles on your Windows, Mac or Linux PC, like AirDrop.")
+            Feature(Icons.Rounded.Wifi, c.blue, SHARE_NAME, "Send files to your Mac or PC like AirDrop: to rustyfiles there, or to any browser.")
             Spacer(Modifier.height(32.dp))
             Text(
                 "rustyfiles needs access to all files to manage them. Nothing leaves your phone unless you send it.",

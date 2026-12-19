@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.browse
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -217,7 +218,7 @@ fun FolderPage(stack: BrowseStack, loc: Loc.Folder, bottomPadding: androidx.comp
                     items == null -> { { Box(Modifier.fillMaxWidth().padding(48.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = c.tint, strokeWidth = 2.dp) } } }
                     error != null -> { { EmptyState(title = "Can't open this folder", message = error) } }
                     query.isNotBlank() && !searching -> { { EmptyState(title = "No Results", message = "Nothing in “${loc.title}” matches “$query”.") } }
-                    query.isBlank() -> { { EmptyState(icon = Icons.Rounded.Folder, title = "Folder is empty", message = "Paste, extract or receive files with Ferry to fill it.") } }
+                    query.isBlank() -> { { EmptyState(icon = Icons.Rounded.Folder, title = "Folder is empty", message = "Paste, extract or receive files with $SHARE_NAME to fill it.") } }
                     else -> null
                 },
                 meta = if (query.isNotBlank()) { it -> it.file.parent?.removePrefix(loc.path)?.ifEmpty { "/" }?.let { p -> "in $p · ${it.meta()}" } ?: it.meta() } else null,
@@ -268,7 +269,7 @@ fun FolderPage(stack: BrowseStack, loc: Loc.Folder, bottomPadding: androidx.comp
         val list = buildList {
             if (!it.isDir) add(SheetAction("Open With…", Icons.AutoMirrored.Rounded.OpenInNew) { Opener.open(ctx, f) })
             if (!it.isDir) add(SheetAction("Share", Icons.Rounded.IosShare) { Opener.share(ctx, listOf(f)) })
-            add(SheetAction("Send with Ferry", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) })
+            add(SheetAction("Send with $SHARE_NAME", Icons.Rounded.Wifi) { actions.sendWithFerry(listOf(it.path)) })
             add(SheetAction("Copy", Icons.Rounded.ContentCopy) { Clipboard.set(listOf(f), false) })
             add(SheetAction("Move", Icons.Rounded.ContentCut) { Clipboard.set(listOf(f), true) })
             add(SheetAction("Rename", Icons.Rounded.DriveFileRenameOutline) { field = it.name; ask = Ask.Rename(it) })
@@ -378,7 +379,7 @@ fun SelectionToolbar(count: Int, onShare: () -> Unit, onFerry: () -> Unit, onCop
         Text(if (on) "$count selected" else "Select items", style = IosType.caption.copy(fontWeight = FontWeight.SemiBold), color = c.secondaryLabel, modifier = Modifier.align(Alignment.CenterHorizontally).padding(top = 6.dp))
         Row(Modifier.fillMaxWidth().height(48.dp), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
             ToolIcon(Icons.Rounded.IosShare, "Share", on, onShare)
-            ToolIcon(Icons.Rounded.Wifi, "Ferry", on, onFerry)
+            ToolIcon(Icons.Rounded.Wifi, "Send", on, onFerry)
             ToolIcon(Icons.Rounded.ContentCopy, "Copy", on, onCopy)
             ToolIcon(Icons.Rounded.ContentCut, "Move", on, onCut)
             ToolIcon(Icons.Rounded.FolderZip, "Compress", on, onCompress)

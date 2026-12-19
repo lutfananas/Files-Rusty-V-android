@@ -21,11 +21,13 @@ Windows, macOS and Linux.
 - **Archives** (Rust, `rf-archive`): browse zip, 7z, rar, tar, tar.gz/xz/zst/bz2 and more
   like folders; extract all or selected items, smart extract (no doubled folder),
   password-protected archives; compress to zip, 7z, tar.zst, tar, tar.gz with optional password.
-- **Ferry** (Rust, `rf-nearby`): devices on the same Wi-Fi find each other over mDNS
+- **iShareXO**, nearby sending (Rust, `rf-nearby`; the desktop apps call it Ferry and the
+  two speak the same protocol): devices on the same Wi-Fi find each other over mDNS
   (`_rustyfiles._udp`), send over QUIC with mutual TLS 1.3 and BLAKE3 checks, six-digit
   pairing, visibility Off / Paired only / Everyone, auto-accept from paired devices,
   send to an address when mDNS is blocked, link speed test. Incoming files go to
-  `Download/Ferry`. "Share → rustyfiles" from any app sends with Ferry.
+  `Download/iShareXO` (an existing `Download/Ferry` with files in it is kept). "Share → rustyfiles"
+  from any app sends with iShareXO.
 - **Share with a browser** for a Mac or PC without rustyfiles: the phone shows an address
   (`http://192.168.x.x:8800/key`); Safari or any browser there downloads the files (one by one
   or all as a zip) and can drop files back to the phone. "Receive from a Browser" shares

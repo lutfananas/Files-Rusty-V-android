@@ -1,5 +1,6 @@
 package com.rustyfiles.android.ui.ferry
 
+import com.rustyfiles.android.SHARE_NAME
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,7 +60,7 @@ fun FerrySendSheet(paths: List<String>, external: Boolean, onBrowser: () -> Unit
     LaunchedEffect(paths) { total = withContext(Dispatchers.IO) { FileRepository.measure(paths.map { File(it) }).first } }
     LaunchedEffect(Unit) { if (!s.running) FerryManager.start() }
     val title = if (paths.size == 1) File(paths[0]).name else "${paths.size} items"
-    PageSheet("Send with Ferry", onDismiss) {
+    PageSheet("Send with $SHARE_NAME", onDismiss) {
         Text(
             "$title${total?.let { " · ${Format.size(it)}" } ?: ""}",
             style = IosType.subhead, color = c.secondaryLabel, textAlign = TextAlign.Center,
@@ -69,7 +70,7 @@ fun FerrySendSheet(paths: List<String>, external: Boolean, onBrowser: () -> Unit
             if (s.peers.isEmpty()) {
                 Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
                     Radar(active = s.running && s.ready, modifier = Modifier.fillMaxWidth()) {
-                        Text(if (!settings.ferryEnabled) "Ferry is off" else "Looking…", style = IosType.footnote, color = c.secondaryLabel)
+                        Text(if (!settings.ferryEnabled) "$SHARE_NAME is off" else "Looking…", style = IosType.footnote, color = c.secondaryLabel)
                     }
                 }
             } else {
@@ -107,7 +108,7 @@ fun FerrySendSheet(paths: List<String>, external: Boolean, onBrowser: () -> Unit
     }
     address?.let { a ->
         IosAlert(
-            "Send to Address", "host:port of the other device's Ferry.",
+            "Send to Address", "host:port of the other device (its $SHARE_NAME or Ferry port).",
             field = a, onFieldChange = { address = it }, fieldPlaceholder = "192.168.1.20:52000",
             buttons = listOf(AlertButton("Cancel") {}, AlertButton("Send", bold = true) { FerryManager.sendToAddress(a, paths) }),
             onDismiss = { address = null },
