@@ -78,6 +78,7 @@ import dev.nexus.desktop.ui.MenuItem
 import dev.nexus.desktop.ui.Palette
 import dev.nexus.desktop.ui.Type
 import dev.nexus.desktop.ui.accentColor
+import dev.nexus.desktop.ui.backgroundMenu
 import dev.nexus.desktop.ui.glass
 import dev.nexus.windowing.Edge
 import dev.nexus.windowing.Frame
@@ -225,12 +226,8 @@ private fun TitleBar(
                     }
                 }
             }
-            .pointerInput(w.id) {
-                detectTapGestures(
-                    onDoubleTap = { desktop.toggleMaximize(w.id) },
-                    onLongPress = { desktop.showMenu(menu, anchor.toRoot(it)) },
-                )
-            }
+            .pointerInput(w.id) { detectTapGestures(onDoubleTap = { desktop.toggleMaximize(w.id) }) }
+            .backgroundMenu { desktop.showMenu(menu, anchor.toRoot(it)) }
             .padding(start = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),

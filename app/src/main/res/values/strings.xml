@@ -73,7 +73,7 @@
     <string name="wifi">Wi-Fi</string>
     <string name="bluetooth">Bluetooth</string>
     <string name="torch">Torch</string>
-    <string name="landscape">Keep landscape</string>
+    <string name="landscape">Landscape</string>
     <string name="volume">Volume</string>
     <string name="brightness">Brightness</string>
     <string name="allow_brightness">Allow brightness control</string>

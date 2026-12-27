@@ -11,6 +11,7 @@ import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.KeyboardShortcutInfo
 import android.view.Menu
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -27,6 +28,7 @@ import dev.nexus.desktop.data.Orientation
 import dev.nexus.desktop.desktop.DesktopRoot
 import dev.nexus.desktop.desktop.displayId
 import dev.nexus.desktop.desktop.shortcutHelp
+import dev.nexus.desktop.ui.ScrcpyMouse
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
@@ -35,6 +37,8 @@ import kotlinx.coroutines.launch
 /** The desktop. The same activity runs on the phone screen, on a cast display and on the display scrcpy creates for a Mac. */
 class DesktopActivity : ComponentActivity() {
     private val desktop get() = container.desktop
+    private val mouse = ScrcpyMouse()
+    private var modifiers = 0
     private var askedForScreen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -93,6 +97,8 @@ class DesktopActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        // A key released in another window is never reported here.
+        modifiers = 0
         if (!hasFocus) return
         // The taskbar shows time, network and battery, so the status bar would repeat them.
         WindowCompat.getInsetsController(window, window.decorView).run {
@@ -109,7 +115,20 @@ class DesktopActivity : ComponentActivity() {
 
     // Lint takes this public Activity method for the restricted one of the AndroidX base class.
     @SuppressLint("RestrictedApi")
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean = desktop.onKey(event) || super.dispatchKeyEvent(event)
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        modifiers = event.metaState
+        return desktop.onKey(event) || super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        val translated = mouse.translate(event, modifiers) ?: return true
+        return super.dispatchTouchEvent(translated).also { if (translated !== event) translated.recycle() }
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        mouse.observe(event)
+        return super.dispatchGenericMotionEvent(event)
+    }
 
     override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) {
         data += KeyboardShortcutGroup(

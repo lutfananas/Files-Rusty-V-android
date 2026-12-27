@@ -3,9 +3,12 @@ package dev.nexus.desktop
 import android.app.AppOpsManager
 import android.content.Context
 import android.os.Process
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.junit4.AndroidComposeTestRule
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -84,7 +87,39 @@ abstract class Screens {
         }
     }
 
+    /** One pointer event with one entry per finger. */
+    protected fun pointer(action: Int, tool: Int, at: List<Offset>, device: Int = SCRCPY) = ui.runOnUiThread {
+        val source = if (tool == MotionEvent.TOOL_TYPE_MOUSE) InputDevice.SOURCE_MOUSE else InputDevice.SOURCE_TOUCHSCREEN
+        val properties = Array(at.size) { i -> MotionEvent.PointerProperties().apply { id = i; toolType = tool } }
+        val coords = Array(at.size) { i -> MotionEvent.PointerCoords().apply { x = at[i].x; y = at[i].y; pressure = 1f } }
+        val now = SystemClock.uptimeMillis()
+        if (action == MotionEvent.ACTION_DOWN) downTime = now
+        val e = MotionEvent.obtain(downTime, now, action, at.size, properties, coords, 0, 0, 1f, 1f, device, 0, source, 0)
+        if (action == MotionEvent.ACTION_HOVER_MOVE) ui.activity.dispatchGenericMotionEvent(e) else ui.activity.dispatchTouchEvent(e)
+        e.recycle()
+    }
+
+    private var downTime = 0L
+
+    /** The left mouse button as scrcpy sends it: hovering as a mouse, then the click as a finger. */
+    protected fun scrcpyClick(at: Offset, modifier: Int = 0) {
+        val finger = MotionEvent.TOOL_TYPE_FINGER
+        pointer(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_MOUSE, listOf(at))
+        pointer(MotionEvent.ACTION_DOWN, finger, listOf(at))
+        if (modifier == 0) {
+            pointer(MotionEvent.ACTION_UP, finger, listOf(at))
+        } else {
+            // With Ctrl or Shift, scrcpy adds a mirrored second finger for zooming.
+            val other = Offset(1280 - at.x, 800 - at.y)
+            pointer(MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), finger, listOf(at, other))
+            pointer(MotionEvent.ACTION_POINTER_UP, finger, listOf(at, other))
+            pointer(MotionEvent.ACTION_UP, finger, listOf(other))
+        }
+        ui.waitForIdle()
+    }
+
     protected companion object {
+        const val SCRCPY = -1
         const val CTRL = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
         const val ALT = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
         const val SHIFT = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON

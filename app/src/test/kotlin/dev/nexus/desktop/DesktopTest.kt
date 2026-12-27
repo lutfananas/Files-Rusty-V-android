@@ -1,6 +1,7 @@
 package dev.nexus.desktop
 
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -103,6 +104,35 @@ class DesktopTest : Screens() {
     }
 
     private fun button(label: String) = ui.onNode(hasText(label) and hasClickAction())
+
+    private fun centre(item: String) = ui.onNodeWithContentDescription(item).fetchSemanticsNode().boundsInRoot.center
+
+    @Test fun `the left button of scrcpy is a mouse button`() {
+        openDocuments()
+        scrcpyClick(centre("Kontrak"))
+        // A finger would have opened the folder.
+        ui.onNodeWithContentDescription("main.rs").assertExists()
+        ui.onNodeWithText("Selected: 1", substring = true).assertExists()
+
+        press(KeyEvent.KEYCODE_CTRL_LEFT, CTRL)
+        scrcpyClick(centre("main.rs"), CTRL)
+        ui.onNodeWithText("Selected: 2", substring = true).assertExists()
+        press(KeyEvent.KEYCODE_CTRL_LEFT)
+
+        val folder = centre("Kontrak")
+        scrcpyClick(folder)
+        scrcpyClick(folder)
+        gone("main.rs")
+    }
+
+    @Test fun `a real finger still opens with one tap`() {
+        openDocuments()
+        val folder = centre("Kontrak")
+        pointer(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_MOUSE, listOf(folder), device = 7)
+        pointer(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_FINGER, listOf(folder), device = 3)
+        pointer(MotionEvent.ACTION_UP, MotionEvent.TOOL_TYPE_FINGER, listOf(folder), device = 3)
+        gone("main.rs")
+    }
 
     @Test fun `delete asks first`() {
         openDocuments()
