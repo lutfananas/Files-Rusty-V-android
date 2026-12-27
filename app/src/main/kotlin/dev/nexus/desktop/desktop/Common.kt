@@ -100,6 +100,9 @@ class RootAnchor {
     var coordinates: LayoutCoordinates? = null
 
     fun toRoot(p: Offset): Offset = coordinates?.takeIf { it.isAttached }?.localToRoot(p) ?: p
+
+    /** Where a menu that belongs to a button starts. */
+    val below get() = toRoot(Offset(0f, coordinates?.size?.height?.toFloat() ?: 0f))
 }
 
 @Composable

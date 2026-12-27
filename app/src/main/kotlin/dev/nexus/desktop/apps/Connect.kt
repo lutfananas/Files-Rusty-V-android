@@ -69,7 +69,8 @@ fun Connect() {
             Step(2, text(R.string.mac_step_install), null)
             Command("brew install scrcpy && brew install --cask android-platform-tools")
             Step(3, text(R.string.mac_step_run), here != 0)
-            Command("./companion/nexus-mac")
+            Command("scrcpy --new-display=2560x1600/320 --start-app=${context.packageName} --mouse-bind=++++ -f")
+            Hint(text(R.string.mac_hint_script))
             Hint(text(R.string.mac_hint_monitoring))
         }
         Section(text(R.string.floating_title)) {

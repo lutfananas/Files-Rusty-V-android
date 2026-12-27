@@ -30,7 +30,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlin.math.roundToInt
 
-data class Battery(val percent: Int = 0, val charging: Boolean = false, val celsius: Float = 0f)
+data class Battery(val percent: Int = 0, val charging: Boolean = false, val celsius: Float = 0f) {
+    companion object {
+        fun of(i: Intent) = Battery(
+            percent = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0) * 100 / i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1),
+            charging = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0,
+            celsius = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f,
+        )
+    }
+}
 
 enum class NetworkKind { NONE, WIFI, MOBILE, OTHER }
 
@@ -59,20 +67,12 @@ class SystemRepository(
     val battery: StateFlow<Battery> = callbackFlow {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(c: Context, i: Intent) {
-                val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 0)
-                val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-                trySend(
-                    Battery(
-                        percent = level * 100 / scale,
-                        charging = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0,
-                        celsius = i.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f,
-                    ),
-                )
+                trySend(Battery.of(i))
             }
         }
         context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         awaitClose { context.unregisterReceiver(receiver) }
-    }.stateIn(scope, shared, Battery())
+    }.stateIn(scope, shared, context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let(Battery::of) ?: Battery())
 
     val network: StateFlow<NetworkKind> = callbackFlow {
         val manager = context.getSystemService(ConnectivityManager::class.java)
@@ -104,6 +104,10 @@ class SystemRepository(
         observe(AndroidSettings.System.getUriFor(AndroidSettings.System.SCREEN_BRIGHTNESS)) {
             AndroidSettings.System.getInt(context.contentResolver, AndroidSettings.System.SCREEN_BRIGHTNESS, 128) / 255f
         }.stateIn(scope, shared, 0.5f)
+
+    val bluetooth: StateFlow<Boolean> = observe(AndroidSettings.Global.getUriFor(AndroidSettings.Global.BLUETOOTH_ON)) {
+        AndroidSettings.Global.getInt(context.contentResolver, AndroidSettings.Global.BLUETOOTH_ON, 0) != 0
+    }.stateIn(scope, shared, false)
 
     val torch: StateFlow<Boolean> = callbackFlow {
         val cameras = context.getSystemService(CameraManager::class.java)

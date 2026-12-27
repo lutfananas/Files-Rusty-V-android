@@ -167,10 +167,11 @@ private fun Menu(desktop: Desktop) {
     // Opens at the pointer and shifts just enough to stay on the screen.
     Layout({ MenuCard(m.items, desktop::dismissMenu) }) { measurables, constraints ->
         val p = measurables.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+        val gap = 6.dp.roundToPx()
         layout(constraints.maxWidth, constraints.maxHeight) {
             p.place(
-                m.at.x.roundToInt().coerceIn(0, maxOf(0, constraints.maxWidth - p.width)),
-                m.at.y.roundToInt().coerceIn(0, maxOf(0, constraints.maxHeight - p.height)),
+                m.at.x.roundToInt().coerceIn(gap, maxOf(gap, constraints.maxWidth - p.width - gap)),
+                m.at.y.roundToInt().coerceIn(gap, maxOf(gap, constraints.maxHeight - p.height - gap)),
             )
         }
     }

@@ -49,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
@@ -266,7 +265,7 @@ private fun Toolbar(
         if (clip != null) IconAction(Icons.Clipboard, text(R.string.paste), active = true) { vm.paste() }
         IconAction(Icons.FolderPlus, text(R.string.new_folder)) { vm.newFolder() }
         if (canPreview) IconAction(Icons.Info, text(R.string.details), active = preview, onClick = onPreview)
-        IconAction(Icons.SlidersHorizontal, text(R.string.view_options), Modifier.anchor(anchor)) { desktop.showMenu(menu, anchor.toRoot(Offset(0f, 110f))) }
+        IconAction(Icons.SlidersHorizontal, text(R.string.view_options), Modifier.anchor(anchor)) { desktop.showMenu(menu, anchor.below) }
     }
 }
 

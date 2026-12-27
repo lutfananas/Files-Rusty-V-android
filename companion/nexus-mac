@@ -1,0 +1,156 @@
+#!/bin/bash
+# Shows NEXUS Desktop on a Mac as a second screen, through adb and scrcpy.
+# Works with the bash 3.2 that macOS ships.
+set -u
+
+PKG=dev.nexus.desktop
+HERE=$(cd "$(dirname "$0")" && pwd)
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/Library/Android/sdk/platform-tools"
+
+usage() {
+  cat <<'TEXT'
+Usage: nexus-mac [command] [options]
+
+  desktop            Show the desktop (default)
+  install [apk]      Install or update NEXUS on the phone
+  permissions        Grant file access, brightness and notifications over adb
+  check              Report what is ready and what is missing
+
+Options for desktop:
+  --light            1920x1200 instead of 2560x1600; use it when the picture stutters
+  --size WxH/DPI     Any other size, for example 3840x2160/320 for an external monitor
+  --window           Start in a window instead of full screen
+  --floating         Android 17: ask for a display where other apps open in floating windows
+  --wifi             Switch to Wi-Fi; the cable is needed only until the picture appears
+  --screen-on        Leave the phone's own screen on
+  -- ...             Pass everything after this to scrcpy
+
+Keys: Command is for the Mac (Command+F full screen, Command+C/X/V clipboard).
+Option acts as Alt, so Option+Space opens Start and Option+F4 closes a window.
+TEXT
+}
+
+fail() { echo "nexus-mac: $*" >&2; exit 1; }
+
+need_adb() {
+  command -v adb >/dev/null || fail "adb is missing. Install it with: brew install --cask android-platform-tools"
+}
+
+need_scrcpy() {
+  command -v scrcpy >/dev/null || fail "scrcpy is missing. Install it with: brew install scrcpy"
+  scrcpy --help 2>/dev/null | grep -q -- --new-display || fail "This scrcpy is too old. Update it with: brew upgrade scrcpy"
+}
+
+# Sets SERIAL to the one usable device, preferring the cable.
+need_phone() {
+  local list ready
+  list=$(adb devices | sed 1d)
+  if [ -n "${ANDROID_SERIAL:-}" ]; then SERIAL=$ANDROID_SERIAL; return; fi
+  ready=$(echo "$list" | awk '$2 == "device" { print $1 }')
+  case $(echo "$ready" | grep -c .) in
+    1) SERIAL=$ready ;;
+    0)
+      echo "$list" | grep -q unauthorized && fail "Unlock the phone and allow USB debugging for this Mac, then try again."
+      echo "$list" | grep -q offline && fail "The phone is offline. Unplug the cable, plug it in again and retry."
+      fail "No phone found. Connect it with a data cable and turn on USB debugging in Developer options." ;;
+    *)
+      SERIAL=$(echo "$ready" | grep -v ':' | head -n 1)
+      [ "$(echo "$ready" | grep -vc ':')" = 1 ] || fail "Several devices are connected. Choose one with: ANDROID_SERIAL=... nexus-mac" ;;
+  esac
+}
+
+on_phone() { adb -s "$SERIAL" shell "$@"; }
+
+installed() { on_phone pm path "$PKG" 2>/dev/null | grep -q '^package:'; }
+
+desktop() {
+  local size=2560x1600/320 window=0 floating=0 wifi=0 screen=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --light) size=1920x1200/240 ;;
+      --size)
+        [ $# -gt 1 ] || fail "--size needs a value such as 1920x1200/240"
+        size=$2; shift
+        echo "$size" | grep -Eq '^[0-9]{3,4}x[0-9]{3,4}(/[0-9]{2,3})?$' || fail "Not a size: $size" ;;
+      --window) window=1 ;;
+      --floating) floating=1 ;;
+      --wifi) wifi=1 ;;
+      --screen-on) screen=1 ;;
+      --) shift; break ;;
+      *) fail "Unknown option: $1" ;;
+    esac
+    shift
+  done
+  need_adb; need_scrcpy; need_phone
+  installed || fail "NEXUS is not installed on the phone. Run: nexus-mac install"
+
+  # Left Command drives scrcpy, which leaves Option free as Alt. All mouse buttons go to the desktop.
+  set -- --new-display="$size" --start-app="$PKG" --window-title="NEXUS Desktop" \
+    --shortcut-mod=lsuper --mouse-bind=++++ --display-ime-policy=local --stay-awake "$@"
+  [ $window = 1 ] || set -- --fullscreen "$@"
+  [ $screen = 1 ] || set -- --turn-screen-off "$@"
+  [ $wifi = 0 ] || set -- --tcpip "$@"
+  if [ $floating = 1 ]; then
+    [ "$(on_phone getprop ro.build.version.sdk | tr -d '\r')" -ge 37 ] || fail "--floating needs Android 17."
+    scrcpy --help | grep -q -- --vd-desktop-mode || fail "--floating needs a newer scrcpy. Update it with: brew upgrade scrcpy"
+    set -- --vd-desktop-mode "$@"
+  fi
+  export ANDROID_SERIAL=$SERIAL
+  # HEVC looks sharper at the same bandwidth, but only a hardware encoder keeps up.
+  if scrcpy --list-encoders 2>/dev/null | grep -q 'video-codec=h265 .*(hw)'; then
+    set -- --video-codec=h265 --video-bit-rate=20M "$@"
+  else
+    set -- --video-bit-rate=16M "$@"
+  fi
+  exec scrcpy "$@"
+}
+
+install_apk() {
+  local apk=${1:-}
+  if [ -z "$apk" ]; then
+    for f in "$HERE"/nexus*.apk "$HERE"/../nexus*.apk "$HERE"/../app/build/outputs/apk/release/app-release.apk \
+      "$HERE"/../app/build/outputs/apk/debug/app-debug.apk; do
+      [ -f "$f" ] && { apk=$f; break; }
+    done
+  fi
+  [ -n "$apk" ] || fail "Which APK? Run: nexus-mac install path/to/nexus.apk"
+  [ -f "$apk" ] || fail "No such file: $apk"
+  need_adb; need_phone
+  echo "Installing $apk"
+  adb -s "$SERIAL" install -r "$apk" || fail "The phone refused the installation. The message above says why."
+}
+
+permissions() {
+  need_adb; need_phone
+  installed || fail "NEXUS is not installed on the phone. Run: nexus-mac install"
+  on_phone appops set $PKG MANAGE_EXTERNAL_STORAGE allow &&
+    on_phone appops set $PKG WRITE_SETTINGS allow &&
+    on_phone cmd notification allow_listener $PKG/$PKG.data.NotificationListener ||
+    fail "The phone refused. Allow the permissions in NEXUS, under Settings, instead."
+  echo "Done."
+}
+
+check() {
+  need_adb; echo "adb:     $(adb version | sed -n 2p)"
+  need_scrcpy; echo "scrcpy:  $(scrcpy --version 2>/dev/null | head -n 1)"
+  need_phone
+  echo "phone:   $(on_phone getprop ro.product.model | tr -d '\r'), Android $(on_phone getprop ro.build.version.release | tr -d '\r')"
+  if installed; then echo "NEXUS:   installed"; else echo "NEXUS:   not installed"; fi
+  if on_phone pm list features | grep -q activities_on_secondary_displays; then
+    echo "display: apps can run on a second display"
+  else
+    echo "display: this system does not report support for apps on a second display"
+  fi
+}
+
+command=${1:-desktop}
+[ $# -gt 0 ] && shift
+case $command in
+  desktop) desktop "$@" ;;
+  install) install_apk "$@" ;;
+  permissions) permissions ;;
+  check) check ;;
+  help | -h | --help) usage ;;
+  -*) desktop "$command" "$@" ;;
+  *) usage >&2; exit 2 ;;
+esac

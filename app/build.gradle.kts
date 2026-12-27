@@ -46,6 +46,10 @@ android {
             it.dependsOn(":core:engine:cargoHost")
             it.systemProperty("nexus.native.dir", rootProject.file("core/engine/build/rust-host").path)
             it.systemProperty("robolectric.graphicsMode", "NATIVE")
+            // Activities get a context with a display, as on a device.
+            it.systemProperty("robolectric.createActivityContexts", "true")
+            // Pictures of the screens end up in app/build/screenshots.
+            it.systemProperty("roborazzi.test.record", "true")
             it.maxHeapSize = "3g"
         }
     }

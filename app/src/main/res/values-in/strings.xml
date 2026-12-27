@@ -98,7 +98,6 @@
     <string name="battery">Baterai</string>
     <string name="behaviour">Perilaku</string>
     <string name="by_kind">Menurut jenis</string>
-    <string name="cancel">Batal</string>
     <string name="cannot_show">File ini tidak bisa ditampilkan.</string>
     <string name="category_games">Game</string>
     <string name="category_maps">Peta</string>
@@ -187,7 +186,8 @@
     <string name="mac_intro">Mac menjadi layar kedua dengan resolusi sendiri. Layar ponsel tetap bebas dipakai. Sambungkan ponsel dengan kabel USB.</string>
     <string name="mac_step_debugging">Aktifkan USB debugging di ponsel ini</string>
     <string name="mac_step_install">Pasang alat di Mac, cukup sekali</string>
-    <string name="mac_step_run">Jalankan desktop dari folder proyek di Mac</string>
+    <string name="mac_hint_script">Skrip nexus-mac di folder proyek melakukan hal yang sama dengan setelan lebih baik, juga bisa lewat Wi-Fi.</string>
+    <string name="mac_step_run">Jalankan desktop di Mac</string>
     <string name="mac_title">Desktop di Mac</string>
     <string name="moving">Memindahkan</string>
     <string name="need_access">Akses file belum aktif</string>

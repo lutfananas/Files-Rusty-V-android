@@ -225,7 +225,7 @@ class FilesRepository(private val context: Context, private val scope: Coroutine
 
     suspend fun unzip(archive: String, dest: String, report: (Progress) -> Unit) = changing { engine.unzip(archive, dest, report) }
 
-    suspend fun open(path: String): InputStream = withContext(Dispatchers.IO) {
+    private suspend fun open(path: String): InputStream = withContext(Dispatchers.IO) {
         if (isDocument(path)) resolver.openInputStream(Uri.parse(path)) ?: throw IOException("Cannot open $path") else FileInputStream(path)
     }
 

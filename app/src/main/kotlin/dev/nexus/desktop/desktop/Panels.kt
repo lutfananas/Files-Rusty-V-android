@@ -265,6 +265,7 @@ private fun ControlPanel(desktop: Desktop, settings: Settings) {
     val battery by system.battery.collectAsStateWithLifecycle()
     val volume by system.volume.collectAsStateWithLifecycle()
     val brightness by system.brightness.collectAsStateWithLifecycle()
+    val bluetooth by system.bluetooth.collectAsStateWithLifecycle()
     val torch by system.torch.collectAsStateWithLifecycle()
     val tasks by container.tasks.running.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -288,7 +289,10 @@ private fun ControlPanel(desktop: Desktop, settings: Settings) {
                 if (settings.rootMode) scope.launch { container.root.setWifi(network != NetworkKind.WIFI) }
                 else desktop.start(Intent(AndroidSettings.Panel.ACTION_WIFI))
             }
-            Tile(Icons.Bluetooth, text(R.string.bluetooth), false) { desktop.start(Intent(AndroidSettings.ACTION_BLUETOOTH_SETTINGS)) }
+            Tile(Icons.Bluetooth, text(R.string.bluetooth), bluetooth) {
+                if (settings.rootMode) scope.launch { container.root.setBluetooth(!bluetooth) }
+                else desktop.start(Intent(AndroidSettings.ACTION_BLUETOOTH_SETTINGS))
+            }
             if (system.hasTorch) Tile(Icons.Flashlight, text(R.string.torch), torch) { system.setTorch(!torch) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

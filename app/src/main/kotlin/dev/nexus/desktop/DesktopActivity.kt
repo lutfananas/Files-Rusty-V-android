@@ -1,14 +1,17 @@
 package dev.nexus.desktop
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
 import android.view.Display
 import android.view.KeyEvent
 import android.view.KeyboardShortcutGroup
 import android.view.KeyboardShortcutInfo
 import android.view.Menu
+import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.addCallback
@@ -22,6 +25,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import dev.nexus.desktop.data.Orientation
 import dev.nexus.desktop.desktop.DesktopRoot
+import dev.nexus.desktop.desktop.displayId
 import dev.nexus.desktop.desktop.shortcutHelp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
@@ -31,12 +35,14 @@ import kotlinx.coroutines.launch
 /** The desktop. The same activity runs on the phone screen, on a cast display and on the display scrcpy creates for a Mac. */
 class DesktopActivity : ComponentActivity() {
     private val desktop get() = container.desktop
+    private var askedForScreen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val bars = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(bars, bars)
         setContent { DesktopRoot(container) }
+        keepKeyboardFocus()
         onBackPressedDispatcher.addCallback(this) {
             if (!desktop.back() && !desktop.isHomeApp()) moveTaskToBack(true)
         }
@@ -45,6 +51,19 @@ class DesktopActivity : ComponentActivity() {
                 container.settings.state.filterNotNull().map { it.orientation }.distinctUntilChanged().collect(::applyOrientation)
             }
         }
+    }
+
+    /**
+     * After a click nothing may hold the focus, and Android then uses up the next Enter or arrow key
+     * just to give it to some view. The window content takes the focus whenever nothing else has it.
+     */
+    private fun keepKeyboardFocus() {
+        val content = findViewById<View>(android.R.id.content)
+        content.isFocusable = true
+        content.isFocusableInTouchMode = true
+        content.defaultFocusHighlightEnabled = false
+        content.viewTreeObserver.addOnGlobalFocusChangeListener { _, focused -> if (focused == null) content.requestFocus() }
+        content.requestFocus()
     }
 
     private fun applyOrientation(o: Orientation) {
@@ -56,11 +75,15 @@ class DesktopActivity : ComponentActivity() {
         }
     }
 
-    private val displayId get() = display?.displayId ?: Display.DEFAULT_DISPLAY
-
     override fun onResume() {
         super.onResume()
         desktop.attach(this)
+        // A display in Android's desktop mode opens every app in a floating window. NEXUS is the
+        // desktop there, so it asks once for the whole screen. The answer does not matter.
+        if (!askedForScreen && isInMultiWindowMode && displayId != Display.DEFAULT_DISPLAY && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            askedForScreen = true
+            requestFullscreenMode(FULLSCREEN_MODE_REQUEST_ENTER, null)
+        }
     }
 
     override fun onDestroy() {
@@ -84,6 +107,8 @@ class DesktopActivity : ComponentActivity() {
         if (intent.hasCategory(Intent.CATEGORY_HOME) && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) desktop.onHome()
     }
 
+    // Lint takes this public Activity method for the restricted one of the AndroidX base class.
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean = desktop.onKey(event) || super.dispatchKeyEvent(event)
 
     override fun onProvideKeyboardShortcuts(data: MutableList<KeyboardShortcutGroup>, menu: Menu?, deviceId: Int) {

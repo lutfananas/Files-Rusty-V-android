@@ -99,7 +99,6 @@
     <string name="battery">Battery</string>
     <string name="behaviour">Behaviour</string>
     <string name="by_kind">By kind</string>
-    <string name="cancel">Cancel</string>
     <string name="cannot_show">This file cannot be shown.</string>
     <string name="category_games">Games</string>
     <string name="category_maps">Maps</string>
@@ -188,7 +187,8 @@
     <string name="mac_intro">The Mac becomes a second screen with its own resolution. The phone screen stays free. Connect the phone with a USB cable.</string>
     <string name="mac_step_debugging">Turn on USB debugging on this phone</string>
     <string name="mac_step_install">Install the tools on the Mac, once</string>
-    <string name="mac_step_run">Start the desktop from the project folder on the Mac</string>
+    <string name="mac_hint_script">The nexus-mac script in the project folder does the same with better settings, and also works over Wi-Fi.</string>
+    <string name="mac_step_run">Start the desktop on the Mac</string>
     <string name="mac_title">Desktop on a Mac</string>
     <string name="moving">Moving</string>
     <string name="need_access">File access is off</string>
