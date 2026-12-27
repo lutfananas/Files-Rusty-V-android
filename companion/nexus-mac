@@ -11,7 +11,8 @@ usage() {
   cat <<'TEXT'
 Usage: nexus-mac [command] [options]
 
-  desktop            Show the desktop (default)
+  desktop            Show the desktop, with every app in its own window (default)
+  windows            Only turn on app windows, for using NEXUS on the phone's screen
   install [apk]      Install or update NEXUS on the phone
   permissions        Grant file access, brightness and notifications over adb
   check              Report what is ready and what is missing
@@ -20,7 +21,6 @@ Options for desktop:
   --light            1920x1200 instead of 2560x1600; use it when the picture stutters
   --size WxH/DPI     Any other size, for example 3840x2160/320 for an external monitor
   --window           Start in a window instead of full screen
-  --floating         Android 17: ask for a display where other apps open in floating windows
   --wifi             Switch to Wi-Fi; the cable is needed only until the picture appears
   --screen-on        Leave the phone's own screen on
   -- ...             Pass everything after this to scrcpy
@@ -61,10 +61,34 @@ need_phone() {
 
 on_phone() { adb -s "$SERIAL" shell "$@"; }
 
+# Starts the part of NEXUS that gives every app a window. It runs as the adb user, which may create
+# displays for other apps, and it ends by itself once NEXUS has been closed for half an hour.
+start_windows() {
+  local apk
+  apk=$(on_phone pm path "$PKG" | tr -d '\r' | sed -n 's/^package:\(.*\/base\.apk\)$/\1/p')
+  [ -n "$apk" ] || return 1
+  on_phone "CLASSPATH='$apk' nohup setsid app_process / --nice-name=nexus-host $PKG.host.WindowHostMain >/dev/null 2>&1 </dev/null &"
+}
+
+# Moves the connection to Wi-Fi. This restarts adb on the phone, which ends everything started
+# through it, so it has to come before start_windows.
+use_wifi() {
+  local ip
+  case $SERIAL in *:*) return ;; esac
+  ip=$(on_phone ip route | tr -d '\r' | sed -n 's/.* dev wlan[0-9]* .* src \([0-9.]*\).*/\1/p' | head -n 1)
+  [ -n "$ip" ] || fail "The phone is not connected to Wi-Fi."
+  if [ "$(on_phone getprop service.adb.tcp.port | tr -d '\r')" != 5555 ]; then
+    adb -s "$SERIAL" tcpip 5555 >/dev/null || fail "The phone refused adb over Wi-Fi."
+    sleep 2
+  fi
+  adb connect "$ip:5555" | grep -q connected || fail "Cannot reach the phone at $ip. The Mac must be in the same network."
+  SERIAL=$ip:5555
+}
+
 installed() { on_phone pm path "$PKG" 2>/dev/null | grep -q '^package:'; }
 
 desktop() {
-  local size=2560x1600/320 window=0 floating=0 wifi=0 screen=0
+  local size=2560x1600/320 window=0 wifi=0 screen=0
   while [ $# -gt 0 ]; do
     case $1 in
       --light) size=1920x1200/240 ;;
@@ -73,7 +97,6 @@ desktop() {
         size=$2; shift
         echo "$size" | grep -Eq '^[0-9]{3,4}x[0-9]{3,4}(/[0-9]{2,3})?$' || fail "Not a size: $size" ;;
       --window) window=1 ;;
-      --floating) floating=1 ;;
       --wifi) wifi=1 ;;
       --screen-on) screen=1 ;;
       --) shift; break ;;
@@ -84,17 +107,14 @@ desktop() {
   need_adb; need_scrcpy; need_phone
   installed || fail "NEXUS is not installed on the phone. Run: nexus-mac install"
 
+  [ $wifi = 0 ] || use_wifi
+  start_windows || echo "nexus-mac: App windows could not be started; other apps will open full screen." >&2
+
   # Left Command drives scrcpy, which leaves Option free as Alt. All mouse buttons go to the desktop.
   set -- --new-display="$size" --start-app="$PKG" --window-title="NEXUS Desktop" \
     --shortcut-mod=lsuper --mouse-bind=++++ --display-ime-policy=local --stay-awake "$@"
   [ $window = 1 ] || set -- --fullscreen "$@"
   [ $screen = 1 ] || set -- --turn-screen-off "$@"
-  [ $wifi = 0 ] || set -- --tcpip "$@"
-  if [ $floating = 1 ]; then
-    [ "$(on_phone getprop ro.build.version.sdk | tr -d '\r')" -ge 37 ] || fail "--floating needs Android 17."
-    scrcpy --help | grep -q -- --vd-desktop-mode || fail "--floating needs a newer scrcpy. Update it with: brew upgrade scrcpy"
-    set -- --vd-desktop-mode "$@"
-  fi
   export ANDROID_SERIAL=$SERIAL
   # HEVC looks sharper at the same bandwidth, but only a hardware encoder keeps up.
   if scrcpy --list-encoders 2>/dev/null | grep -q 'video-codec=h265 .*(hw)'; then
@@ -130,6 +150,13 @@ permissions() {
   echo "Done."
 }
 
+windows() {
+  need_adb; need_phone
+  installed || fail "NEXUS is not installed on the phone. Run: nexus-mac install"
+  start_windows || fail "App windows could not be started."
+  echo "Done. Open NEXUS on the phone; apps now open in windows until the phone restarts."
+}
+
 check() {
   need_adb; echo "adb:     $(adb version | sed -n 2p)"
   need_scrcpy; echo "scrcpy:  $(scrcpy --version 2>/dev/null | head -n 1)"
@@ -149,6 +176,7 @@ case $command in
   desktop) desktop "$@" ;;
   install) install_apk "$@" ;;
   permissions) permissions ;;
+  windows) windows ;;
   check) check ;;
   help | -h | --help) usage ;;
   -*) desktop "$command" "$@" ;;

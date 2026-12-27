@@ -20,9 +20,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -33,36 +36,36 @@ import kotlinx.serialization.Serializable
 /** Highlight colours the user can pick. All reach 4.5:1 on [Palette.surface]. */
 @Serializable
 enum class Accent(val color: Color) {
-    BRASS(Color(0xFFD9B27C)),
-    GLACIER(Color(0xFF9CC3E4)),
-    SAGE(Color(0xFF9FCBAA)),
-    CORAL(Color(0xFFE3A493)),
+    AZURE(Color(0xFF6BB2FF)),
+    MINT(Color(0xFF5FD9A4)),
+    CORAL(Color(0xFFFF9580)),
+    BRASS(Color(0xFFF2BE6B)),
+    ORCHID(Color(0xFFCB9DFF)),
 }
 
 object Palette {
-    val ink = Color(0xFF0A0E16)
-    val surface = Color(0xFF131923)
-    val raised = Color(0xFF1B2330)
-    val line = Color(0x1FC8D6EE)
-    val text = Color(0xFFE6EAF1)
-    val muted = Color(0xFF99A5B8)
-    val danger = Color(0xFFE88B84)
-    val good = Color(0xFF9FCBAA)
+    val ink = Color(0xFF08090D)
+    val surface = Color(0xFF15171C)
+    val raised = Color(0xFF282B33)
+    val line = Color(0x1FFFFFFF)
+    val text = Color(0xFFF5F6F9)
+    val muted = Color(0xFFA9AFBC)
+    val danger = Color(0xFFFF8279)
+    val good = Color(0xFF5FD9A4)
 }
 
-val Plex = FontFamily(
-    Font(R.font.plex_sans_regular, FontWeight.Normal),
-    Font(R.font.plex_sans_medium, FontWeight.Medium),
-    Font(R.font.plex_sans_semibold, FontWeight.SemiBold),
-)
+@OptIn(ExperimentalTextApi::class)
+private fun inter(weight: FontWeight) = Font(R.font.inter, weight, variationSettings = FontVariation.Settings(weight, FontStyle.Normal))
+
+val Inter = FontFamily(inter(FontWeight.Light), inter(FontWeight.Normal), inter(FontWeight.Medium), inter(FontWeight.SemiBold))
 val PlexMono = FontFamily(Font(R.font.plex_mono_regular))
 
 object Type {
-    val display = TextStyle(fontFamily = Plex, fontSize = 40.sp, lineHeight = 44.sp, letterSpacing = (-0.8).sp)
-    val title = TextStyle(fontFamily = Plex, fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-    val body = TextStyle(fontFamily = Plex, fontSize = 14.sp, lineHeight = 20.sp)
+    val display = TextStyle(fontFamily = Inter, fontSize = 60.sp, lineHeight = 64.sp, letterSpacing = (-2).sp, fontWeight = FontWeight.Light)
+    val title = TextStyle(fontFamily = Inter, fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    val body = TextStyle(fontFamily = Inter, fontSize = 14.sp, lineHeight = 20.sp)
     val strong = body.copy(fontWeight = FontWeight.Medium)
-    val small = TextStyle(fontFamily = Plex, fontSize = 12.sp, lineHeight = 16.sp)
+    val small = TextStyle(fontFamily = Inter, fontSize = 12.sp, lineHeight = 16.sp)
     val mono = TextStyle(fontFamily = PlexMono, fontSize = 13.sp, lineHeight = 19.sp)
 }
 
@@ -122,7 +125,7 @@ private data class FlatIndication(val accent: Color) : IndicationNodeFactory {
             if (alpha > 0f) drawRect(Palette.text.copy(alpha = alpha))
             drawContent()
             if (focused > 0) {
-                drawRoundRect(accent, cornerRadius = CornerRadius(6.dp.toPx()), style = Stroke(1.5.dp.toPx()))
+                drawRoundRect(accent, cornerRadius = CornerRadius(10.dp.toPx()), style = Stroke(1.5.dp.toPx()))
             }
         }
     }

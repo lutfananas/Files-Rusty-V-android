@@ -10,6 +10,7 @@ import androidx.datastore.dataStoreFile
 import dev.nexus.desktop.ui.Accent
 import dev.nexus.desktop.ui.WallpaperStyle
 import dev.nexus.engine.SortKey
+import dev.nexus.windowing.Size
 import dev.nexus.windowing.WindowManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -38,25 +39,19 @@ data class DesktopItem(val target: String, val column: Int, val row: Int) {
 
 @Serializable
 data class Settings(
-    val wallpaper: WallpaperStyle = WallpaperStyle.STRATA,
-    val accent: Accent = Accent.BRASS,
+    val wallpaper: WallpaperStyle = WallpaperStyle.AURORA,
+    val accent: Accent = Accent.AZURE,
     /** Zero picks a scale that suits the screen. */
     val uiScale: Float = 0f,
     val orientation: Orientation = Orientation.AUTO,
     val showWidgets: Boolean = true,
     val restoreWindows: Boolean = true,
-    /** Ask Android to open other apps in floating windows, where the system can. */
-    val windowedApps: Boolean = true,
+    /** Window size of other apps, by app key. */
+    val appSizes: Map<String, Size> = emptyMap(),
     val rootMode: Boolean = false,
-    val pinned: List<String> = listOf("nexus:FILES", "nexus:APPS", "nexus:MONITOR", "nexus:CONNECT"),
-    val desktop: List<DesktopItem> = listOf(
-        DesktopItem("nexus:FILES", 0, 0),
-        DesktopItem("nexus:APPS", 0, 1),
-        DesktopItem("nexus:CONNECT", 0, 2),
-    ),
+    val pinned: List<String> = listOf("nexus:FILES", "nexus:MONITOR", "nexus:SETTINGS"),
+    val desktop: List<DesktopItem> = listOf("FILES", "APPS", "MONITOR", "CONNECT", "EDITOR", "SETTINGS").mapIndexed { i, app -> DesktopItem("nexus:$app", i, 0) },
     val favorites: Set<String> = emptySet(),
-    /** App keys, latest first. */
-    val recents: List<String> = emptyList(),
     val showHidden: Boolean = false,
     val sort: SortKey = SortKey.NAME,
     val sortDescending: Boolean = false,

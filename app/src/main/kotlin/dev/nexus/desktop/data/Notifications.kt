@@ -24,11 +24,13 @@ data class NotificationEntry(
 class NotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         instance = this
+        link.value = true
         publish()
     }
 
     override fun onListenerDisconnected() {
         instance = null
+        link.value = false
         entries.value = emptyList()
     }
 
@@ -57,6 +59,8 @@ class NotificationListener : NotificationListenerService() {
         private var instance: NotificationListener? = null
         private val entries = MutableStateFlow<List<NotificationEntry>>(emptyList())
         val active: StateFlow<List<NotificationEntry>> = entries
+        private val link = MutableStateFlow(false)
+        val connected: StateFlow<Boolean> = link
 
         fun dismiss(key: String) {
             instance?.cancelNotification(key)

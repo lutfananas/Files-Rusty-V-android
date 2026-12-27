@@ -97,9 +97,6 @@ fun SettingsApp() {
             SettingRow(text(R.string.widgets), text(R.string.widgets_detail)) { NxSwitch(s.showWidgets, text(R.string.widgets)) { v -> store.update { it.copy(showWidgets = v) } } }
         }
         Section(text(R.string.behaviour)) {
-            SettingRow(text(R.string.windowed_apps), text(R.string.windowed_apps_detail)) {
-                NxSwitch(s.windowedApps, text(R.string.windowed_apps)) { v -> store.update { it.copy(windowedApps = v) } }
-            }
             SettingRow(text(R.string.restore_windows)) { NxSwitch(s.restoreWindows, text(R.string.restore_windows)) { v -> store.update { it.copy(restoreWindows = v) } } }
             SettingRow(text(R.string.landscape), text(R.string.landscape_detail)) {
                 NxSwitch(s.orientation == Orientation.LANDSCAPE, text(R.string.landscape)) { v -> store.update { it.copy(orientation = if (v) Orientation.LANDSCAPE else Orientation.AUTO) } }
@@ -135,7 +132,9 @@ private fun Wallpapers(current: WallpaperStyle) {
         }
     }
     val names = listOf(
-        WallpaperStyle.STRATA to R.string.wallpaper_strata,
+        WallpaperStyle.AURORA to R.string.wallpaper_aurora,
+        WallpaperStyle.SUNSET to R.string.wallpaper_sunset,
+        WallpaperStyle.LAGOON to R.string.wallpaper_lagoon,
         WallpaperStyle.MERIDIAN to R.string.wallpaper_meridian,
         WallpaperStyle.GRAPHITE to R.string.wallpaper_graphite,
         WallpaperStyle.CUSTOM to R.string.wallpaper_custom,

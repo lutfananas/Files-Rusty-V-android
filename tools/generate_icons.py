@@ -17,7 +17,10 @@ push-pin-slash scissors screencast shield-check sliders-horizontal sort-ascendin
 speaker-slash square squares-four star sun terminal trash usb warning wifi-high wifi-slash x
 """.split()
 
-FILLED = ["star", "folder", "battery-high"]
+FILLED = """
+star folder battery-high play pause skip-back skip-forward dots-nine squares-four cpu laptop pencil-simple gear-six image
+house music-notes
+""".split()
 
 
 def path(assets: Path, style: str, name: str) -> str:

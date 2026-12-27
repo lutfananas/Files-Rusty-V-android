@@ -18,6 +18,20 @@ class WindowManagerTest {
         assertEquals(2, s.focused!!.id)
     }
 
+    @Test fun `narrow windows open side by side while there is room`() {
+        val narrow = spec.copy(size = Size(400f, 700f))
+        val s = desk.open(narrow).open(narrow).open(narrow).open(narrow)
+        val x = (1..4).map { s.find(it)!!.bounds.x }
+        assertEquals(listOf(440f, 852f, 28f), x.take(3))
+        // No room is left, so the fourth one overlaps.
+        assertTrue(x[3] in 441f..852f)
+        // A little less room is still better used than overlapped in steps.
+        val wide = spec.copy(size = Size(460f, 700f))
+        assertEquals(listOf(410f, 820f), desk.open(wide).open(wide).windows.map { it.bounds.x })
+        // A minimised window takes no room.
+        assertEquals(440f, s.minimize(1).minimize(4).open(narrow).focused!!.bounds.x)
+    }
+
     @Test fun `windows start maximised on a phone`() {
         val s = WindowManager().resizeWorkspace(Size(411f, 850f)).open(spec)
         assertEquals(Frame(0f, 0f, 411f, 850f), s.frameOf(s.focused!!))

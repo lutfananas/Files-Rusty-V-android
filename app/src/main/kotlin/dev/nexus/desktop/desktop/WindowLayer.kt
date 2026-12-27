@@ -1,5 +1,6 @@
 package dev.nexus.desktop.desktop
 
+import android.view.Display
 import android.view.PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
 import android.view.PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
 import android.view.PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
@@ -18,6 +19,9 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -63,6 +67,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import dev.nexus.desktop.R
 import dev.nexus.desktop.apps.AppCenter
@@ -73,6 +78,7 @@ import dev.nexus.desktop.apps.Monitor
 import dev.nexus.desktop.apps.SettingsApp
 import dev.nexus.desktop.apps.Viewer
 import dev.nexus.desktop.ui.Glyph
+import dev.nexus.desktop.ui.IconAction
 import dev.nexus.desktop.ui.Icons
 import dev.nexus.desktop.ui.MenuItem
 import dev.nexus.desktop.ui.Palette
@@ -86,10 +92,10 @@ import dev.nexus.windowing.WindowManager
 import dev.nexus.windowing.WindowMode
 import dev.nexus.windowing.WindowState
 
-val TASKBAR_HEIGHT = 48.dp
+private val WindowShape = RoundedCornerShape(16.dp)
 
 @Composable
-fun BoxScope.WindowLayer(desktop: Desktop, wm: WindowManager, workspace: () -> LayoutCoordinates?) {
+fun BoxScope.WindowLayer(desktop: Desktop, wm: WindowManager, compact: Boolean, workspace: () -> LayoutCoordinates?) {
     var snap by remember { mutableStateOf<WindowMode?>(null) }
     val focused = wm.focused?.id
     snap?.let { SnapPreview(wm, it) }
@@ -100,14 +106,17 @@ fun BoxScope.WindowLayer(desktop: Desktop, wm: WindowManager, workspace: () -> L
             val visible = remember { MutableTransitionState(false) }
             visible.targetState = !w.minimized
             val frame = wm.frameOf(w)
-            val extra = if (w.mode == WindowMode.FULLSCREEN) TASKBAR_HEIGHT else 0.dp
+            // Full screen also covers the dock.
+            val full = w.mode == WindowMode.FULLSCREEN
+            val left = if (full && !compact) DOCK else 0.dp
+            val below = if (full && compact) DOCK_COMPACT else 0.dp
             AnimatedVisibility(
                 visible,
                 Modifier
                     .zIndex(order.getValue(w.id) + 1f)
-                    .offset(frame.x.dp, frame.y.dp)
+                    .offset(frame.x.dp - left, frame.y.dp)
                     .wrapContentSize(Alignment.TopStart, unbounded = true)
-                    .size(frame.width.dp, frame.height.dp + extra),
+                    .size(frame.width.dp + left, frame.height.dp + below),
                 enter = fadeIn(tween(130)) + scaleIn(tween(170), 0.96f),
                 exit = fadeOut(tween(110)) + scaleOut(tween(130), 0.94f),
             ) {
@@ -120,7 +129,7 @@ fun BoxScope.WindowLayer(desktop: Desktop, wm: WindowManager, workspace: () -> L
 @Composable
 private fun SnapPreview(wm: WindowManager, mode: WindowMode) {
     val f = wm.frameOf(WindowState(0, "", title = "", bounds = Frame(0f, 0f, 0f, 0f), minSize = wm.workspace, mode = mode))
-    val shape = RoundedCornerShape(12.dp)
+    val shape = WindowShape
     Box(
         Modifier
             .zIndex(1000f)
@@ -142,14 +151,13 @@ private fun WindowFrame(
     onSnap: (WindowMode?) -> Unit,
 ) {
     val floating = w.mode == WindowMode.NORMAL
-    val shape = if (floating) RoundedCornerShape(10.dp) else RectangleShape
-    val app = InternalApp.ofName(w.app) ?: return
+    val shape = if (floating) WindowShape else RectangleShape
     val owner = remember(w.id) { desktop.storeOwner(w.id) }
     Box(
         Modifier
             .fillMaxSize()
             .testTag("window-${w.id}")
-            .then(if (floating) Modifier.shadow(if (focused) 22.dp else 8.dp, shape) else Modifier)
+            .then(if (floating) Modifier.shadow(if (focused) 28.dp else 10.dp, shape, clip = false) else Modifier)
             .pointerInput(w.id) {
                 // Seen before the content handles it, so a click both focuses the window and acts.
                 awaitEachGesture {
@@ -158,10 +166,10 @@ private fun WindowFrame(
                 }
             },
     ) {
-        Column(Modifier.fillMaxSize().glass(shape, opacity = if (focused) 0.84f else 0.92f).then(if (floating) Modifier.border(1.dp, Palette.line, shape) else Modifier)) {
-            TitleBar(desktop, wm, w, app, focused, workspace, onSnap)
-            Box(Modifier.fillMaxSize().background(Palette.surface.copy(alpha = 0.92f))) {
-                CompositionLocalProvider(LocalViewModelStoreOwner provides owner) { WindowContent(app, w.id, w.argument) }
+        Column(Modifier.fillMaxSize().glass(shape, opacity = if (focused) 0.72f else 0.86f).then(if (floating) Modifier.border(1.dp, Palette.line, shape) else Modifier)) {
+            TitleBar(desktop, wm, w, focused, workspace, onSnap)
+            Box(Modifier.fillMaxSize().background(Palette.surface.copy(alpha = 0.94f))) {
+                CompositionLocalProvider(LocalViewModelStoreOwner provides owner) { WindowContent(desktop, w, focused) }
             }
         }
         if (floating) Edge.entries.forEach { ResizeHandle(desktop, w.id, it) }
@@ -169,14 +177,18 @@ private fun WindowFrame(
 }
 
 @Composable
-private fun WindowContent(app: InternalApp, id: Int, argument: String?) = when (app) {
-    InternalApp.FILES -> Files(id, argument)
+private fun WindowContent(desktop: Desktop, w: WindowState, focused: Boolean) = when (w.internal) {
+    InternalApp.FILES -> Files(w.id, w.argument)
     InternalApp.APPS -> AppCenter()
     InternalApp.MONITOR -> Monitor()
     InternalApp.CONNECT -> Connect()
-    InternalApp.EDITOR -> Editor(id, argument)
-    InternalApp.VIEWER -> Viewer(id, argument)
+    InternalApp.EDITOR -> Editor(w.id, w.argument)
+    InternalApp.VIEWER -> Viewer(w.id, w.argument)
     InternalApp.SETTINGS -> SettingsApp()
+    null -> {
+        val display by desktop.display.collectAsStateWithLifecycle()
+        AppWindow(LocalContainer.current.appWindows, w, focused, keyboardOnPhone = display == Display.DEFAULT_DISPLAY)
+    }
 }
 
 @Composable
@@ -184,7 +196,6 @@ private fun TitleBar(
     desktop: Desktop,
     wm: WindowManager,
     w: WindowState,
-    app: InternalApp,
     focused: Boolean,
     workspace: () -> LayoutCoordinates?,
     onSnap: (WindowMode?) -> Unit,
@@ -232,7 +243,9 @@ private fun TitleBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        Glyph(app.icon, size = 16.dp, tint = if (focused) accentColor else Palette.muted)
+        // Android apps rely on Back, which a mouse does not have.
+        if (w.internal == null) IconAction(Icons.CaretLeft, text(R.string.back), size = 30.dp) { desktop.sendBack(w.id) }
+        TargetIcon(w.key, 20.dp)
         Text(w.title, Modifier.weight(1f), style = Type.strong, color = ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Row(Modifier.fillMaxHeight()) {
             Caption(Icons.Minus, text(R.string.minimise), ink) { desktop.minimize(w.id) }
@@ -242,22 +255,38 @@ private fun TitleBar(
                 val max = w.mode == WindowMode.MAXIMIZED
                 Caption(if (max) Icons.Copy else Icons.Square, text(if (max) R.string.restore else R.string.maximise), ink) { desktop.toggleMaximize(w.id) }
             }
-            Caption(Icons.X, text(R.string.close), ink) { desktop.close(w.id) }
+            Caption(Icons.X, text(R.string.close), ink, CloseRed) { desktop.close(w.id) }
         }
     }
 }
 
+private val CloseRed = Color(0xFFE5383B)
+
 @Composable
-private fun Caption(icon: ImageVector, label: String, tint: Color, onClick: () -> Unit) = Box(
-    Modifier.fillMaxHeight().width(44.dp).clickable(onClick = onClick).semantics { contentDescription = label },
-    contentAlignment = Alignment.Center,
-) { Glyph(icon, size = 14.dp, tint = tint) }
+private fun Caption(icon: ImageVector, label: String, tint: Color, hover: Color = Palette.text.copy(alpha = 0.12f), onClick: () -> Unit) {
+    val source = remember { MutableInteractionSource() }
+    val hovered by source.collectIsHoveredAsState()
+    Box(
+        Modifier
+            .fillMaxHeight()
+            .width(46.dp)
+            .background(if (hovered) hover else Color.Transparent)
+            .hoverable(source)
+            .clickable(onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) { Glyph(icon, size = 15.dp, tint = if (hovered) Palette.text else tint) }
+}
 
 @Composable
 private fun BoxScope.ResizeHandle(desktop: Desktop, id: Int, edge: Edge) {
     val context = LocalContext.current
     val corner = (edge.left || edge.right) && (edge.top || edge.bottom)
-    val along = Modifier.run { if (edge.left || edge.right) fillMaxHeight().width(5.dp) else fillMaxWidth().height(5.dp) }
+    // Mostly outside the window, where nothing of its content is lost. A corner reaches further in,
+    // but at the top the caption buttons need the room.
+    val out = 8.dp
+    val size = out + if (!corner) 3.dp else if (edge.top) 6.dp else 14.dp
+    val along = Modifier.run { if (edge.left || edge.right) fillMaxHeight().width(size) else fillMaxWidth().height(size) }
     val align = when (edge) {
         Edge.LEFT, Edge.TOP, Edge.TOP_LEFT -> Alignment.TopStart
         Edge.RIGHT, Edge.TOP_RIGHT -> Alignment.TopEnd
@@ -273,11 +302,12 @@ private fun BoxScope.ResizeHandle(desktop: Desktop, id: Int, edge: Edge) {
     Box(
         Modifier
             .align(align)
-            // Large enough for a finger only where no control sits.
-            .then(if (corner) Modifier.size(if (edge == Edge.BOTTOM_RIGHT || edge == Edge.BOTTOM_LEFT) 16.dp else 8.dp) else along)
+            .offset(if (edge.left) -out else if (edge.right) out else 0.dp, if (edge.top) -out else if (edge.bottom) out else 0.dp)
+            .then(if (corner) Modifier.size(size) else along)
             .pointerHoverIcon(PointerIcon(android.view.PointerIcon.getSystemIcon(context, cursor)))
             .pointerInput(id, edge) {
-                detectDragGestures { change, amount ->
+                // The part outside the window does not focus it by itself.
+                detectDragGestures(onDragStart = { desktop.focus(id) }) { change, amount ->
                     change.consume()
                     desktop.change { it.resize(id, edge, amount.x.toDp().value, amount.y.toDp().value) }
                 }

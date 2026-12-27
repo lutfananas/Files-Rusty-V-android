@@ -1,11 +1,11 @@
 package dev.nexus.desktop.data
 
 import android.content.Context
-import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
+import dev.nexus.desktop.host.WindowHost
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.SharingStarted
@@ -29,11 +29,6 @@ data class DisplayEntry(
 class DisplaysRepository(context: Context, scope: CoroutineScope) {
     private val manager = context.getSystemService(DisplayManager::class.java)
 
-    /** The system declares support for floating windows of ordinary apps. */
-    val freeform = context.packageManager.hasSystemFeature(PackageManager.FEATURE_FREEFORM_WINDOW_MANAGEMENT)
-    val secondaryActivities =
-        context.packageManager.hasSystemFeature(PackageManager.FEATURE_ACTIVITIES_ON_SECONDARY_DISPLAYS)
-
     val displays: StateFlow<List<DisplayEntry>> = callbackFlow {
         fun send() {
             trySend(read())
@@ -49,7 +44,7 @@ class DisplaysRepository(context: Context, scope: CoroutineScope) {
     }.stateIn(scope, SharingStarted.WhileSubscribed(2_000), emptyList())
 
     @Suppress("DEPRECATION") // The replacement needs a window on each display; only the size is of interest here.
-    private fun read() = manager.displays.map { d ->
+    private fun read() = manager.displays.filter { it.name != WindowHost.DISPLAY_NAME }.map { d ->
         val m = android.util.DisplayMetrics().also(d::getRealMetrics)
         DisplayEntry(
             id = d.displayId,

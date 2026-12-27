@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -71,9 +72,29 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sign
+import kotlin.math.sin
 
-val ControlShape = RoundedCornerShape(6.dp)
-val PanelShape = RoundedCornerShape(12.dp)
+val ControlShape = RoundedCornerShape(10.dp)
+val PanelShape = RoundedCornerShape(22.dp)
+
+/** Rounded square whose sides run into the corners without a visible joint, for app icons. */
+val IconShape = GenericShape { size, _ ->
+    val steps = 72
+    for (i in 0..steps) {
+        val t = 2 * PI * i / steps
+        // Superellipse of the fifth degree.
+        fun along(v: Double) = (sign(v) * abs(v).pow(2 / 5.0)).toFloat() / 2 + 0.5f
+        val x = along(cos(t)) * size.width
+        val y = along(sin(t)) * size.height
+        if (i == 0) moveTo(x, y) else lineTo(x, y)
+    }
+    close()
+}
 
 /** Told whether a text field is active, so that single-key shortcuts do not steal typing. */
 val LocalTextInputTracker = compositionLocalOf<(Any, Boolean) -> Unit> { { _, _ -> } }
@@ -231,7 +252,7 @@ fun <T> Segmented(options: List<Pair<T, String>>, selected: T, modifier: Modifie
             Text(
                 label,
                 Modifier
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .background(if (on) Palette.raised else Color.Transparent)
                     .clickable { onSelect(value) }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -366,6 +387,8 @@ data class ItemClick(val touch: Boolean, val toggle: Boolean, val range: Boolean
  *
  * Mouse: click, double click to open, right click for the menu, drag at once.
  * Touch: tap to open, hold for the menu, hold and move to drag.
+ *
+ * With [single], one click of the mouse opens as well, and the second one of a double click is ignored.
  */
 fun Modifier.itemInput(
     key: Any?,
@@ -373,13 +396,14 @@ fun Modifier.itemInput(
     onOpen: () -> Unit,
     onMenu: (Offset) -> Unit,
     onDrag: (() -> Unit)? = null,
+    single: Boolean = false,
 ): Modifier = composed {
     val click by rememberUpdatedState(onClick)
     val open by rememberUpdatedState(onOpen)
     val menu by rememberUpdatedState(onMenu)
     val drag by rememberUpdatedState(onDrag)
     semantics { onClick { open(); true } }.pointerInput(key) {
-        var lastClick = 0L
+        var lastClick: Long? = null
         awaitEachGesture {
             val down = awaitFirstDown()
             val slop = viewConfiguration.touchSlop
@@ -396,12 +420,9 @@ fun Modifier.itemInput(
                     if (c.changedToUp()) {
                         c.consume()
                         click(ItemClick(false, mods.isCtrlPressed || mods.isMetaPressed, mods.isShiftPressed))
-                        if (c.uptimeMillis - lastClick < viewConfiguration.doubleTapTimeoutMillis) {
-                            lastClick = 0
-                            open()
-                        } else {
-                            lastClick = c.uptimeMillis
-                        }
+                        val second = lastClick?.let { c.uptimeMillis - it < viewConfiguration.doubleTapTimeoutMillis } == true
+                        lastClick = if (second) null else c.uptimeMillis
+                        if (second != single) open()
                         return@awaitEachGesture
                     }
                     if ((c.position - down.position).getDistance() > slop) {

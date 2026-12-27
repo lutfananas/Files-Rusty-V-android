@@ -65,7 +65,7 @@ fun Connect() {
                     }
                 }
             }
-            if (!developer) Hint(text(R.string.mac_hint_developer))
+            if (!developer && !debugging) Hint(text(R.string.mac_hint_developer))
             Step(2, text(R.string.mac_step_install), null)
             Command("brew install scrcpy && brew install --cask android-platform-tools")
             Step(3, text(R.string.mac_step_run), here != 0)
@@ -73,17 +73,15 @@ fun Connect() {
             Hint(text(R.string.mac_hint_script))
             Hint(text(R.string.mac_hint_monitoring))
         }
-        Section(text(R.string.floating_title)) {
-            Text(text(if (container.displays.freeform) R.string.floating_supported else R.string.floating_unsupported), color = Palette.muted)
-            if (settings?.rootMode == true) {
-                Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    NxButton(text(R.string.floating_enable)) {
-                        scope.launch { desktop.say(if (container.root.setFreeform(true)) R.string.restart_needed else R.string.root_failed) }
-                    }
-                    NxButton(text(R.string.floating_reset)) {
-                        scope.launch { desktop.say(if (container.root.setFreeform(false)) R.string.restart_needed else R.string.root_failed) }
-                    }
+        Section(text(R.string.host_title)) {
+            val active by container.appWindows.available.collectAsStateWithLifecycle()
+            Text(text(if (active) R.string.host_active else R.string.host_inactive), color = Palette.muted)
+            if (!active && settings?.rootMode == true) {
+                NxButton(text(R.string.host_start), Modifier.padding(top = 10.dp), primary = true) {
+                    scope.launch { if (!container.appWindows.ready()) desktop.say(R.string.root_failed) }
                 }
+            } else if (!active) {
+                Command("./nexus-mac windows")
             }
         }
         Section(text(R.string.displays)) {

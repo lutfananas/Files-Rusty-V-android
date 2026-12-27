@@ -49,10 +49,10 @@ import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.nexus.desktop.Container
 import dev.nexus.desktop.data.Settings
@@ -70,6 +70,7 @@ import dev.nexus.desktop.ui.WallpaperStyle
 import dev.nexus.desktop.ui.glass
 import dev.nexus.desktop.ui.renderBackdrop
 import dev.nexus.windowing.Size
+import dev.nexus.windowing.WindowManager
 import dev.nexus.windowing.WindowMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -108,15 +109,14 @@ private fun DesktopScreen(desktop: Desktop, settings: Settings) {
     val fullscreen = windows.focused?.mode == WindowMode.FULLSCREEN
 
     CompositionLocalProvider(LocalBackdrop provides backdrop) {
-        Box(Modifier.fillMaxSize().background(Palette.ink).onSizeChanged { size = it }) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Palette.ink).onSizeChanged { size = it }) {
+            val compact = maxWidth < WindowManager.COMPACT_WIDTH.dp
             if (backdrop != null) Image(backdrop.image, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout)) {
+            DockLayout(compact, fullscreen, Modifier.windowInsetsPadding(WindowInsets.displayCutout), { Dock(desktop, settings, windows, compact) }) {
                 var workspace by remember { mutableStateOf<LayoutCoordinates?>(null) }
                 Box(
                     Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .zIndex(if (fullscreen) 1f else 0f)
+                        .fillMaxSize()
                         .onSizeChanged {
                             with(density) { desktop.change { w -> w.resizeWorkspace(Size(it.width.toDp().value, it.height.toDp().value)) } }
                         }
@@ -129,20 +129,33 @@ private fun DesktopScreen(desktop: Desktop, settings: Settings) {
                         },
                 ) {
                     DesktopSurface(desktop, settings)
-                    WindowLayer(desktop, windows, { workspace })
+                    WindowLayer(desktop, windows, compact, { workspace })
                 }
-                Taskbar(desktop, settings, windows)
             }
             if (panel != null) {
                 Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { desktop.dismissOverlays() } })
             }
-            Panels(desktop, settings, panel)
+            Panels(desktop, settings, panel, compact)
             Menu(desktop)
             PromptLayer(desktop)
             Message(desktop, Modifier.align(Alignment.BottomCenter))
         }
     }
 }
+
+/** The dock at the side, or at the bottom of a narrow screen. The rest of the screen is the workspace. */
+@Composable
+private fun DockLayout(compact: Boolean, workspaceInFront: Boolean, modifier: Modifier, dock: @Composable () -> Unit, workspace: @Composable () -> Unit) =
+    Layout({ Box { dock() }; Box { workspace() } }, modifier.fillMaxSize()) { (dockPart, rest), constraints ->
+        val d = dockPart.measure(constraints.copy(minWidth = 0, minHeight = 0))
+        val width = constraints.maxWidth - if (compact) 0 else d.width
+        val height = constraints.maxHeight - if (compact) d.height else 0
+        val r = rest.measure(Constraints.fixed(width.coerceAtLeast(0), height.coerceAtLeast(0)))
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            d.place(0, if (compact) height else 0)
+            r.place(if (compact) 0 else d.width, 0, if (workspaceInFront) 1f else 0f)
+        }
+    }
 
 @Composable
 private fun rememberBackdrop(settings: Settings, size: IntSize): Backdrop? {
@@ -227,7 +240,7 @@ private fun Message(desktop: Desktop, modifier: Modifier) {
     LaunchedEffect(message) { message?.let { shown = it } }
     AnimatedVisibility(
         message != null,
-        modifier.padding(bottom = 72.dp, start = 16.dp, end = 16.dp),
+        modifier.padding(bottom = 84.dp, start = 16.dp, end = 16.dp),
         enter = fadeIn(tween(140)) + slideInVertically { it / 2 },
         exit = fadeOut(tween(140)) + slideOutVertically { it / 2 },
     ) {

@@ -5,6 +5,10 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.AdaptiveIconDrawable
+import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -12,7 +16,6 @@ import android.os.UserHandle
 import android.util.LruCache
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.core.graphics.drawable.toBitmap
 import dev.nexus.engine.Engine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -99,8 +102,28 @@ class AppsRepository(private val context: Context, scope: CoroutineScope, privat
         runCatching {
             launcher.getActivityList(app.packageName, app.user)
                 .first { it.componentName == app.component }
-                .getIcon(0).toBitmap(ICON_PX, ICON_PX).asImageBitmap()
+                .getIcon(0).toSquare().asImageBitmap()
         }.getOrNull()?.also { icons.put(app.key, it) }
+    }
+
+    /** Fills the whole square, so that every icon gets the same outline when it is drawn. */
+    private fun Drawable.toSquare(): Bitmap {
+        val bitmap = Bitmap.createBitmap(ICON_PX, ICON_PX, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        if (this is AdaptiveIconDrawable) {
+            // The layers reach a quarter of the visible size beyond every edge.
+            val more = ICON_PX / 4
+            for (layer in listOfNotNull(background, foreground)) {
+                layer.setBounds(-more, -more, ICON_PX + more, ICON_PX + more)
+                layer.draw(canvas)
+            }
+        } else {
+            canvas.drawColor(android.graphics.Color.WHITE)
+            val gap = ICON_PX / 8
+            setBounds(gap, gap, ICON_PX - gap, ICON_PX - gap)
+            draw(canvas)
+        }
+        return bitmap
     }
 
     suspend fun search(query: String): List<AppEntry> {
@@ -109,6 +132,6 @@ class AppsRepository(private val context: Context, scope: CoroutineScope, privat
     }
 
     private companion object {
-        const val ICON_PX = 144
+        const val ICON_PX = 192
     }
 }

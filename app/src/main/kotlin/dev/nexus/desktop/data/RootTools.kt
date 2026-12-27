@@ -2,6 +2,7 @@ package dev.nexus.desktop.data
 
 import android.content.ComponentName
 import android.content.Context
+import dev.nexus.desktop.host.WindowHostMain
 import dev.nexus.desktop.data.RootShell.Companion.quote
 
 /** The things only root can do, each with a single, explicit command. */
@@ -10,17 +11,10 @@ class RootTools(private val context: Context, private val shell: RootShell) {
 
     suspend fun close() = shell.close()
 
-    /** Opens an app as a floating window; ordinary apps can only suggest this to the system. */
-    suspend fun launchWindowed(component: ComponentName, display: Int): Boolean {
-        val r = shell.run(
-            "am start --display $display --windowingMode $FREEFORM -a android.intent.action.MAIN " +
-                "-c android.intent.category.LAUNCHER -f 0x10200000 -n ${quote(component.flattenToString())}",
-        )
-        // `am` answers 0 even for some failures.
-        return r.ok && !r.output.contains("Error")
+    /** Starts the process that gives every app a window. `nexus-mac` does the same over adb. */
+    suspend fun startWindowHost() {
+        shell.run("CLASSPATH=${quote(context.applicationInfo.sourceDir)} setsid app_process / --nice-name=${WindowHostMain.PROCESS} ${WindowHostMain::class.java.name} </dev/null >/dev/null 2>&1 &")
     }
-
-    suspend fun forceStop(packageName: String) = shell.run("am force-stop ${quote(packageName)}").ok
 
     suspend fun setWifi(on: Boolean) = shell.run("svc wifi ${if (on) "enable" else "disable"}").ok
 
@@ -36,18 +30,8 @@ class RootTools(private val context: Context, private val shell: RootShell) {
         ).ok
     }
 
-    /** Takes effect after a restart; [on] = false returns to the system default. */
-    suspend fun setFreeform(on: Boolean): Boolean {
-        val keys = listOf("enable_freeform_support", "force_resizable_activities")
-        return shell.run(keys.joinToString(" && ") { if (on) "settings put global $it 1" else "settings delete global $it" }).ok
-    }
-
     /** Busy and total time over all cores since boot, or null when unreadable. */
     suspend fun cpuTimes(): CpuTimes? = shell.run("head -n 1 /proc/stat").takeIf { it.ok }?.let { CpuTimes.parse(it.output) }
-
-    private companion object {
-        const val FREEFORM = 5
-    }
 }
 
 data class CpuTimes(val busy: Long, val total: Long) {

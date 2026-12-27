@@ -66,6 +66,13 @@
             </intent-filter>
         </service>
 
+        <!-- The window host, a process of the adb shell, reports here. Everyone else is refused in the code. -->
+        <provider
+            android:name=".host.WindowHostProvider"
+            android:authorities="${applicationId}.windows"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
         <!-- Hands single files to other apps, one URI at a time. -->
         <provider
             android:name="androidx.core.content.FileProvider"

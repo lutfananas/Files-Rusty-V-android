@@ -12,7 +12,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -26,7 +25,10 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -38,6 +40,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.nexus.desktop.data.DesktopItem
 import dev.nexus.desktop.ui.ControlShape
 import dev.nexus.desktop.ui.Glyph
+import dev.nexus.desktop.ui.IconShape
 import dev.nexus.desktop.ui.Icons
 import dev.nexus.desktop.ui.Palette
 import dev.nexus.desktop.ui.accentColor
@@ -81,19 +84,18 @@ fun TargetIcon(target: String, size: Dp, fileKind: FileKind = FileKind.OTHER) {
             val apps by container.apps.apps.collectAsStateWithLifecycle()
             val app = remember(apps, target) { apps.find { it.key == target } }
             val icon by produceState<ImageBitmap?>(null, app) { value = app?.let { container.apps.icon(it) } }
-            Box(Modifier.size(size)) { icon?.let { Image(it, null, Modifier.size(size)) } }
+            Box(Modifier.size(size), contentAlignment = Alignment.Center) {
+                icon?.let { Image(it, null, Modifier.size(size).clip(IconShape)) } ?: if (app == null) Glyph(Icons.AndroidLogo, size = size * 0.8f, tint = Palette.muted) else Unit
+            }
         }
     }
 }
 
 @Composable
-fun InternalIcon(app: InternalApp, size: Dp) {
-    val shape = RoundedCornerShape(size * 0.26f)
-    Box(
-        Modifier.size(size).background(Palette.raised, shape).border(1.dp, Palette.line, shape),
-        contentAlignment = Alignment.Center,
-    ) { Glyph(app.icon, size = size * 0.56f, tint = accentColor) }
-}
+private fun InternalIcon(app: InternalApp, size: Dp) = Box(
+    Modifier.size(size).background(Brush.verticalGradient(app.colors), IconShape),
+    contentAlignment = Alignment.Center,
+) { Glyph(app.icon, size = size * 0.58f, tint = Color.White) }
 
 /** Converts pointer positions of one element to root coordinates, where menus are placed. */
 class RootAnchor {

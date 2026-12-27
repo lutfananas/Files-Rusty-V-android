@@ -1,17 +1,16 @@
 package dev.nexus.desktop.desktop
 
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,29 +31,27 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.ui.unit.sp
 import dev.nexus.desktop.R
 import dev.nexus.desktop.data.DesktopItem
 import dev.nexus.desktop.data.Settings
-import dev.nexus.desktop.ui.ControlShape
 import dev.nexus.desktop.ui.Icons
-import dev.nexus.desktop.ui.Level
 import dev.nexus.desktop.ui.MenuItem
 import dev.nexus.desktop.ui.Palette
 import dev.nexus.desktop.ui.PanelShape
 import dev.nexus.desktop.ui.Type
 import dev.nexus.desktop.ui.backgroundMenu
-import dev.nexus.desktop.ui.glass
 import dev.nexus.desktop.ui.hoverTint
 import dev.nexus.desktop.ui.itemInput
 import dev.nexus.engine.FileKind
+import dev.nexus.windowing.WindowManager
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-private val CELL_W = 92.dp
-private val CELL_H = 96.dp
-private val EDGE = 12.dp
+private val CELL_W = 124.dp
+private val CELL_H = 126.dp
 
 /** Everything behind the windows: shortcuts, widgets and the desktop menu. */
 @Composable
@@ -72,16 +69,24 @@ fun DesktopSurface(desktop: Desktop, settings: Settings) {
         MenuItem(text(R.string.app_monitor), Icons.Cpu) { desktop.open(InternalApp.MONITOR) },
     )
     Box(Modifier.fillMaxSize().anchor(anchor).backgroundMenu { desktop.showMenu(menu, anchor.toRoot(it)) })
-    BoxWithConstraints(Modifier.fillMaxSize().padding(EDGE)) {
-        val columns = (maxWidth / CELL_W).toInt().coerceAtLeast(1)
-        val rows = (maxHeight / CELL_H).toInt().coerceAtLeast(1)
-        // Items that do not fit after a rotation move to free cells; the stored place stays as it was.
-        val cells = remember(settings.desktop, columns, rows) { arrange(settings.desktop, columns, rows) }
-        cells.forEach { (item, cell) ->
-            key(item.target) { Shortcut(desktop, item, cell.first, cell.second, columns, rows) }
-        }
-        if (settings.showWidgets && maxWidth >= 640.dp && maxHeight >= 300.dp) {
-            Widgets(Modifier.align(Alignment.TopEnd).padding(4.dp))
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compact = maxWidth < WindowManager.COMPACT_WIDTH.dp
+        val edge = if (compact) 14.dp else 22.dp
+        val cards = settings.showWidgets && maxHeight >= 330.dp
+        val cardHeight = if (maxHeight >= 600.dp) 206.dp else 180.dp
+        Column(Modifier.fillMaxSize().padding(edge), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            if (cards) Dashboard(desktop, compact, cardHeight)
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val columns = (maxWidth / CELL_W).toInt().coerceAtLeast(1)
+                val rows = (maxHeight / CELL_H).toInt().coerceAtLeast(1)
+                // The cells share the width, so the icons line up with the cards on both sides.
+                val width = maxWidth / columns
+                // Items that do not fit after a rotation move to free cells; the stored place stays as it was.
+                val cells = remember(settings.desktop, columns, rows) { arrange(settings.desktop, columns, rows) }
+                cells.forEach { (item, cell) ->
+                    key(item.target) { Shortcut(desktop, item, cell.first, cell.second, columns, rows, width) }
+                }
+            }
         }
     }
 }
@@ -94,7 +99,7 @@ internal fun arrange(items: List<DesktopItem>, columns: Int, rows: Int): List<Pa
 }
 
 @Composable
-private fun Shortcut(desktop: Desktop, item: DesktopItem, column: Int, row: Int, columns: Int, rows: Int) {
+private fun Shortcut(desktop: Desktop, item: DesktopItem, column: Int, row: Int, columns: Int, rows: Int, width: Dp) {
     val container = LocalContainer.current
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -124,15 +129,17 @@ private fun Shortcut(desktop: Desktop, item: DesktopItem, column: Int, row: Int,
     )
     Column(
         Modifier
-            .offset(CELL_W * column, CELL_H * row)
+            .offset(width * column, CELL_H * row)
             .graphicsLayer {
                 translationX = delta.x
                 translationY = delta.y
                 alpha = if (moving) 0.8f else 1f
             }
-            .size(CELL_W, CELL_H)
+            .size(width, CELL_H)
+            .wrapContentWidth()
+            .width(CELL_W)
             .padding(2.dp)
-            .clip(ControlShape)
+            .clip(PanelShape)
             .anchor(anchor)
             .hoverTint()
             .itemInput(
@@ -141,13 +148,14 @@ private fun Shortcut(desktop: Desktop, item: DesktopItem, column: Int, row: Int,
                 onOpen = ::open,
                 onMenu = { desktop.showMenu(menu, anchor.toRoot(it)) },
                 onDrag = { moving = true },
+                single = true,
             )
             .pointerInput(moving, column, row) {
                 if (!moving) return@pointerInput
                 detectDragGestures(
                     onDragEnd = {
                         with(density) {
-                            val c = (column + (delta.x / CELL_W.toPx()).roundToInt()).coerceIn(0, columns - 1)
+                            val c = (column + (delta.x / width.toPx()).roundToInt()).coerceIn(0, columns - 1)
                             val r = (row + (delta.y / CELL_H.toPx()).roundToInt()).coerceIn(0, rows - 1)
                             if (c == column && r == row) delta = Offset.Zero else desktop.placeOnDesktop(target, c, r)
                         }
@@ -159,47 +167,18 @@ private fun Shortcut(desktop: Desktop, item: DesktopItem, column: Int, row: Int,
                     delta += amount
                 }
             }
-            .padding(top = 8.dp),
+            .padding(top = 10.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
-        TargetIcon(target, 44.dp, kind)
+        TargetIcon(target, 72.dp, kind)
         Text(
             targetLabel(target),
             Modifier.padding(horizontal = 4.dp),
-            style = Type.small.copy(shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 1f), 4f)),
+            style = Type.strong.copy(fontSize = 13.sp, lineHeight = 16.sp, shadow = Shadow(Color.Black.copy(alpha = 0.7f), Offset(0f, 1f), 4f)),
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             textAlign = TextAlign.Center,
         )
-    }
-}
-
-@Composable
-private fun Widgets(modifier: Modifier) {
-    val container = LocalContainer.current
-    val now = rememberNow()
-    val load by container.system.load.collectAsStateWithLifecycle(null)
-    val places by container.files.places.collectAsStateWithLifecycle()
-    Column(modifier.width(224.dp).glass(PanelShape, opacity = 0.6f).border(1.dp, Palette.line, PanelShape).padding(16.dp)) {
-        Text(now.time, style = Type.display)
-        Text(now.longDate, color = Palette.muted, modifier = Modifier.padding(bottom = 14.dp))
-        load?.let {
-            Meter(text(R.string.memory), bytes(it.ramUsed), it.ramUsed.toFloat() / it.ramTotal.coerceAtLeast(1))
-        }
-        places.firstOrNull { it.totalBytes > 0 }?.let {
-            Meter(text(R.string.storage), text(R.string.free_space, bytes(it.freeBytes)), 1 - it.freeBytes.toFloat() / it.totalBytes)
-        }
-    }
-}
-
-@Composable
-private fun Meter(label: String, value: String, level: Float) {
-    Column(Modifier.padding(top = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Row {
-            Text(label, Modifier.weight(1f), style = Type.small, color = Palette.muted)
-            Text(value, style = Type.small)
-        }
-        Level(level, label)
     }
 }

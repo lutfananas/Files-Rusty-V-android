@@ -2,13 +2,12 @@ package dev.nexus.desktop.desktop
 
 import android.content.Intent
 import android.net.Uri
-import android.provider.Settings as AndroidSettings
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -18,9 +17,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -48,6 +48,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +58,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.nexus.desktop.R
@@ -83,6 +86,7 @@ import dev.nexus.desktop.ui.itemInput
 import dev.nexus.engine.FileEntry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import android.provider.Settings as AndroidSettings
 import java.time.DayOfWeek
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -91,18 +95,22 @@ import java.time.temporal.WeekFields
 import java.util.Locale
 
 @Composable
-fun BoxScope.Panels(desktop: Desktop, settings: Settings, panel: Panel?) {
+fun BoxScope.Panels(desktop: Desktop, settings: Settings, panel: Panel?, compact: Boolean) {
+    // Panels come out of the dock, next to the button that opens them.
+    val side = if (compact) Modifier.padding(bottom = DOCK_COMPACT) else Modifier.padding(start = DOCK)
+
     @Composable
-    fun slot(which: Panel, align: Alignment, content: @Composable () -> Unit) = AnimatedVisibility(
+    fun slot(which: Panel, align: Alignment, modifier: Modifier, content: @Composable () -> Unit) = AnimatedVisibility(
         panel == which,
-        Modifier.align(align).padding(8.dp).padding(bottom = if (which == Panel.SWITCHER) 0.dp else TASKBAR_HEIGHT),
-        enter = fadeIn(tween(120)) + slideInVertically(tween(160)) { it / 12 },
-        exit = fadeOut(tween(90)) + slideOutVertically(tween(110)) { it / 12 },
+        Modifier.align(align).then(modifier),
+        enter = fadeIn(tween(140)) + scaleIn(tween(200), 0.94f, TransformOrigin(0f, if (compact) 1f else 0f)),
+        exit = fadeOut(tween(100)) + scaleOut(tween(120), 0.96f, TransformOrigin(0f, if (compact) 1f else 0f)),
     ) { content() }
-    slot(Panel.START, Alignment.BottomStart) { StartMenu(desktop, settings) }
-    slot(Panel.CONTROL, Alignment.BottomEnd) { ControlPanel(desktop, settings) }
-    slot(Panel.CALENDAR, Alignment.BottomEnd) { CalendarPanel(desktop) }
-    slot(Panel.SWITCHER, Alignment.Center) { Switcher(desktop) }
+    val corner = if (compact) Alignment.BottomCenter else Alignment.TopStart
+    slot(Panel.START, Alignment.Center, side) { Launcher(desktop, settings) }
+    slot(Panel.CONTROL, corner, side.padding(10.dp)) { ControlPanel(desktop, settings) }
+    slot(Panel.CALENDAR, corner, side.padding(10.dp)) { CalendarPanel(desktop) }
+    slot(Panel.SWITCHER, Alignment.Center, Modifier) { Switcher(desktop) }
 }
 
 @Composable
@@ -120,10 +128,11 @@ private fun PanelCard(tag: String, width: Int, content: @Composable ColumnScope.
     content = content,
 )
 
-// region Start
+// region Launcher
 
+/** All apps on one page over the whole workspace, with the search field first. */
 @Composable
-private fun StartMenu(desktop: Desktop, settings: Settings) {
+private fun Launcher(desktop: Desktop, settings: Settings) {
     val container = LocalContainer.current
     var query by remember { mutableStateOf("") }
     val apps by container.apps.apps.collectAsStateWithLifecycle()
@@ -149,25 +158,29 @@ private fun StartMenu(desktop: Desktop, settings: Settings) {
         value = if (index is FileIndex.State.Ready) runCatching { container.engine.search(query, limit = 12) }.getOrDefault(emptyList()) else emptyList()
     }
 
-    PanelCard("start", 640) {
-        Column(Modifier.imePadding().fillMaxHeight(0.86f).heightIn(max = 620.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            NxTextField(query, { query = it }, Modifier.fillMaxWidth(), text(R.string.search_all), Icons.MagnifyingGlass, autoFocus = true) {
+    Box(
+        Modifier.fillMaxSize().testTag("start").glass(RectangleShape, Palette.ink, 0.42f).pointerInput(Unit) { detectTapGestures { desktop.dismissOverlays() } },
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Column(
+            Modifier.widthIn(max = 1080.dp).fillMaxSize().imePadding().padding(start = 20.dp, end = 20.dp, top = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            NxTextField(query, { query = it }, Modifier.widthIn(max = 480.dp).fillMaxWidth(), text(R.string.search_all), Icons.MagnifyingGlass, autoFocus = true) {
                 matches.firstOrNull()?.let(desktop::launch) ?: files.firstOrNull()?.let(desktop::openFile)
             }
             if (query.isNotBlank()) {
-                SearchResults(desktop, matches, files, index)
+                Column(Modifier.widthIn(max = 640.dp)) { SearchResults(desktop, matches, files, index) }
             } else {
-                val recents = settings.recents.filter { r -> InternalApp.ofKey(r) != null || apps.any { it.key == r } }.take(6)
-                LazyVerticalGrid(GridCells.Adaptive(92.dp), Modifier.weight(1f)) {
+                LazyVerticalGrid(GridCells.Adaptive(118.dp), Modifier.weight(1f), contentPadding = PaddingValues(bottom = 24.dp)) {
                     fun group(title: Int, prefix: String, keys: List<String>) {
                         if (keys.isEmpty()) return
                         item(prefix, span = { GridItemSpan(maxLineSpan) }) { GroupTitle(text(title)) }
-                        items(keys, key = { "$prefix$it" }) { AppTile(desktop, settings, it) }
+                        items(keys, key = { "$prefix$it" }) { AppTile(desktop, settings, it, icon = 72.dp) }
                     }
-                    group(R.string.recent, "r-", recents)
                     group(R.string.favorites, "f-", settings.favorites.toList())
-                    group(R.string.nexus_apps, "n-", internal.map { it.key })
-                    group(R.string.all_apps, "a-", apps.map { it.key })
+                    group(R.string.all_apps, "a-", internal.map { it.key } + apps.map { it.key })
                 }
             }
         }
@@ -176,7 +189,7 @@ private fun StartMenu(desktop: Desktop, settings: Settings) {
 
 @Composable
 private fun GroupTitle(label: String) =
-    Text(label, Modifier.padding(top = 8.dp, bottom = 4.dp, start = 4.dp), style = Type.small, color = Palette.muted)
+    Text(label, Modifier.padding(top = 8.dp, bottom = 6.dp, start = 6.dp), style = Type.strong, color = Palette.text.copy(alpha = 0.75f))
 
 @Composable
 private fun ColumnScope.SearchResults(desktop: Desktop, apps: List<String>, files: List<FileEntry>, index: FileIndex.State) {
@@ -210,7 +223,7 @@ private fun ResultRow(title: String, detail: String?, icon: @Composable () -> Un
 
 /** App in a grid with the full app menu; used by the start menu and the application centre. */
 @Composable
-fun AppTile(desktop: Desktop, settings: Settings, target: String, modifier: Modifier = Modifier) {
+fun AppTile(desktop: Desktop, settings: Settings, target: String, modifier: Modifier = Modifier, icon: Dp = 56.dp) {
     val label = targetLabel(target)
     val anchor = rememberAnchor()
     val menu = appMenu(desktop, settings, target)
@@ -226,7 +239,7 @@ fun AppTile(desktop: Desktop, settings: Settings, target: String, modifier: Modi
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        TargetIcon(target, 42.dp)
+        TargetIcon(target, icon)
         Text(label, style = Type.small, maxLines = 2, minLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
     }
 }
@@ -239,7 +252,7 @@ fun appMenu(desktop: Desktop, settings: Settings, target: String): List<MenuItem
     val external = InternalApp.ofKey(target) == null
     return buildList {
         add(MenuItem(text(R.string.open), Icons.ArrowSquareOut) { desktop.launch(target) })
-        if (external) add(MenuItem(text(R.string.open_split), Icons.Columns) { desktop.launch(target, split = true) })
+        if (external) add(MenuItem(text(R.string.open_split), Icons.Columns) { desktop.launchSplit(target) })
         add(null)
         add(MenuItem(text(if (pinned) R.string.unpin else R.string.pin), if (pinned) Icons.PushPinSlash else Icons.PushPin) { desktop.togglePin(target) })
         add(MenuItem(text(R.string.add_to_desktop), Icons.Desktop) { desktop.addToDesktop(target) })
@@ -439,7 +452,6 @@ private fun Switcher(desktop: Desktop) {
         Modifier.width(380.dp).glass(PanelShape, opacity = 0.9f).border(1.dp, Palette.line, PanelShape).padding(8.dp).verticalScroll(rememberScrollState()),
     ) {
         wm.windows.reversed().forEach { w ->
-            val app = InternalApp.ofName(w.app) ?: return@forEach
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -450,7 +462,7 @@ private fun Switcher(desktop: Desktop) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                InternalIcon(app, 28.dp)
+                TargetIcon(w.key, 28.dp)
                 Text(w.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }

@@ -2,12 +2,14 @@ package dev.nexus.desktop
 
 import android.app.Application
 import android.content.Context
+import dev.nexus.desktop.data.AppWindows
 import dev.nexus.desktop.data.AppsRepository
 import dev.nexus.desktop.data.CrashGuard
 import dev.nexus.desktop.data.DisplaysRepository
 import dev.nexus.desktop.data.FileIndex
 import dev.nexus.desktop.data.FileTasks
 import dev.nexus.desktop.data.FilesRepository
+import dev.nexus.desktop.data.MediaRepository
 import dev.nexus.desktop.data.RootShell
 import dev.nexus.desktop.data.RootTools
 import dev.nexus.desktop.data.SessionStore
@@ -52,7 +54,9 @@ class Container(context: Context) {
     val tasks = FileTasks(scope) { desktop.report(it) }
     val index = FileIndex(engine, scope, files.home, File(context.filesDir, "index.bin")) { files.hasFullAccess }
     val system = SystemRepository(context, scope, engine, root, settings)
+    val media = MediaRepository(context, scope)
     val thumbnails = Thumbnails(context)
     val displays = DisplaysRepository(context, scope)
+    val appWindows = AppWindows(scope, root, settings)
     val desktop: Desktop by lazy { Desktop(context, this, scope, SessionStore(context, io)) }
 }

@@ -1,6 +1,7 @@
 package dev.nexus.windowing
 
 import kotlinx.serialization.Serializable
+import kotlin.math.abs
 
 enum class WindowMode {
     NORMAL,
@@ -19,7 +20,7 @@ enum class WindowMode {
 @Serializable
 data class WindowState(
     val id: Int,
-    /** Internal app shown in the window. */
+    /** App shown in the window: the name of an internal one, or the key of another app. */
     val app: String,
     /** What the app opened, such as a folder or a file. */
     val argument: String? = null,
@@ -63,17 +64,33 @@ data class WindowManager(
     fun open(spec: WindowSpec): WindowManager {
         val w = spec.size.width.coerceIn(spec.minSize.width, maxOf(spec.minSize.width, workspace.width - 2 * CASCADE))
         val h = spec.size.height.coerceIn(spec.minSize.height, maxOf(spec.minSize.height, workspace.height - 2 * CASCADE))
-        val step = CASCADE * (windows.count { it.mode == WindowMode.NORMAL && !it.minimized } % 6)
         val window = WindowState(
             id = nextId,
             app = spec.app,
             argument = spec.argument,
             title = spec.title,
-            bounds = Frame((workspace.width - w) / 2 + step, (workspace.height - h) / 2 + step, w, h),
+            bounds = place(w, h),
             minSize = spec.minSize,
             mode = if (compact) WindowMode.MAXIMIZED else WindowMode.NORMAL,
         )
         return copy(windows = windows + window.copy(bounds = reachable(window.bounds)), nextId = nextId + 1)
+    }
+
+    /** Beside the open windows where that hides little of them, and overlapping them in steps otherwise. */
+    private fun place(w: Float, h: Float): Frame {
+        val open = windows.filter { it.mode == WindowMode.NORMAL && !it.minimized }.map { it.bounds }
+        val middle = Frame((workspace.width - w) / 2, (workspace.height - h) / 2, w, h)
+        val beside = open.flatMap { listOf(it.right + GAP, it.x - GAP - w) }
+            .map { middle.copy(x = it.coerceIn(0f, maxOf(workspace.width - w, 0f))) }.sortedBy { abs(it.x - middle.x) }
+        fun hidden(f: Frame) = open.maxOfOrNull {
+            val x = minOf(f.right, it.right) - maxOf(f.x, it.x)
+            val y = minOf(f.bottom, it.bottom) - maxOf(f.y, it.y)
+            if (x > 0 && y > 0) x * y / minOf(f.width * f.height, it.width * it.height) else 0f
+        } ?: 0f
+        val best = (listOf(middle) + beside).minBy(::hidden)
+        if (hidden(best) <= MAX_HIDDEN) return best
+        val step = CASCADE * (open.size % 6)
+        return middle.copy(x = middle.x + step, y = middle.y + step)
     }
 
     fun close(id: Int) = copy(windows = windows.filterNot { it.id == id })
@@ -109,6 +126,8 @@ data class WindowManager(
     }
 
     fun setContent(id: Int, title: String, argument: String?) = update(id) { it.copy(title = title, argument = argument) }
+
+    fun setApp(id: Int, app: String, title: String) = update(id) { it.copy(app = app, title = title) }
 
     /**
      * Moves a window by a pointer delta. A maximised or snapped window first shrinks back to its
@@ -191,6 +210,8 @@ data class WindowManager(
         const val TITLE_BAR = 40f
         const val COMPACT_WIDTH = 600f
         private const val CASCADE = 28f
+        private const val GAP = 12f
+        private const val MAX_HIDDEN = 0.3f
         private const val GRIP = 96f
         private const val SNAP_MARGIN = 6f
     }

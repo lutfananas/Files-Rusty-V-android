@@ -13,37 +13,29 @@ import android.os.Build
 import android.view.Display
 import androidx.core.content.FileProvider
 import dev.nexus.desktop.data.AppEntry
-import dev.nexus.desktop.data.RootTools
-import dev.nexus.desktop.data.SettingsStore
 import dev.nexus.desktop.data.isDocument
 import java.io.File
 
 /**
- * Starts other apps on the display that shows the desktop.
- *
- * An ordinary app may only ask for a window by passing launch bounds. Android honours that where
- * free-form windows are supported (Android 17 desktop mode, or after "Floating windows" was enabled
- * with root) and opens the app full screen everywhere else. Root mode can insist on a window.
+ * Starts other apps directly on the display that shows the desktop, for when [AppWindows] has no
+ * window host. Android then decides how they appear: in a window of its own where the display has
+ * free-form windows and [Rect] bounds are given, and full screen everywhere else.
  */
-class AppLauncher(private val settings: SettingsStore, private val root: RootTools) {
+class AppLauncher {
     /** Returns false when Android refused. */
-    suspend fun launch(host: Activity, app: AppEntry, bounds: Rect, split: Boolean = false): Boolean {
-        val wantWindow = settings.current.windowedApps && !split
-        if (wantWindow && settings.current.rootMode && root.launchWindowed(app.component, host.displayId)) return true
-        return attempt {
-            if (split) {
-                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(app.component)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
-                host.startActivity(intent, options(host, null).toBundle())
-            } else {
-                host.getSystemService(LauncherApps::class.java)
-                    .startMainActivity(app.component, app.user, null, options(host, bounds.takeIf { wantWindow }).toBundle())
-            }
+    fun launch(host: Activity, app: AppEntry, bounds: Rect, split: Boolean = false): Boolean = attempt {
+        if (split) {
+            host.startActivity(launchIntent(app).addFlags(Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT), options(host, null).toBundle())
+        } else {
+            host.getSystemService(LauncherApps::class.java).startMainActivity(app.component, app.user, null, options(host, bounds).toBundle())
         }
     }
 
+    fun launchIntent(app: AppEntry): Intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        .setComponent(app.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
     fun start(host: Activity, intent: Intent, bounds: Rect? = null): Boolean = attempt {
-        host.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options(host, bounds?.takeIf { settings.current.windowedApps }).toBundle())
+        host.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), options(host, bounds).toBundle())
     }
 
     fun send(host: Activity, pending: PendingIntent): Boolean = attempt {

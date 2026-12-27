@@ -21,7 +21,13 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Locale
 
-class Now(val time: String, val shortDate: String, val longDate: String, val date: LocalDate)
+class Now(
+    val time: String,
+    /** Without AM or PM, for narrow places. */
+    val clock: String,
+    val longDate: String,
+    val date: LocalDate,
+)
 
 /**
  * Current time, only while visible. Android's own minute broadcast also arrives right after the
@@ -48,7 +54,7 @@ fun rememberNow(): Now {
     val time = DateTimeFormatter.ofPattern(if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm a", locale)
     return Now(
         time = now.format(time),
-        shortDate = now.format(pattern("EEE d MMM")),
+        clock = now.format(DateTimeFormatter.ofPattern(if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm", locale)),
         longDate = now.format(pattern("EEEE d MMMM")),
         date = now.toLocalDate(),
     )

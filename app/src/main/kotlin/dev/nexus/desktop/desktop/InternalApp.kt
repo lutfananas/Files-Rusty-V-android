@@ -1,6 +1,7 @@
 package dev.nexus.desktop.desktop
 
 import androidx.annotation.StringRes
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import dev.nexus.desktop.R
 import dev.nexus.desktop.ui.Icons
@@ -26,15 +27,27 @@ enum class InternalApp(
 
     val key get() = "$PREFIX$name"
 
+    /** Of the icon, from top to bottom. */
+    val colors: List<Color>
+        get() = when (this) {
+            FILES -> listOf(Color(0xFF5AC0FF), Color(0xFF1767E8))
+            APPS -> listOf(Color(0xFFA78BFF), Color(0xFF5B34DA))
+            MONITOR -> listOf(Color(0xFF4FE08F), Color(0xFF0B9A55))
+            CONNECT -> listOf(Color(0xFF55E3DC), Color(0xFF0A87A0))
+            EDITOR -> listOf(Color(0xFFFFC554), Color(0xFFEF7A12))
+            SETTINGS -> listOf(Color(0xFFAFB7C6), Color(0xFF5A6374))
+            VIEWER -> listOf(Color(0xFFFF86B1), Color(0xFFDB2F6E))
+        }
+
     val icon: ImageVector
         get() = when (this) {
-            FILES -> Icons.Folder
-            APPS -> Icons.SquaresFour
-            MONITOR -> Icons.Cpu
-            CONNECT -> Icons.Laptop
-            EDITOR -> Icons.PencilSimple
-            SETTINGS -> Icons.Gear
-            VIEWER -> Icons.Image
+            FILES -> Icons.FolderFill
+            APPS -> Icons.SquaresFourFill
+            MONITOR -> Icons.CpuFill
+            CONNECT -> Icons.LaptopFill
+            EDITOR -> Icons.PencilSimpleFill
+            SETTINGS -> Icons.GearSixFill
+            VIEWER -> Icons.ImageFill
         }
 
     companion object {

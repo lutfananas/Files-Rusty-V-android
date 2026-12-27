@@ -1,8 +1,10 @@
 # NEXUS Desktop
 
-Lingkungan desktop untuk Android: wallpaper, taskbar, menu Mulai, jendela yang bisa digeser dan
-ditempel, serta pengelola file. Antarmukanya Kotlin dan Compose, mesin filenya Rust. Di Mac, NEXUS
-tampil sebagai layar kedua dengan resolusi sendiri, sementara layar ponsel tetap bebas dipakai.
+Lingkungan desktop untuk Android dengan tampilan bergaya CarPlay: dok di kiri, kartu jam, musik, dan
+kondisi ponsel, serta ikon besar. Setiap aplikasi Android terbuka di jendelanya sendiri yang bisa
+digeser, diubah ukurannya, dikecilkan, diperbesar, dan ditutup, beberapa sekaligus. Antarmukanya
+Kotlin dan Compose, mesin filenya Rust. Di Mac, NEXUS tampil sebagai layar kedua dengan resolusi
+sendiri, sementara layar ponsel tetap bebas dipakai.
 
 ![NEXUS di layar kedua 1920×1200, Android 17](docs/desktop.jpg)
 
@@ -33,12 +35,12 @@ Pengaturan di NEXUS.
 
 | Perintah | Guna |
 | --- | --- |
-| `nexus-mac` | Desktop layar penuh, 2560×1600 |
+| `nexus-mac` | Desktop layar penuh, 2560×1600, dengan jendela aplikasi |
 | `nexus-mac --light` | 1920×1200, jika gambar tersendat |
 | `nexus-mac --window` | Dalam jendela Mac biasa |
-| `nexus-mac --wifi` | Pindah ke Wi-Fi; kabel hanya perlu sampai gambar muncul |
+| `nexus-mac --wifi` | Lewat Wi-Fi; kabel hanya perlu sampai gambar muncul |
 | `nexus-mac --size 3840x2160/320` | Ukuran lain, misalnya untuk monitor |
-| `nexus-mac --floating` | Android 17: minta aplikasi lain dibuka dalam jendela |
+| `nexus-mac windows` | Hanya menyalakan jendela aplikasi, untuk NEXUS di layar ponsel |
 | `nexus-mac check` | Periksa apa yang sudah siap |
 
 Tanpa folder proyek ini:
@@ -46,6 +48,18 @@ Tanpa folder proyek ini:
 ```sh
 scrcpy --new-display=2560x1600/320 --start-app=dev.nexus.desktop --mouse-bind=++++ -f
 ```
+
+Cara ini tidak menyalakan jendela aplikasi; aplikasi lain lalu menutupi seluruh desktop.
+
+### Jendela aplikasi
+
+Android tidak mengizinkan APK biasa membingkai aplikasi lain. Karena itu `nexus-mac` menyalakan
+proses pembantu lewat adb, dengan hak yang sama seperti scrcpy. Proses ini memberi setiap aplikasi
+layar virtual sendiri yang gambarnya tampil di jendela NEXUS. Ia hanya menerima perintah dari NEXUS,
+dan berhenti sendiri 30 menit setelah NEXUS ditutup.
+
+Setelah ponsel dimulai ulang atau NEXUS diperbarui, jalankan `nexus-mac` lagi. Dengan mode root, NEXUS
+menyalakannya sendiri tanpa Mac.
 
 Jika gambar muncul tetapi mouse tidak bereaksi, cari sakelar pemantauan izin atau keamanan USB
 debugging di Opsi pengembang, lalu ubah. Namanya berbeda di tiap ROM.
@@ -56,12 +70,15 @@ Command dipakai scrcpy (Command+F layar penuh, Command+C/X/V papan klip). Option
 
 | Tombol | Aksi |
 | --- | --- |
-| Ctrl+Esc, Option+Space | Menu Mulai |
+| Ctrl+Esc, Option+Space | Semua aplikasi dan pencarian |
 | Ctrl+Tab | Ganti jendela |
 | Ctrl+Alt+←/→/↑/↓ | Tempel kiri, tempel kanan, perbesar, pulihkan atau kecilkan |
 | Ctrl+Alt+D, Ctrl+Alt+E | Tampilkan desktop, buka File |
 | F11, Alt+F4 | Layar penuh, tutup jendela |
 | Di File | Ctrl+C/X/V/A, F2, Enter, Ctrl+Backspace hapus, Ctrl+F saring, Ctrl+T tab baru |
+
+Pintasan ini juga berlaku saat aplikasi lain sedang aktif; tombol selebihnya diteruskan ke aplikasi itu.
+Tombol panah di kiri judul jendela adalah tombol Kembali milik Android.
 
 macOS memakai Ctrl+panah untuk Mission Control. Jika Ctrl+Option+panah tidak sampai ke NEXUS, seret
 jendela ke tepi layar.
@@ -75,10 +92,12 @@ jendela ke tepi layar.
 | USB OTG | Lewat izin folder Android (SAF); belum diuji dengan perangkat fisik |
 | Pusat aplikasi, notifikasi, kalender, panel cepat, monitor sistem, editor teks, penampil gambar dan PDF | Ya |
 | Menjadi aplikasi beranda | Ya |
-| Aplikasi Android lain di layar Mac | Ya, layar penuh. Tombol Kembali membawa ke NEXUS |
-| Aplikasi Android lain dalam jendela mengambang | Hanya jika ROM mendukungnya; jika tidak, layar penuh |
-| Menyalakan Wi-Fi dan Bluetooth langsung, beban CPU, paksa berhenti | Hanya mode root; tanpa root membuka panel sistem |
-| Membingkai atau mengubah ukuran paksa aplikasi lain dari dalam NEXUS | Tidak. Android tidak mengizinkannya untuk APK biasa |
+| Aplikasi Android lain dalam jendela: geser, ubah ukuran, tempel, kecilkan, perbesar, layar penuh, tutup, beberapa sekaligus | Ya, jika proses pembantu dinyalakan oleh `nexus-mac` atau mode root |
+| Aplikasi Android lain tanpa proses pembantu | Layar penuh, setelah bertanya. Command+B membawa kembali ke NEXUS |
+| Dua jendela dari aplikasi yang sama | Tidak dijamin. Banyak aplikasi hanya mau berjalan sekali; jendelanya lalu pindah |
+| Jendela aplikasi lain dibuka lagi setelah NEXUS dimulai ulang | Tidak |
+| Kendali musik di desktop | Ya, dengan akses notifikasi |
+| Menyalakan Wi-Fi dan Bluetooth langsung, beban CPU | Hanya mode root; tanpa root membuka panel sistem |
 | Mac sebagai layar Miracast | Tidak. macOS tidak bisa menerimanya |
 | Memutar aplikasi berpelindung (DRM, sebagian bank) di layar Mac | Tidak. Android mengosongkan gambarnya |
 | Arsip selain ZIP | Tidak |
@@ -88,7 +107,7 @@ jendela ke tepi layar.
 ### Mode root
 
 Pilihan di Pengaturan, bawaan mati. Mode ini memakai `su` untuk hal-hal di tabel, memberi semua izin
-sekaligus, dan bisa menyalakan setelan jendela mengambang milik Android (perlu restart). LSPosed tidak
+sekaligus, dan menyalakan proses pembantu untuk jendela aplikasi. LSPosed tidak
 dipakai: tidak ada fitur yang membutuhkannya, dan hook yang salah bisa membuat ponsel bootloop.
 
 ## Membangun sendiri
@@ -129,17 +148,19 @@ di Linux, dengan emulator Android 17 (API 37, x86_64) dan APK rilis.
 | Pengujian | Hasil |
 | --- | --- |
 | Pemasangan, mesin Rust, layar kedua 1920×1200 sungguhan | Lulus |
-| Buka, tempel, seret jendela; seret file ke folder; Enter, Ctrl+C, Ctrl+V | Lulus |
+| Proses pembantu dari `nexus-mac windows` lewat adb tanpa root: berjalan sebagai pengguna `shell`, diterima NEXUS, yang lama ditolak setelah pembaruan | Lulus |
+| Aplikasi asli dalam jendela (Jam, Kalender, Kontak, Penelusuran): klik, ketik, dialog izin | Lulus |
+| Geser, ubah ukuran dari sudut, kecilkan, perbesar, F11, tombol tutup, Alt+F4 | Lulus |
+| Dua aplikasi asli sekaligus, berdampingan | Lulus |
+| Aplikasi yang mogok: jendelanya tertutup sendiri, desktop tetap jalan | Lulus |
+| Roda mouse, gulir dengan tarikan, dan tombol Kembali di aplikasi lain | Lulus (daftar kota di Jam) |
 | Klik kiri seperti yang dikirim scrcpy (sebagai sentuhan): pilih, klik ganda, Ctrl+klik, seret | Lulus dengan peristiwa tiruan |
-| Aplikasi Jam dari Pusat Aplikasi, lalu Kembali ke NEXUS; layar ponsel tidak terganggu | Lulus |
-| Tata letak jendela setelah pemasangan ulang | Lulus |
-| `nexus-mac check`, `install`, `permissions` lewat adb asli | Lulus |
-| `nexus-mac` dengan pengganti adb dan scrcpy | 18 dari 18 |
-| scrcpy 5.2: layar virtual dibuat dan NEXUS berjalan di sana | Lulus, dengan perintah buka manual |
+| `nexus-mac` dengan pengganti adb dan scrcpy | 22 dari 22 |
+| scrcpy 5.2: layar virtual dibuat dan NEXUS berjalan di sana | Lulus pada versi sebelumnya, dengan perintah buka manual |
 | scrcpy 5.2: gambar, mouse, dan keyboard | **Tidak bisa diuji**; encoder emulator tidak menghasilkan gambar |
-| Tes Rust, tes Kotlin, lint | 31 dan 30 lulus; lint 0 error |
-| Mode root | Hanya dengan `su` pengganti |
-| Jendela mengambang | Tidak didukung emulator; peralihan ke layar penuh lulus |
+| Tes Rust, tes Kotlin, lint | 31, 39, dan 0 error |
+| Mode root, termasuk menyalakan proses pembantu lewat `su` | Hanya dengan `su` pengganti |
+| Kendali musik dengan pemutar sungguhan | Belum diuji |
 | Kelancaran, panas, dan baterai | Belum diukur |
 
 Pada emulator yang lambat, scrcpy menyerah membuka aplikasi sebelum layar virtualnya siap. Jika layar
@@ -148,4 +169,4 @@ Mac tetap hitam, buka NEXUS sendiri: jalankan `adb shell dumpsys display | grep 
 
 ## Lisensi pihak ketiga
 
-IBM Plex (SIL OFL 1.1) dan Phosphor Icons (MIT); teksnya ada di `licenses`.
+Inter dan IBM Plex Mono (SIL OFL 1.1) serta Phosphor Icons (MIT); teksnya ada di `licenses`.

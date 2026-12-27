@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.Shader
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.compositionLocalOf
@@ -33,11 +34,11 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Serializable
-enum class WallpaperStyle { STRATA, MERIDIAN, GRAPHITE, CUSTOM }
+enum class WallpaperStyle { AURORA, SUNSET, LAGOON, MERIDIAN, GRAPHITE, CUSTOM }
 
 /** The wallpaper and a tiny copy of it that serves as its blurred version. */
 @Immutable
-class Backdrop(val image: ImageBitmap, val blurred: ImageBitmap)
+class Backdrop(val image: ImageBitmap, val blurred: ImageBitmap, val size: IntSize)
 
 val LocalBackdrop = compositionLocalOf<Backdrop?> { null }
 
@@ -53,7 +54,7 @@ fun Modifier.glass(shape: Shape, tint: Color = Palette.surface, opacity: Float =
             drawImage(
                 backdrop.blurred,
                 dstOffset = IntOffset(-origin.x.roundToInt(), -origin.y.roundToInt()),
-                dstSize = IntSize(backdrop.image.width, backdrop.image.height),
+                dstSize = backdrop.size,
                 filterQuality = FilterQuality.High,
             )
         }
@@ -62,15 +63,19 @@ fun Modifier.glass(shape: Shape, tint: Color = Palette.surface, opacity: Float =
 }
 
 fun renderBackdrop(style: WallpaperStyle, width: Int, height: Int, custom: Bitmap?): Backdrop {
-    val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    // The drawn wallpapers have soft shapes, so half the pixels of a large display look the same.
+    val shrink = if (style == WallpaperStyle.CUSTOM) 1f else maxOf(1f, maxOf(width, height) / 1600f)
+    val image = Bitmap.createBitmap((width / shrink).toInt(), (height / shrink).toInt(), Bitmap.Config.ARGB_8888)
     val canvas = Canvas(image)
     when {
         style == WallpaperStyle.CUSTOM && custom != null -> drawCropped(canvas, custom)
         style == WallpaperStyle.MERIDIAN -> meridian(canvas)
         style == WallpaperStyle.GRAPHITE -> canvas.drawColor(0xFF10151E.toInt())
-        else -> strata(canvas)
+        style == WallpaperStyle.SUNSET -> waves(canvas, SUNSET)
+        style == WallpaperStyle.LAGOON -> waves(canvas, LAGOON)
+        else -> waves(canvas, AURORA)
     }
-    return Backdrop(image.asImageBitmap(), blur(image).asImageBitmap())
+    return Backdrop(image.asImageBitmap(), blur(image).asImageBitmap(), IntSize(width, height))
 }
 
 /** Halving step by step averages all pixels; bilinear upscaling while drawing then looks like a wide blur. */
@@ -90,37 +95,52 @@ private fun drawCropped(canvas: Canvas, b: Bitmap) {
 private fun vertical(h: Float, top: Long, bottom: Long) =
     LinearGradient(0f, 0f, 0f, h, top.toInt(), bottom.toInt(), Shader.TileMode.CLAMP)
 
-/** Layered ridges, darkest in front. */
-private fun strata(canvas: Canvas) {
+/** Sky from top to bottom, then two colours for every wave, from the back to the front. */
+private val AURORA = longArrayOf(0xFF0B1040, 0xFF3A1D8C, 0xFF5B4BFF, 0xFF1E7BFF, 0xFFB03CFF, 0xFF5A2BE0, 0xFFFF4F9A, 0xFF7A2BD8, 0xFF2D5BFF, 0xFF120E48)
+private val SUNSET = longArrayOf(0xFF2A0F3D, 0xFF8A2C5E, 0xFFFF7A4D, 0xFFE0457B, 0xFFFFB04A, 0xFFF0643C, 0xFFE8407A, 0xFF7A2470, 0xFF6A2A8C, 0xFF1C0B30)
+private val LAGOON = longArrayOf(0xFF04202E, 0xFF07506A, 0xFF18B6C9, 0xFF0B6FA8, 0xFF3BE0B4, 0xFF0E93A6, 0xFF2A8CF0, 0xFF0B4F8C, 0xFF0F7C86, 0xFF03202C)
+
+/** Broad overlapping waves of light. */
+private fun waves(canvas: Canvas, colors: LongArray) {
     val w = canvas.width.toFloat()
     val h = canvas.height.toFloat()
     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
-    paint.shader = vertical(h, 0xFF101826, 0xFF23314A)
+    paint.shader = vertical(h, colors[0], colors[1])
     canvas.drawRect(0f, 0f, w, h, paint)
-    val layers = longArrayOf(0xFF223048, 0xFF1C283D, 0xFF172133, 0xFF121A29, 0xFF0D131E)
-    val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        this.style = Paint.Style.STROKE
-        strokeWidth = maxOf(1f, h / 1100f)
-        color = 0x24C8D6EE
-    }
-    layers.forEachIndexed { i, color ->
-        val base = h * (0.38f + 0.13f * i)
-        val ridge = Path()
-        var x = 0f
-        while (x <= w + 8f) {
+    val step = maxOf(4f, w / 240f)
+    val shade = Paint().apply { this.style = Paint.Style.STROKE; strokeJoin = Paint.Join.ROUND }
+    for (i in 0 until (colors.size - 2) / 2) {
+        val from = colors[2 + 2 * i].toInt()
+        val to = colors[3 + 2 * i].toInt()
+        // Each wave starts lower and is steeper than the one behind it.
+        fun edge(x: Float): Float {
             val t = x / w
-            val y = base +
-                h * 0.075f * sin(2 * PI * (t * (0.8 + 0.22 * i) + 0.31 * i)).toFloat() +
-                h * 0.022f * sin(2 * PI * (t * (2.3 + 0.5 * i) + 0.17 * i)).toFloat()
-            if (x == 0f) ridge.moveTo(x, y) else ridge.lineTo(x, y)
-            x += 8f
+            return h * (0.30f + 0.17f * i - (0.30f - 0.05f * i) * (t - 0.5f) + 0.13f * sin(2 * PI * (0.62 * t + 0.21 * i)).toFloat())
         }
-        val fill = Path(ridge).apply { lineTo(w + 8f, h); lineTo(0f, h); close() }
-        paint.shader = null
-        paint.color = color.toInt()
-        canvas.drawPath(fill, paint)
-        canvas.drawPath(ridge, edge)
+        val wave = Path().apply {
+            moveTo(0f, edge(0f))
+            var x = step
+            while (x < w + step) {
+                lineTo(x, edge(x))
+                x += step
+            }
+            lineTo(w + step, h)
+            lineTo(0f, h)
+            close()
+        }
+        // The shade that a wave throws on the one behind makes them look folded. A row of ever
+        // larger faint copies costs a hundredth of a real blur of this size.
+        shade.color = 0x0A05060F
+        for (s in 16 downTo 1) {
+            shade.strokeWidth = h * 0.009f * s
+            canvas.drawPath(wave, shade)
+        }
+        paint.shader = LinearGradient(0f, edge(w / 2) - h * 0.34f, w * 0.25f, h * 1.05f, intArrayOf(from, from, to), floatArrayOf(0f, 0.32f, 1f), Shader.TileMode.CLAMP)
+        canvas.drawPath(wave, paint)
     }
+    // Darker towards the edges, so that text and icons stand out.
+    paint.shader = RadialGradient(w * 0.55f, h * 0.35f, maxOf(w, h) * 0.85f, 0x00000000, 0x99000008.toInt(), Shader.TileMode.CLAMP)
+    canvas.drawRect(0f, 0f, w, h, paint)
 }
 
 /** Fine arcs around a point outside the screen. */

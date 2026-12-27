@@ -53,7 +53,7 @@ class DesktopTest : Screens() {
         press(KeyEvent.KEYCODE_ESCAPE)
         ui.waitForIdle()
         assertTrue(window.hasFocus())
-        ui.onNodeWithTag("taskbar").performClick()
+        ui.onNodeWithTag("dock").performClick()
         ui.waitForIdle()
         assertTrue(window.hasFocus())
     }
@@ -123,6 +123,16 @@ class DesktopTest : Screens() {
         scrcpyClick(folder)
         scrcpyClick(folder)
         gone("main.rs")
+    }
+
+    @Test fun `one click opens a desktop icon, and only once`() {
+        val icon = ui.onNodeWithText("Files").fetchSemanticsNode().boundsInRoot.center
+        scrcpyClick(icon)
+        assertEquals("FILES", windows.focused?.app)
+        ui.runOnUiThread { desktop.forceClose(windows.focused!!.id) }
+        ui.waitForIdle()
+        scrcpyClick(icon)
+        assertTrue(windows.windows.size <= 1)
     }
 
     @Test fun `a real finger still opens with one tap`() {
