@@ -73,6 +73,14 @@ class WindowManagerTest {
         assertEquals(Frame(240f, 126f, 360f, 240f), t.focused!!.bounds)
     }
 
+    @Test fun `a snapped window can be resized from its place`() {
+        val s = desk.open(spec).setMode(1, WindowMode.SNAP_START).resize(1, Edge.RIGHT, 200f, 0f).focused!!
+        assertEquals(WindowMode.NORMAL, s.mode)
+        assertEquals(Frame(0f, 0f, 840f, 752f), s.bounds)
+        val full = desk.open(spec).toggleMaximize(1)
+        assertEquals(full, full.resize(1, Edge.RIGHT, -200f, 0f))
+    }
+
     @Test fun `snapping splits along the longer side`() {
         val wide = desk.open(spec).setMode(1, WindowMode.SNAP_END)
         assertEquals(Frame(640f, 0f, 640f, 752f), wide.frameOf(wide.focused!!))

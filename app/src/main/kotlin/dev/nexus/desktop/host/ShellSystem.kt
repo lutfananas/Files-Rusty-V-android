@@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo
 import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.hardware.display.VirtualDisplayConfig
 import android.hardware.input.InputManager
 import android.os.Binder
 import android.os.Build
@@ -101,6 +102,13 @@ class ShellSystem(private val context: Context) {
             // OWN_FOCUS, DEVICE_DISPLAY_GROUP, STEAL_TOP_FOCUS_DISABLED. NEXUS has to keep the keyboard,
             // or its shortcuts would stop working as soon as an app is clicked.
             flags = flags or (1 shl 14) or (1 shl 15) or (1 shl 16)
+            val config = VirtualDisplayConfig.Builder(name, width, height, dpi).setFlags(flags).setSurface(surface)
+            // Many phone apps insist on being upright or refuse other sizes, and would leave most of a
+            // wide window black. Newer systems let a display overrule that for the apps on it.
+            optional {
+                config.javaClass.getMethod("setIgnoreActivitySizeRestrictions", Boolean::class.javaPrimitiveType).invoke(config, true)
+            }
+            return checkNotNull(displays.createVirtualDisplay(config.build())) { "No display" }
         }
         return checkNotNull(displays.createVirtualDisplay(name, width, height, dpi, surface, flags)) { "No display" }
     }

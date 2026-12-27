@@ -15,9 +15,10 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitDragOrCancellation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -56,11 +57,11 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -172,7 +173,7 @@ private fun WindowFrame(
                 CompositionLocalProvider(LocalViewModelStoreOwner provides owner) { WindowContent(desktop, w, focused) }
             }
         }
-        if (floating) Edge.entries.forEach { ResizeHandle(desktop, w.id, it) }
+        if (w.resizable) Edge.entries.forEach { ResizeHandle(desktop, w.id, it, workspace) }
     }
 }
 
@@ -200,7 +201,6 @@ private fun TitleBar(
     workspace: () -> LayoutCoordinates?,
     onSnap: (WindowMode?) -> Unit,
 ) {
-    val density = LocalDensity.current
     val anchor = rememberAnchor()
     var pointer by remember { mutableStateOf(Offset.Zero) }
     val state by rememberUpdatedState(wm)
@@ -218,24 +218,18 @@ private fun TitleBar(
             .fillMaxWidth()
             .height(WindowManager.TITLE_BAR.dp)
             .anchor(anchor)
-            .pointerInput(w.id) {
-                detectDragGestures(
-                    onDragEnd = {
-                        with(density) { state.snapTarget(pointer.x.toDp().value, pointer.y.toDp().value) }?.let { desktop.snap(w.id, it) }
-                        onSnap(null)
-                    },
-                    onDragCancel = { onSnap(null) },
-                ) { change, amount ->
-                    change.consume()
-                    val bar = anchor.coordinates ?: return@detectDragGestures
-                    val area = workspace()?.takeIf { it.isAttached && bar.isAttached } ?: return@detectDragGestures
-                    pointer = area.localPositionOf(bar, change.position)
-                    with(density) {
-                        val x = pointer.x.toDp().value
-                        desktop.change { it.drag(w.id, amount.x.toDp().value, amount.y.toDp().value, x) }
-                        onSnap(state.snapTarget(x, pointer.y.toDp().value))
-                    }
-                }
+            .dragWindow(
+                w.id,
+                workspace,
+                onEnd = {
+                    state.snapTarget(pointer.x, pointer.y)?.let { desktop.snap(w.id, it) }
+                    onSnap(null)
+                },
+                onCancel = { onSnap(null) },
+            ) { at, by ->
+                pointer = at
+                desktop.change { it.drag(w.id, by.x, by.y, at.x) }
+                onSnap(state.snapTarget(at.x, at.y))
             }
             .pointerInput(w.id) { detectTapGestures(onDoubleTap = { desktop.toggleMaximize(w.id) }) }
             .backgroundMenu { desktop.showMenu(menu, anchor.toRoot(it)) }
@@ -279,7 +273,7 @@ private fun Caption(icon: ImageVector, label: String, tint: Color, hover: Color 
 }
 
 @Composable
-private fun BoxScope.ResizeHandle(desktop: Desktop, id: Int, edge: Edge) {
+private fun BoxScope.ResizeHandle(desktop: Desktop, id: Int, edge: Edge, workspace: () -> LayoutCoordinates?) {
     val context = LocalContext.current
     val corner = (edge.left || edge.right) && (edge.top || edge.bottom)
     // Mostly outside the window, where nothing of its content is lost. A corner reaches further in,
@@ -305,12 +299,50 @@ private fun BoxScope.ResizeHandle(desktop: Desktop, id: Int, edge: Edge) {
             .offset(if (edge.left) -out else if (edge.right) out else 0.dp, if (edge.top) -out else if (edge.bottom) out else 0.dp)
             .then(if (corner) Modifier.size(size) else along)
             .pointerHoverIcon(PointerIcon(android.view.PointerIcon.getSystemIcon(context, cursor)))
-            .pointerInput(id, edge) {
-                // The part outside the window does not focus it by itself.
-                detectDragGestures(onDragStart = { desktop.focus(id) }) { change, amount ->
-                    change.consume()
-                    desktop.change { it.resize(id, edge, amount.x.toDp().value, amount.y.toDp().value) }
-                }
-            },
+            // The part outside the window does not focus it by itself.
+            .dragWindow(id, workspace, onStart = { desktop.focus(id) }) { _, by -> desktop.change { it.resize(id, edge, by.x, by.y) } },
     )
+}
+
+/**
+ * Reports drags in dp of the workspace. What is dragged moves along with its window, so a distance
+ * measured inside it would be too short, and the window would fall behind the pointer.
+ */
+@Composable
+private fun Modifier.dragWindow(
+    id: Int,
+    workspace: () -> LayoutCoordinates?,
+    onStart: () -> Unit = {},
+    onEnd: () -> Unit = {},
+    onCancel: () -> Unit = {},
+    onDrag: (at: Offset, by: Offset) -> Unit,
+): Modifier {
+    val anchor = rememberAnchor()
+    return anchor(anchor).pointerInput(id) {
+        fun inWorkspace(position: Offset): Offset? {
+            val own = anchor.coordinates?.takeIf { it.isAttached } ?: return null
+            return workspace()?.takeIf { it.isAttached }?.localPositionOf(own, position)?.div(density)
+        }
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            var last = inWorkspace(down.position) ?: return@awaitEachGesture
+            // A finger trembles, a mouse does not.
+            var change = if (down.type == PointerType.Touch) {
+                awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+            } else {
+                awaitDragOrCancellation(down.id)?.takeIf { it.pressed }
+            } ?: return@awaitEachGesture
+            onStart()
+            while (true) {
+                change.consume()
+                // Also at the release: on a busy phone that is the only news of the last distance.
+                inWorkspace(change.position)?.let { at ->
+                    if (at != last) onDrag(at, at - last)
+                    last = at
+                }
+                if (!change.pressed) return@awaitEachGesture onEnd()
+                change = awaitDragOrCancellation(change.id) ?: return@awaitEachGesture onCancel()
+            }
+        }
+    }
 }

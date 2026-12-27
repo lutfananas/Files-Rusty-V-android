@@ -17,6 +17,7 @@ import androidx.compose.ui.test.click
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTouchInput
@@ -140,6 +141,40 @@ class AppWindowTest : Screens() {
         ui.onNodeWithContentDescription("Close").performClick()
         waitFor("display to close") { "close $DISPLAY" in host.calls }
         assertTrue(windows.windows.isEmpty())
+    }
+
+    @Test fun `a window and its borders stay under the pointer`() {
+        connect()
+        val id = openApp()
+        val density = ui.activity.resources.displayMetrics.density
+        val start = windows.find(id)!!.bounds
+        fun drag(from: Offset) {
+            // The desktop itself does not move, unlike the window.
+            ui.onRoot().performMouseInput {
+                moveTo(from)
+                press()
+            }
+            repeat(5) {
+                ui.onRoot().performMouseInput { moveBy(Offset(-10f, -5f) * density) }
+                ui.waitForIdle()
+            }
+            // A busy phone reports the last distance only with the release.
+            ui.onRoot().performMouseInput {
+                updatePointerBy(Offset(-10f, -5f) * density)
+                release()
+            }
+            ui.waitForIdle()
+        }
+        val frame = ui.onNodeWithTag("window-$id").fetchSemanticsNode().boundsInRoot
+        drag(Offset(frame.center.x, frame.top + 20 * density))
+        val moved = windows.find(id)!!.bounds
+        assertEquals(start.x - 60, moved.x, 1f)
+        assertEquals(start.y - minOf(30f, start.y), moved.y, 1f)
+        val now = ui.onNodeWithTag("window-$id").fetchSemanticsNode().boundsInRoot
+        drag(Offset(now.right + 4 * density, now.bottom + 4 * density))
+        val sized = windows.find(id)!!.bounds
+        assertEquals(moved.width - 60, sized.width, 1f)
+        assertEquals(moved.height - 30, sized.height, 1f)
     }
 
     @Test fun `keys reach the app, window shortcuts do not`() {

@@ -32,7 +32,10 @@ data class WindowState(
     val minimized: Boolean = false,
     /** Mode to return to when leaving [WindowMode.FULLSCREEN]. */
     val beforeFullscreen: WindowMode = WindowMode.NORMAL,
-)
+) {
+    /** The borders can be dragged. The other modes fill the workspace. */
+    val resizable get() = mode != WindowMode.MAXIMIZED && mode != WindowMode.FULLSCREEN
+}
 
 data class WindowSpec(
     val app: String,
@@ -144,9 +147,10 @@ data class WindowManager(
         w.copy(mode = WindowMode.NORMAL, bounds = reachable(start.copy(x = start.x + dx, y = start.y + dy)))
     }
 
+    /** Moves a border. A snapped window becomes a floating one of the shape it had. */
     fun resize(id: Int, edge: Edge, dx: Float, dy: Float): WindowManager = update(id) { w ->
-        if (w.mode != WindowMode.NORMAL) return@update w
-        val b = w.bounds
+        if (!w.resizable) return@update w
+        val b = frameOf(w)
         val min = w.minSize
         // The opposite side stays put, also when a limit is reached. The limits keep the minimum size
         // and leave part of the title bar inside the workspace.
@@ -155,7 +159,7 @@ data class WindowManager(
         val top = if (edge.top) limit(b.y + dy, 0f, minOf(b.bottom - min.height, workspace.height - TITLE_BAR)) else b.y
         val right = if (edge.right) limit(b.right + dx, maxOf(b.x + min.width, GRIP), workspace.width) else b.right
         val bottom = if (edge.bottom) limit(b.bottom + dy, b.y + min.height, workspace.height) else b.bottom
-        w.copy(bounds = Frame(left, top, right - left, bottom - top))
+        w.copy(mode = WindowMode.NORMAL, bounds = Frame(left, top, right - left, bottom - top))
     }
 
     /** Keeps every window reachable after a rotation or a move to another display. */

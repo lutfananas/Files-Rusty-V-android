@@ -2,9 +2,11 @@ package dev.nexus.desktop.data
 
 import android.content.ComponentName
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.LauncherActivityInfo
 import android.content.pm.LauncherApps
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.AdaptiveIconDrawable
@@ -67,6 +69,18 @@ class AppsRepository(private val context: Context, scope: CoroutineScope, privat
     }.conflate().map { load() }.flowOn(Dispatchers.IO).stateIn(scope, SharingStarted.Eagerly, emptyList())
 
     fun find(key: String) = apps.value.find { it.key == key }
+
+    /** Made for a screen on its side, as most games are. */
+    fun isWide(app: AppEntry): Boolean = try {
+        context.packageManager.getActivityInfo(app.component, 0).screenOrientation in setOf(
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+        )
+    } catch (_: PackageManager.NameNotFoundException) {
+        false
+    }
 
     private fun load(): List<AppEntry> {
         val order = Collator.getInstance()

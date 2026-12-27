@@ -298,9 +298,10 @@ class Desktop(
             appWindows.launch(existing.id, pending)
             return focus(existing.id)
         }
-        val name = title ?: key?.let { container.apps.find(it)?.label } ?: context.getString(R.string.app_window)
+        val app = key?.let(container.apps::find)
+        val name = title ?: app?.label ?: context.getString(R.string.app_window)
         val id = wm.value.nextId
-        val size = key?.let { container.settings.current.appSizes[it] } ?: APP_SIZE
+        val size = key?.let { container.settings.current.appSizes[it] } ?: if (app != null && container.apps.isWide(app)) APP_WIDE_SIZE else APP_SIZE
         // Registered first: the window may be drawn as soon as it is part of the state.
         appWindows.register(id, pending)
         wm.update { it.open(WindowSpec(key ?: "$OTHER$id", name, null, size, APP_MIN_SIZE)) }
@@ -544,6 +545,7 @@ class Desktop(
 
         /** Upright like a phone, which every app is made for. */
         private val APP_SIZE = Size(460f, 760f)
+        private val APP_WIDE_SIZE = Size(960f, 580f)
         private val APP_MIN_SIZE = Size(280f, 240f)
         private var requests = 0
         private val textNames = setOf("txt", "md", "log", "csv", "nfo", "srt", "conf", "cfg", "env", "gitignore")

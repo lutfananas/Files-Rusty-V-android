@@ -58,6 +58,11 @@ proses pembantu lewat adb, dengan hak yang sama seperti scrcpy. Proses ini membe
 layar virtual sendiri yang gambarnya tampil di jendela NEXUS. Ia hanya menerima perintah dari NEXUS,
 dan berhenti sendiri 30 menit setelah NEXUS ditutup.
 
+Tarik tepi atau sudut jendela untuk bentuk apa pun: potret, melebar, atau sepenuh layar. Jendela yang
+menempel di sisi layar juga bisa ditarik tepinya. Di Android 17, aplikasi yang dikunci potret atau
+menolak diubah ukurannya tetap mengisi jendela. Ini hanya berlaku di jendela NEXUS; di layar ponsel
+aplikasinya tidak berubah. Ukuran terakhir tiap aplikasi diingat.
+
 Setelah ponsel dimulai ulang atau NEXUS diperbarui, jalankan `nexus-mac` lagi. Dengan mode root, NEXUS
 menyalakannya sendiri tanpa Mac.
 
@@ -93,6 +98,7 @@ jendela ke tepi layar.
 | Pusat aplikasi, notifikasi, kalender, panel cepat, monitor sistem, editor teks, penampil gambar dan PDF | Ya |
 | Menjadi aplikasi beranda | Ya |
 | Aplikasi Android lain dalam jendela: geser, ubah ukuran, tempel, kecilkan, perbesar, layar penuh, tutup, beberapa sekaligus | Ya, jika proses pembantu dinyalakan oleh `nexus-mac` atau mode root |
+| Aplikasi yang dikunci potret atau lanskap mengisi jendela berbentuk lain | Ya di Android 17. Versi lama yang belum punya pengaturan ini menampilkan bilah hitam. Aplikasi yang tidak dirancang untuk itu bisa tampak melar atau longgar |
 | Aplikasi Android lain tanpa proses pembantu | Layar penuh, setelah bertanya. Command+B membawa kembali ke NEXUS |
 | Dua jendela dari aplikasi yang sama | Tidak dijamin. Banyak aplikasi hanya mau berjalan sekali; jendelanya lalu pindah |
 | Jendela aplikasi lain dibuka lagi setelah NEXUS dimulai ulang | Tidak |
@@ -152,13 +158,15 @@ di Linux, dengan emulator Android 17 (API 37, x86_64) dan APK rilis.
 | Aplikasi asli dalam jendela (Jam, Kalender, Kontak, Penelusuran): klik, ketik, dialog izin | Lulus |
 | Geser, ubah ukuran dari sudut, kecilkan, perbesar, F11, tombol tutup, Alt+F4 | Lulus |
 | Dua aplikasi asli sekaligus, berdampingan | Lulus |
+| Aplikasi uji yang dikunci potret, yang menolak diubah ukurannya, dan yang dikunci lanskap: mengisi jendela tanpa bilah hitam | Lulus |
+| Tepi, sudut, dan judul jendela berhenti tepat di titik lepas mouse, juga dari jendela yang menempel | Lulus, selisih paling besar 2 piksel |
 | Aplikasi yang mogok: jendelanya tertutup sendiri, desktop tetap jalan | Lulus |
 | Roda mouse, gulir dengan tarikan, dan tombol Kembali di aplikasi lain | Lulus (daftar kota di Jam) |
 | Klik kiri seperti yang dikirim scrcpy (sebagai sentuhan): pilih, klik ganda, Ctrl+klik, seret | Lulus dengan peristiwa tiruan |
 | `nexus-mac` dengan pengganti adb dan scrcpy | 22 dari 22 |
 | scrcpy 5.2: layar virtual dibuat dan NEXUS berjalan di sana | Lulus pada versi sebelumnya, dengan perintah buka manual |
 | scrcpy 5.2: gambar, mouse, dan keyboard | **Tidak bisa diuji**; encoder emulator tidak menghasilkan gambar |
-| Tes Rust, tes Kotlin, lint | 31, 39, dan 0 error |
+| Tes Rust, tes Kotlin, lint | 31, 41, dan 0 error |
 | Mode root, termasuk menyalakan proses pembantu lewat `su` | Hanya dengan `su` pengganti |
 | Kendali musik dengan pemutar sungguhan | Belum diuji |
 | Kelancaran, panas, dan baterai | Belum diukur |
