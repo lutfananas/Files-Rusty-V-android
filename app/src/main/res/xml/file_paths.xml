@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- The file manager can open any shared file; nothing private to the app is under these roots. -->
+    <external-path name="internal" path="." />
+    <root-path name="drives" path="storage/" />
+</paths>
