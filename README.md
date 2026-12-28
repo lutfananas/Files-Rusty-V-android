@@ -33,6 +33,23 @@ Aplikasi tersedia dalam bahasa Indonesia dan Inggris. Root tidak wajib.
 `permissions` memberi akses file, kecerahan, dan notifikasi. Izin yang sama bisa diberikan lewat
 Pengaturan di NEXUS.
 
+### Terbuka sendiri saat ponsel dicolok
+
+Sekali saja:
+
+```sh
+./companion/nexus-mac auto
+```
+
+Sesudah itu, colok ponsel dan buka kuncinya; desktop terbuka sendiri, juga setelah Mac atau ponsel
+dimulai ulang. Desktop yang Anda tutup tetap tertutup sampai kabel dicolok lagi, atau sampai Anda
+membuka aplikasi **NEXUS Desktop** di folder Applications milik akun Anda. Pilihan seperti `--light`
+boleh ditambahkan di belakang `auto`. Jalankan perintah ini lagi setelah skripnya diperbarui.
+`nexus-mac auto off` menghapus semuanya; catatannya ada di `~/Library/Logs/nexus-mac.log`.
+
+USB debugging harus tetap menyala dan Mac ini diizinkan dengan pilihan **Selalu izinkan**. Android bisa
+mencabut izin itu setelah beberapa hari tidak dipakai; Opsi pengembang punya sakelar untuk mencegahnya.
+
 | Perintah | Guna |
 | --- | --- |
 | `nexus-mac` | Desktop layar penuh, 2560×1600, dengan jendela aplikasi |
@@ -40,6 +57,7 @@ Pengaturan di NEXUS.
 | `nexus-mac --window` | Dalam jendela Mac biasa |
 | `nexus-mac --wifi` | Lewat Wi-Fi; kabel hanya perlu sampai gambar muncul |
 | `nexus-mac --size 3840x2160/320` | Ukuran lain, misalnya untuk monitor |
+| `nexus-mac auto`, `nexus-mac auto off` | Terbuka sendiri saat ponsel dicolok, atau tidak lagi |
 | `nexus-mac windows` | Hanya menyalakan jendela aplikasi, untuk NEXUS di layar ponsel |
 | `nexus-mac check` | Periksa apa yang sudah siap |
 
@@ -148,7 +166,7 @@ membagikannya.
 
 ## Laporan pengujian
 
-**Belum diuji di ponsel sungguhan maupun di Mac.** Semua di bawah ini dijalankan pada 27 Desember 2026
+**Belum diuji di ponsel sungguhan maupun di Mac.** Semua di bawah ini dijalankan pada 27 dan 28 Desember 2026
 di Linux, dengan emulator Android 17 (API 37, x86_64) dan APK rilis.
 
 | Pengujian | Hasil |
@@ -163,7 +181,9 @@ di Linux, dengan emulator Android 17 (API 37, x86_64) dan APK rilis.
 | Aplikasi yang mogok: jendelanya tertutup sendiri, desktop tetap jalan | Lulus |
 | Roda mouse, gulir dengan tarikan, dan tombol Kembali di aplikasi lain | Lulus (daftar kota di Jam) |
 | Klik kiri seperti yang dikirim scrcpy (sebagai sentuhan): pilih, klik ganda, Ctrl+klik, seret | Lulus dengan peristiwa tiruan |
-| `nexus-mac` dengan pengganti adb dan scrcpy | 22 dari 22 |
+| `nexus-mac` dengan pengganti adb, scrcpy, dan launchctl, juga dengan bash 3.2.57 seperti di macOS | 47 dari 47 |
+| `nexus-mac auto`: ponsel dimulai ulang, desktop dan jendela aplikasi menyala sendiri | Lulus dengan adb asli dan pengganti scrcpy |
+| `nexus-mac auto` di macOS sungguhan, dan menunggu layar kunci dibuka | Belum diuji; perintah untuk macOS hanya diperiksa bentuknya |
 | scrcpy 5.2: layar virtual dibuat dan NEXUS berjalan di sana | Lulus pada versi sebelumnya, dengan perintah buka manual |
 | scrcpy 5.2: gambar, mouse, dan keyboard | **Tidak bisa diuji**; encoder emulator tidak menghasilkan gambar |
 | Tes Rust, tes Kotlin, lint | 31, 41, dan 0 error |

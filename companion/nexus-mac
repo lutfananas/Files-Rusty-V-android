@@ -5,6 +5,12 @@ set -u
 
 PKG=dev.nexus.desktop
 HERE=$(cd "$(dirname "$0")" && pwd)
+# What "auto" puts on this Mac. The script is copied because macOS keeps background programs out of
+# folders such as Downloads and Documents.
+AUTO_DIR="$HOME/Library/Application Support/NEXUS"
+AGENT="$HOME/Library/LaunchAgents/$PKG.plist"
+APP="$HOME/Applications/NEXUS Desktop.app"
+LOG_FILE="$HOME/Library/Logs/nexus-mac.log"
 PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/Library/Android/sdk/platform-tools"
 
 usage() {
@@ -12,12 +18,14 @@ usage() {
 Usage: nexus-mac [command] [options]
 
   desktop            Show the desktop, with every app in its own window (default)
+  auto [options]     Open the desktop by itself whenever the phone is plugged in, from now on
+  auto off           Stop doing that
   windows            Only turn on app windows, for using NEXUS on the phone's screen
   install [apk]      Install or update NEXUS on the phone
   permissions        Grant file access, brightness and notifications over adb
   check              Report what is ready and what is missing
 
-Options for desktop:
+Options for desktop and auto:
   --light            1920x1200 instead of 2560x1600; use it when the picture stutters
   --size WxH/DPI     Any other size, for example 3840x2160/320 for an external monitor
   --window           Start in a window instead of full screen
@@ -104,6 +112,7 @@ desktop() {
     esac
     shift
   done
+  [ -z "${ONLY_CHECK_OPTIONS:-}" ] || return 0
   need_adb; need_scrcpy; need_phone
   installed || fail "NEXUS is not installed on the phone. Run: nexus-mac install"
 
@@ -157,9 +166,128 @@ windows() {
   echo "Done. Open NEXUS on the phone; apps now open in windows until the phone restarts."
 }
 
+# adb answers long before a restarting phone can open apps. And the desktop turns the phone's screen
+# off, which would be in the way of unlocking it.
+ready() {
+  [ "$(on_phone getprop sys.boot_completed | tr -d '\r')" = 1 ] && installed &&
+    ! on_phone dumpsys window | grep -q 'isKeyguardShowing=true'
+}
+
+notify() { osascript -e "display notification \"$1\" with title \"NEXUS Desktop\"" >/dev/null 2>&1; }
+
+# Runs in the background and opens the desktop once for every time a phone is plugged in. A desktop
+# that was closed on purpose stays closed until the next time, or until the app asks for it.
+watch() {
+  local list opened="" tries=0 status
+  rm -f "$AUTO_DIR/open"
+  while :; do
+    list=$(adb devices 2>/dev/null </dev/null | awk '$2 == "device" && $1 !~ /:/ { print $1 }')
+    if [ -f "$AUTO_DIR/open" ]; then
+      rm -f "$AUTO_DIR/open"
+      opened="" tries=0
+      [ -n "$list" ] || notify "Connect the phone with a cable and unlock it."
+    fi
+    if [ -n "$opened" ] && ! echo "$list" | grep -qxF -- "$opened"; then opened="" tries=0; fi
+    if [ -z "$opened" ]; then
+      for SERIAL in $list; do
+        ready </dev/null || continue
+        opened=$SERIAL
+        (ANDROID_SERIAL=$SERIAL; desktop "$@") </dev/null
+        status=$?
+        rm -f "$AUTO_DIR/open"
+        case $status in
+          0) ;;
+          2) opened="" tries=0 ;; # The connection was lost.
+          *)
+            # The first attempt after plugging in may come too early.
+            tries=$((tries + 1))
+            if [ $tries -lt 3 ]; then opened=""; else notify "The desktop could not be opened. See $LOG_FILE"; fi ;;
+        esac
+        break
+      done
+    fi
+    sleep "${WATCH_SECONDS:-3}"
+  done
+}
+
+xml() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
+
+stop_auto() {
+  launchctl bootout "gui/$(id -u)/$PKG" 2>/dev/null
+  rm -f "$AGENT" "$AUTO_DIR/nexus-mac" "$AUTO_DIR/open" "$APP/Contents/Info.plist" "$APP/Contents/MacOS/open"
+  rmdir "$AUTO_DIR" "$APP/Contents/MacOS" "$APP/Contents" "$APP" 2>/dev/null
+}
+
+auto() {
+  local arg script
+  command -v launchctl >/dev/null || fail "This works only on a Mac."
+  if [ "${1:-}" = off ]; then
+    stop_auto
+    echo "Done. The desktop no longer opens by itself."
+    return
+  fi
+  (ONLY_CHECK_OPTIONS=1; desktop "$@") || exit 1
+  need_adb; need_scrcpy
+  script=$(cat "$0") || fail "Cannot read $0"
+  # A running copy must end first: bash reads a script while it runs it.
+  stop_auto
+  mkdir -p "$AUTO_DIR" "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$APP/Contents/MacOS" || fail "Cannot write to $HOME/Library"
+  printf '%s\n' "$script" > "$AUTO_DIR/nexus-mac"
+  {
+    cat <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$PKG</string>
+<key>ProgramArguments</key><array>
+<string>/bin/bash</string><string>$(xml "$AUTO_DIR/nexus-mac")</string><string>watch</string>
+XML
+    for arg in "$@"; do printf '<string>%s</string>\n' "$(xml "$arg")"; done
+    cat <<XML
+</array>
+<key>RunAtLoad</key><true/>
+<key>KeepAlive</key><true/>
+<key>ProcessType</key><string>Interactive</string>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>StandardOutPath</key><string>$(xml "$LOG_FILE")</string>
+<key>StandardErrorPath</key><string>$(xml "$LOG_FILE")</string>
+</dict></plist>
+XML
+  } > "$AGENT"
+  cat > "$APP/Contents/Info.plist" <<XML
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>$PKG.open</string>
+<key>CFBundleName</key><string>NEXUS Desktop</string>
+<key>CFBundleExecutable</key><string>open</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+</dict></plist>
+XML
+  cat > "$APP/Contents/MacOS/open" <<'SH'
+#!/bin/bash
+# Asks the background part of nexus-mac to open the desktop.
+touch "$HOME/Library/Application Support/NEXUS/open"
+SH
+  chmod +x "$APP/Contents/MacOS/open"
+  # macOS needs a moment to forget the previous one.
+  for arg in 1 2 3 4 5; do
+    launchctl bootstrap "gui/$(id -u)" "$AGENT" 2>/dev/null && {
+      echo "Done. Plug the phone in and unlock it; the desktop opens by itself, also after a restart."
+      echo "To open it again after closing it, use the app NEXUS Desktop in $HOME/Applications."
+      return
+    }
+    sleep 1
+  done
+  stop_auto
+  fail "macOS refused to start it. Run this in Terminal on the Mac itself, not over SSH."
+}
+
 check() {
   need_adb; echo "adb:     $(adb version | sed -n 2p)"
   need_scrcpy; echo "scrcpy:  $(scrcpy --version 2>/dev/null | head -n 1)"
+  if [ -f "$AGENT" ]; then echo "auto:    on"; else echo "auto:    off"; fi
   need_phone
   echo "phone:   $(on_phone getprop ro.product.model | tr -d '\r'), Android $(on_phone getprop ro.build.version.release | tr -d '\r')"
   if installed; then echo "NEXUS:   installed"; else echo "NEXUS:   not installed"; fi
@@ -177,6 +305,8 @@ case $command in
   install) install_apk "$@" ;;
   permissions) permissions ;;
   windows) windows ;;
+  auto) auto "$@" ;;
+  watch) watch "$@" ;;
   check) check ;;
   help | -h | --help) usage ;;
   -*) desktop "$command" "$@" ;;
