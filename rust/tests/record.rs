@@ -39,7 +39,12 @@ impl Phone {
             ("proc/meminfo", "MemTotal:        7448612 kB\nMemAvailable:    1756184 kB\n"),
             ("proc/pressure/memory", "some avg10=0.55 total=5\nfull avg10=0.53 total=1000000\n"),
             ("proc/41/cmdline", "com.game2\0"),
+            // A helper of the game under the same name, which does nothing.
+            ("proc/40/cmdline", "com.game\0"),
+            ("proc/40/stat", "40 (com.game) S 1 1 0 0 -1 0 0 0 0 0 1 0 0"),
+            ("proc/40/task/40/stat", "40 (com.game) S 1 1 0 0 -1 0 0 0 0 0 1 0 0"),
             ("proc/42/cmdline", "com.game\0"),
+            ("proc/42/stat", "42 (com.game) S 1 1 0 0 -1 0 0 0 0 0 105 5 0"),
             ("proc/42/task/42/stat", "42 (com.game) S 1 1 0 0 -1 0 0 0 0 0 5 5 0"),
             ("proc/42/task/43/stat", "43 (Unity Main) S 1 1 0 0 -1 0 0 0 0 0 100 0 0"),
             ("record.log", ""),
@@ -47,8 +52,8 @@ impl Phone {
             (
                 "bin/dumpsys",
                 "#!/bin/sh\necho \"$*\" >> \"$BRIDGE_ROOT/calls\"\ncase \"$*\" in\n\
-                 *-dump) printf 'layerName = SurfaceView[com.game/x]#1\\ntotalFrames = 60\\naverageFPS = 57.1\\n\
-                 presentToPresent histogram is as below:\\n16ms=57 33ms=3\\n' ;;\n\
+                 *-dump) printf 'displayRefreshRate = 120 fps\\nlayerName = SurfaceView[com.game/x]#1\\ntotalFrames = 60\\nframeRate = 60.00\\naverageFPS = 57.1\\n\
+                 present2present histogram is as below:\\n16ms=57 33ms=3\\n' ;;\n\
                  thermalservice) echo 'Thermal Status: 1' ;;\nesac\n",
             ),
         ];
@@ -111,7 +116,7 @@ fn records_until_the_app_says_stop() {
     // Kotlin's RecordingTest reads this same line.
     assert_eq!(
         lines[1],
-        "t=1 n=60 fps=57.10 ms=16:57,33:3 cap=0.500 gpu=93 gpu_mhz=754 gpu_cap=0.500 gpu_by=PEAK_POWER free_mb=1715 cpu_c=81.5 skin_c=42.0 bat_c=39.1 watt=6.00 hot=1"
+        "t=1 n=60 fps=57.10 ms=16:57,33:3 hz=120 wish=60 cap=0.500 gpu=93 gpu_mhz=754 gpu_cap=0.500 gpu_by=PEAK_POWER free_mb=1715 cpu_c=81.5 skin_c=42.0 bat_c=39.1 watt=6.00 hot=1"
     );
     assert!(lines[2].starts_with("t=2 ") && lines[2].ends_with(" name=Unity Main"), "{}", lines[2]);
     assert!(!lines[2].contains("hot="));

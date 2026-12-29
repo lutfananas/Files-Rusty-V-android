@@ -15,8 +15,8 @@ android {
         applicationId = "dev.nexus.gamebridge"
         minSdk = 33
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.2.1"
     }
 
     // A debuggable app should not hold root. The debug key lets the APK install without further setup;

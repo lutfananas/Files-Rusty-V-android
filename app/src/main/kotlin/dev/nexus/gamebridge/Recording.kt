@@ -9,6 +9,9 @@ data class Sample(
     val fps: Double = 0.0,
     /** Frame time in ms to number of frames. */
     val histogram: Map<Int, Int> = emptyMap(),
+    /** Refresh rate of the display, and the frame rate that the game asked Android for. */
+    val hz: Int? = null,
+    val wish: Double? = null,
     /** The lowest allowed clock among the CPU clusters, as a share of what the hardware can do. */
     val cpuCap: Double? = null,
     val gpuLoad: Double? = null,
@@ -52,6 +55,8 @@ fun parseRecording(text: String): Recording {
                     val (ms, n) = it.split(':').takeIf { pair -> pair.size == 2 } ?: return@mapNotNull null
                     (ms.toIntOrNull() ?: return@mapNotNull null) to (n.toIntOrNull() ?: return@mapNotNull null)
                 }.toMap(),
+                hz = v["hz"]?.toIntOrNull(),
+                wish = v["wish"]?.toDoubleOrNull(),
                 cpuCap = v["cap"]?.toDoubleOrNull(),
                 gpuLoad = v["gpu"]?.toDoubleOrNull(),
                 gpuCap = v["gpu_cap"]?.toDoubleOrNull(),
@@ -80,10 +85,10 @@ data class Verdict(
     val cause: Cause,
     val fps: Double = 0.0,
     /** From the frame time that 99% of the frames stay under. */
-    val lowFps: Double = 0.0,
+    val lowFps: Double? = null,
     val firstFps: Double = 0.0,
     val lastFps: Double = 0.0,
-    val slowFrames: Double = 0.0,
+    val slowFrames: Double? = null,
     val cap: Int? = null,
     val gaps: Boolean = false,
 )
@@ -115,10 +120,12 @@ fun judge(r: Recording): Verdict {
     val first = averageFps(played.take(part))
     val last = averageFps(played.takeLast(part))
     val fps = averageFps(played)
-    val slow = if (total == 0) 0.0 else 100.0 * histogram.filterKeys { it > typical * 1.5 + 1 }.values.sum() / total
+    val slow = if (total == 0) null else 100.0 * histogram.filterKeys { it > typical * 1.5 + 1 }.values.sum() / total
     val base = Verdict(
-        Cause.UNCLEAR, fps, percentile(0.99).let { if (it > 0) 1000.0 / it else 0.0 }, first, last, slow,
-        CAPS.firstOrNull { fps in it * 0.95..it * 1.02 }, gaps,
+        Cause.UNCLEAR, fps, percentile(0.99).let { if (it > 0) 1000.0 / it else null }, first, last, slow,
+        // Menus and loading screens are slower, so the usual rate counts and not the average. Android measures in
+        // whole milliseconds, which makes 60 FPS look like 62.5.
+        played.map { it.fps }.sorted()[played.size / 2].let { usual -> CAPS.firstOrNull { usual in it * 0.95..it * 1.045 } }, gaps,
     )
     // Heat needs time to build up, so a short session cannot rule it out.
     if (played.size * r.step < 180) return base.copy(cause = Cause.TOO_SHORT)
@@ -130,7 +137,7 @@ fun judge(r: Recording): Verdict {
     return base.copy(
         cause = when {
             last < first * 0.9 && (capFell || hot) -> Cause.HEAT
-            base.cap != null && slow < 3 -> Cause.FRAME_CAP
+            base.cap != null && (slow ?: 0.0) < 3 -> Cause.FRAME_CAP
             (played.map { it.stall }.mean() ?: 0.0) >= 5 -> Cause.MEMORY
             (played.map { it.gpuLoad }.mean() ?: 0.0) >= 90 ->
                 if ((played.map { it.gpuCap }.mean() ?: 1.0) < 0.8) Cause.GPU_LIMITED else Cause.GPU
@@ -155,7 +162,17 @@ fun describe(r: Recording): String {
             "Yang perlu diperiksa adalah pembatas di bawah ini, dan suhunya."
         Cause.GPU -> "GPU penuh. Yang paling membantu adalah menurunkan resolusi render atau efek grafis."
         Cause.CPU -> "CPU penuh di satu thread game. Menurunkan resolusi tidak banyak menolong; penempatan inti dan clock lebih berpengaruh."
-        Cause.FRAME_CAP -> "Stabil di batas ${v.cap} FPS. Pembatasnya kemungkinan pengaturan game atau sistem, bukan tenaga HP."
+        Cause.FRAME_CAP -> {
+            val hz = r.samples.mapNotNull { it.hz }.maxOrNull()
+            val wish = r.samples.mapNotNull { it.wish }.maxOrNull()
+            val spare = (r.samples.map { it.gpuLoad }.mean() ?: 100.0) < 70
+            "Stabil di batas ${v.cap} FPS" + (if (spare) ", dan GPU masih punya sisa tenaga. " else ". ") + when {
+                hz == null || v.cap == null -> "Pembatasnya kemungkinan pengaturan game atau sistem."
+                hz <= v.cap * 1.05 -> "Layarnya sendiri berjalan di $hz Hz selama bermain, jadi batasnya di layar."
+                wish != null && wish <= v.cap * 1.05 -> "Layarnya $hz Hz, dan game sendiri yang meminta ${v.cap} FPS. Naikkan di pengaturan game."
+                else -> "Layarnya $hz Hz, jadi batasnya di pengaturan game atau di sistem."
+            }
+        }
         Cause.UNCLEAR -> "Penyebabnya belum jelas dari angka ini. Kirim laporannya untuk diperiksa."
     }
     val s = r.samples
@@ -166,9 +183,9 @@ fun describe(r: Recording): String {
         add("")
         if (v.cause != Cause.NO_FRAMES) {
             add("FPS rata-rata: ${n(v.fps)}")
-            add("FPS terendah 1%: ${n(v.lowFps)}")
+            v.lowFps?.let { add("FPS terendah 1%: ${n(it)}") }
             add("FPS awal → akhir: ${n(v.firstFps)} → ${n(v.lastFps)}")
-            add("Frame tersendat: ${n(v.slowFrames)}%")
+            v.slowFrames?.let { add("Frame tersendat: ${n(it)}%") }
         }
         s.map { it.gpuLoad }.mean()?.let { add("Beban GPU rata-rata: ${n(it)}%") }
         s.map { it.threadLoad }.mean()?.let { load ->

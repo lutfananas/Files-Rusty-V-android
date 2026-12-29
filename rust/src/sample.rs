@@ -40,6 +40,10 @@ impl Probe {
 pub struct Layer {
     pub frames: u64,
     pub fps: f64,
+    /// Refresh rate of the display while the layer was shown.
+    pub hz: u32,
+    /// The frame rate that the game asked Android for; 0 when it did not ask.
+    pub wish: f64,
     /// Frame time in ms to number of frames.
     pub histogram: BTreeMap<u32, u64>,
 }
@@ -51,12 +55,17 @@ pub fn busiest_layer(dump: &[u8], game: &str) -> Layer {
     let mut layers: BTreeMap<&str, Layer> = BTreeMap::new();
     let mut current: Option<(&str, Layer)> = None;
     let mut in_histogram = false;
+    // This line stands above the name of the layer.
+    let mut hz = 0;
     for line in text.lines().map(str::trim) {
         if let Some(name) = line.strip_prefix("layerName = ") {
             add(&mut layers, current.take());
-            current = belongs_to(name, game).then(|| (name, Layer::default()));
+            current = belongs_to(name, game).then(|| (name, Layer { hz, ..Layer::default() }));
             in_histogram = false;
             continue;
+        }
+        if let Some(rate) = line.strip_prefix("displayRefreshRate = ") {
+            hz = rate.trim_end_matches(" fps").parse().unwrap_or(0);
         }
         let Some((_, layer)) = &mut current else { continue };
         if in_histogram && line.starts_with(|c: char| c.is_ascii_digit()) {
@@ -68,11 +77,14 @@ pub fn busiest_layer(dump: &[u8], game: &str) -> Layer {
             }
             continue;
         }
-        in_histogram = line.starts_with("presentToPresent histogram");
+        // The documentation says presentToPresent, but Android 17 uses that only for the whole display.
+        in_histogram = line.starts_with("present2present histogram") || line.starts_with("presentToPresent histogram");
         if let Some(n) = line.strip_prefix("totalFrames = ") {
             layer.frames = n.parse().unwrap_or(0);
         } else if let Some(n) = line.strip_prefix("averageFPS = ") {
             layer.fps = n.parse().unwrap_or(0.0);
+        } else if let Some(n) = line.strip_prefix("frameRate = ") {
+            layer.wish = n.parse().unwrap_or(0.0);
         }
     }
     add(&mut layers, current);
@@ -84,6 +96,9 @@ fn add<'a>(layers: &mut BTreeMap<&'a str, Layer>, part: Option<(&'a str, Layer)>
     let layer = layers.entry(name).or_default();
     let seconds = |l: &Layer| if l.fps > 0.0 { l.frames as f64 / l.fps } else { 0.0 };
     let total = seconds(layer) + seconds(&part);
+    if part.frames >= layer.frames {
+        (layer.hz, layer.wish) = (part.hz, part.wish);
+    }
     layer.frames += part.frames;
     layer.fps = if total > 0.0 { layer.frames as f64 / total } else { 0.0 };
     for (ms, n) in part.histogram {
@@ -183,6 +198,8 @@ pub struct Sampler {
     current: Option<Probe>,
     voltage: Option<Probe>,
     pid: Option<u32>,
+    /// No thread of `pid` did any work in the last interval.
+    idle: bool,
     threads: HashMap<u32, u64>,
     last: Duration,
     count: u32,
@@ -235,6 +252,7 @@ impl Sampler {
             voltage: Probe::open(battery.join("voltage_now")),
             battery,
             pid: None,
+            idle: false,
             threads: HashMap::new(),
             last: Duration::ZERO,
             count: 0,
@@ -257,6 +275,13 @@ impl Sampler {
         let mut line = format!("t={} n={} fps={:.2}", now.as_secs(), layer.frames, layer.fps);
         for (i, (ms, n)) in layer.histogram.iter().enumerate() {
             let _ = write!(line, "{}{ms}:{n}", if i == 0 { " ms=" } else { "," });
+        }
+
+        if layer.hz > 0 {
+            let _ = write!(line, " hz={}", layer.hz);
+        }
+        if layer.wish > 0.0 {
+            let _ = write!(line, " wish={:.0}", layer.wish);
         }
 
         let cap = self.clocks.iter().filter_map(|(now, max)| Some(now.number()? as f64 / max)).reduce(f64::min);
@@ -327,7 +352,8 @@ impl Sampler {
 
     /// The thread of the game that used most of a core since the last call, in percent.
     fn busiest_thread(&mut self, seconds: f64) -> Option<(String, f64)> {
-        let known = self.pid.filter(|pid| self.is_game(*pid));
+        // A game that did nothing at all may be the wrong process.
+        let known = self.pid.filter(|pid| !self.idle && self.is_game(*pid));
         self.pid = known.or_else(|| self.find_game());
         let mut threads = HashMap::with_capacity(self.threads.len());
         let mut busiest: Option<(String, u64)> = None;
@@ -348,6 +374,7 @@ impl Sampler {
             }
         }
         self.threads = threads;
+        self.idle = busiest.as_ref().is_some_and(|(_, used)| *used == 0);
         busiest.map(|(name, used)| (name, (100.0 * used as f64 / TICKS / seconds).min(100.0)))
     }
 
@@ -356,9 +383,17 @@ impl Sampler {
             .is_ok_and(|c| c.split(|b| *b == 0).next() == Some(self.game.as_bytes()))
     }
 
+    /// Some games start a second process under the same name to watch over the first. The one that
+    /// used the most time is the game.
     fn find_game(&self) -> Option<u32> {
         let entries = fs::read_dir(&self.proc).ok()?.flatten();
-        entries.filter_map(|e| e.file_name().to_str()?.parse().ok()).find(|pid| self.is_game(*pid))
+        entries
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .filter(|pid| self.is_game(*pid))
+            .max_by_key(|pid| {
+                let stat = fs::read(self.proc.join(format!("{pid}/stat"))).unwrap_or_default();
+                thread_time(&String::from_utf8_lossy(&stat)).map(|(_, ticks)| ticks)
+            })
     }
 }
 
@@ -382,21 +417,30 @@ mod tests {
             latchToPresent histogram is as below:\n5ms=60\naverageFPS = 57.100\n\
             layerName = com.game/com.game.Main#5\ntotalFrames = 2\naverageFPS = 1.0\n\
             layerName = com.game2/x#5\ntotalFrames = 500\n";
-        let expected = Layer { frames: 60, fps: 57.1, histogram: BTreeMap::from([(16, 57), (33, 3)]) };
+        let expected = BTreeMap::from([(16, 57), (33, 3)]);
         let found = busiest_layer(dump, "com.game");
-        assert_eq!((found.frames, &found.histogram), (expected.frames, &expected.histogram));
-        assert!((found.fps - expected.fps).abs() < 1e-9);
+        assert_eq!((found.frames, &found.histogram), (60, &expected));
+        assert!((found.fps - 57.1).abs() < 1e-9);
         assert_eq!(busiest_layer(dump, "com.other"), Layer::default());
         assert_eq!(busiest_layer(b"", "com.game"), Layer::default());
         assert_eq!(busiest_layer(b"layerName = com.game\ntotalFrames = x\n\xff\xfe", "com.game"), Layer::default());
     }
 
+    /// What SurfaceFlinger of Android 17 (API 37) printed for a small test game.
+    #[test]
+    fn reads_the_output_of_android_17() {
+        let found = busiest_layer(include_bytes!("../tests/timestats-android17.txt"), "com.toy.game");
+        assert_eq!((found.frames, found.fps, found.hz, found.wish), (160, 8.475, 60, 0.0));
+        assert_eq!(found.histogram.values().sum::<u64>(), 160);
+        assert_eq!(found.histogram[&0], 20);
+    }
+
     #[test]
     fn adds_up_the_refresh_rates_of_a_layer() {
-        let dump = b"layerName = com.game/x#1\ntotalFrames = 120\naverageFPS = 120.0\n\
-            presentToPresent histogram is as below:\n8ms=120\nlayerName = com.game/x#1\ntotalFrames = 60\n\
+        let dump = b"displayRefreshRate = 120 fps\nlayerName = com.game/x#1\nframeRate = 90.00\ntotalFrames = 120\naverageFPS = 120.0\n\
+            presentToPresent histogram is as below:\n8ms=120\ndisplayRefreshRate = 60 fps\nlayerName = com.game/x#1\ntotalFrames = 60\n\
             averageFPS = 60.0\npresentToPresent histogram is as below:\n8ms=1 16ms=59\n";
-        let expected = Layer { frames: 180, fps: 90.0, histogram: BTreeMap::from([(8, 121), (16, 59)]) };
+        let expected = Layer { frames: 180, fps: 90.0, hz: 120, wish: 90.0, histogram: BTreeMap::from([(8, 121), (16, 59)]) };
         assert_eq!(busiest_layer(dump, "com.game"), expected);
     }
 
