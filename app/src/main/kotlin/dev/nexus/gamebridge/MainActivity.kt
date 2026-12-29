@@ -92,7 +92,7 @@ class MainActivity : Activity() {
             record.isEnabled = false
             result.text = "Menghentikan…"
             // The recorder finishes the interval it is in, and then writes the end of the log.
-            main.postDelayed({ record.isEnabled = true; showRecording() }, 8_000)
+            main.postDelayed({ record.isEnabled = true; showRecording() }, 3_000)
             return
         }
         val game = games.selectedItem as? Game ?: return

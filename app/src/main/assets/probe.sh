@@ -47,6 +47,7 @@ timeout 10 dumpsys SurfaceFlinger 2>/dev/null | grep -m3 -iE '^ *GLES|RenderEngi
 sec "Suhu"
 for z in /sys/class/thermal/thermal_zone*; do echo "${z##*zone} $(cat $z/type 2>/dev/null) $(timeout 2 cat $z/temp 2>/dev/null)"; done
 for z in /sys/class/thermal/cooling_device*; do echo "pendingin ${z##*device} $(cat $z/type 2>/dev/null) $(cat $z/cur_state 2>/dev/null)/$(cat $z/max_state 2>/dev/null)"; done
+show /sys/class/thermal/thermal_message/*
 run dumpsys thermalservice | head -80
 
 sec "Memori dan penyimpanan"
@@ -58,7 +59,7 @@ df -h /data | tail -1
 for q in /sys/block/sd?/queue/scheduler; do show $q; done
 
 sec "Layar"
-timeout 10 dumpsys display 2>/dev/null | grep -oE '(mActiveModeId|mDefaultModeId)=[0-9]+|\{id=[0-9]+, width=[0-9]+, height=[0-9]+, fps=[0-9.]+' | sort -u | head -40
+timeout 10 dumpsys display 2>/dev/null | grep -oE '(mActiveModeId|mDefaultModeId)=[0-9]+|width=[0-9]+, height=[0-9]+(, [xy]Dpi=[0-9.]+)*, (fps|vsync|peakRefreshRate)=[0-9.]+' | sort -u | head -40
 for k in peak_refresh_rate min_refresh_rate user_refresh_rate oplus_customize_screen_refresh_rate; do echo "$k = $(settings get system $k)"; done
 run wm size; run wm density
 

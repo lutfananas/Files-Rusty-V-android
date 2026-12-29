@@ -5,7 +5,7 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-/** Everything the app does as root goes through the two scripts in assets. */
+/** What the app does as root: assets/probe.sh reads the phone once, and the Rust program records a game. */
 class Root(private val context: Context) {
     val log = File(context.filesDir, "record.log")
     private val running = File(context.filesDir, "record.log.run")
@@ -34,7 +34,9 @@ class Root(private val context: Context) {
         require(PACKAGE.matches(game))
         log.writeText("")
         running.writeText("1")
-        val process = su("setsid sh ${script("record.sh")} ${log.path} $game $seconds </dev/null >/dev/null 2>&1 &")
+        // A program that carries the name of a library, because that is how Android installs it.
+        val recorder = "${context.applicationInfo.nativeLibraryDir}/libbridge.so"
+        val process = su("setsid $recorder record ${log.path} $game $seconds $STEP </dev/null >/dev/null 2>&1 &")
         val ok = process != null && process.waitFor(15, TimeUnit.SECONDS) && process.exitValue() == 0
         if (!ok) stopRecording()
         return ok
@@ -55,6 +57,8 @@ class Root(private val context: Context) {
     }
 
     private companion object {
+        /** Seconds between two samples. */
+        const val STEP = 2
         val PACKAGE = Regex("[A-Za-z0-9_.]+")
     }
 }

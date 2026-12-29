@@ -2,118 +2,79 @@ package dev.nexus.gamebridge
 
 import java.util.Locale
 
-/** One interval of a recording made by assets/record.sh. Null means the phone did not offer the value. */
+/** One interval of a recording made by the Rust recorder. Null means the phone did not offer the value. */
 data class Sample(
-    val time: Long,
-    val frames: Int,
-    val fps: Double,
+    val time: Int,
+    val frames: Int = 0,
+    val fps: Double = 0.0,
     /** Frame time in ms to number of frames. */
-    val histogram: Map<Int, Int>,
+    val histogram: Map<Int, Int> = emptyMap(),
     /** The lowest allowed clock among the CPU clusters, as a share of what the hardware can do. */
-    val cpuCap: Double?,
-    /** Load of the busiest core, 0 to 100. */
-    val busiestCore: Double?,
-    val gpuLoad: Int?,
-    val cpuTemp: Double?,
-    val gpuTemp: Double?,
-    val skinTemp: Double?,
-    val batteryTemp: Double?,
-    val charging: Boolean,
-    val thermalStatus: Int?,
+    val cpuCap: Double? = null,
+    val gpuLoad: Double? = null,
+    /** The same for the GPU, and the part of the system that sets the limit. */
+    val gpuCap: Double? = null,
+    val gpuLimiter: String? = null,
+    val freeMb: Double? = null,
+    /** Share of the time in which everything waited for memory, 0 to 100. */
+    val stall: Double? = null,
+    val cpuTemp: Double? = null,
+    val gpuTemp: Double? = null,
+    val skinTemp: Double? = null,
+    val batteryTemp: Double? = null,
+    val watts: Double? = null,
+    val pluggedIn: Boolean = false,
+    val thermalStatus: Int? = null,
+    /** The thread of the game that worked most, and its share of one core, 0 to 100. */
+    val thread: String? = null,
+    val threadLoad: Double? = null,
 )
 
 data class Recording(val game: String, val step: Int, val finished: Boolean, val samples: List<Sample>)
 
+/** Reads the lines that rust/src/sample.rs writes: `t=2 n=120 fps=59.9 ms=16:118,33:2 …`. */
 fun parseRecording(text: String): Recording {
-    var game = ""
-    var step = 5
-    var finished = false
-    val zones = mutableMapOf<String, String>()
-    val samples = mutableListOf<Sample>()
-    var block = mutableListOf<List<String>>()
-    var before = emptyMap<String, Pair<Long, Long>>()
-
-    fun flush() {
-        if (block.isEmpty()) return
-        val cores = block.filter { it[0] == "C" && it.size == 4 && it[1] != "cpu" }
-            .mapNotNull { l -> l[2].toLongOrNull()?.let { t -> l[3].toLongOrNull()?.let { i -> l[1] to (t to i) } } }.toMap()
-        toSample(block, zones, before, cores)?.let { samples += it }
-        before = cores
-        block = mutableListOf()
-    }
-
-    for (line in text.lineSequence()) {
-        val f = line.trim().split(' ')
-        when (f[0]) {
-            "" -> Unit
-            "PKG" -> game = f.getOrElse(1) { "" }
-            "STEP" -> step = f.getOrNull(1)?.toIntOrNull() ?: step
-            "TZ" -> if (f.size > 2) zones[f[1]] = f.drop(2).joinToString(" ").lowercase()
-            "END" -> finished = true
-            "S" -> { flush(); block += f }
-            else -> if (block.isNotEmpty()) block += f
-        }
-    }
-    // Without END, the last interval may still be half written.
-    if (finished) flush()
-    return Recording(game, step, finished, samples)
-}
-
-private class Layer(var frames: Int = 0, var fps: Double = 0.0, val histogram: MutableMap<Int, Int> = mutableMapOf())
-
-private fun toSample(
-    block: List<List<String>>,
-    zones: Map<String, String>,
-    before: Map<String, Pair<Long, Long>>,
-    cores: Map<String, Pair<Long, Long>>,
-): Sample? {
-    val time = block[0].getOrNull(1)?.toLongOrNull() ?: return null
-    val layers = mutableListOf<Layer>()
-    for (f in block) when (f[0]) {
-        "L" -> layers += Layer()
-        "N" -> layers.lastOrNull()?.frames = f.getOrNull(1)?.toIntOrNull() ?: 0
-        "A" -> layers.lastOrNull()?.fps = f.getOrNull(1)?.toDoubleOrNull() ?: 0.0
-        "H" -> for (pair in f.drop(1)) {
-            val ms = pair.substringBefore("ms=", "").toIntOrNull() ?: continue
-            val n = pair.substringAfter('=').toIntOrNull() ?: continue
-            if (n > 0) layers.lastOrNull()?.histogram?.merge(ms, n, Int::plus)
-        }
-    }
-    // A game has several layers; the one that draws most is the picture.
-    val layer = layers.maxByOrNull { it.frames } ?: Layer()
-
-    val temps = block.lastOrNull { it[0] == "T" }.orEmpty().drop(1).mapNotNull {
-        val celsius = (it.substringAfter(':').toDoubleOrNull() ?: return@mapNotNull null) / 1000
-        (zones[it.substringBefore(':')] ?: return@mapNotNull null) to celsius
-    }.filter { it.second in 1.0..130.0 }
-    fun hottest(vararg names: String) = temps.filter { (type, _) -> names.any { it in type } }.maxOfOrNull { it.second }
-
-    val battery = block.lastOrNull { it[0] == "B" }.orEmpty()
-    return Sample(
-        time = time,
-        frames = layer.frames,
-        fps = layer.fps,
-        histogram = layer.histogram,
-        cpuCap = block.filter { it[0] == "P" && it.size == 5 }.mapNotNull {
-            val hardware = it[4].toDoubleOrNull()?.takeIf { max -> max > 0 } ?: return@mapNotNull null
-            it[3].toDoubleOrNull()?.div(hardware)
-        }.minOrNull(),
-        busiestCore = cores.mapNotNull { (name, now) ->
-            val old = before[name] ?: return@mapNotNull null
-            val total = now.first - old.first
-            if (total <= 0) null else (100.0 * (total - (now.second - old.second)) / total).coerceIn(0.0, 100.0)
-        }.maxOrNull(),
-        gpuLoad = block.lastOrNull { it[0] == "GU" }?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 0..100 },
-        cpuTemp = hottest("cpu", "soc"),
-        gpuTemp = hottest("gpu", "mali"),
-        skinTemp = hottest("skin", "shell"),
-        batteryTemp = battery.getOrNull(1)?.toDoubleOrNull()?.div(10)?.takeIf { it in 1.0..100.0 },
-        charging = battery.getOrNull(2) == "Charging",
-        thermalStatus = block.lastOrNull { it[0] == "TS" }?.lastOrNull()?.toIntOrNull(),
+    // Everything after the last line break may still be half written.
+    val lines = text.substringBeforeLast('\n', "").lines()
+    val head = values(lines[0])
+    return Recording(
+        game = head["game"].orEmpty(),
+        step = head["step"]?.toIntOrNull() ?: 1,
+        finished = lines.last() == "end",
+        samples = lines.mapNotNull { line ->
+            // The name of the thread comes last and can hold spaces.
+            val v = values(line.substringBefore(" name="))
+            Sample(
+                time = v["t"]?.toIntOrNull() ?: return@mapNotNull null,
+                frames = v["n"]?.toIntOrNull() ?: 0,
+                fps = v["fps"]?.toDoubleOrNull() ?: 0.0,
+                histogram = v["ms"].orEmpty().split(',').mapNotNull {
+                    val (ms, n) = it.split(':').takeIf { pair -> pair.size == 2 } ?: return@mapNotNull null
+                    (ms.toIntOrNull() ?: return@mapNotNull null) to (n.toIntOrNull() ?: return@mapNotNull null)
+                }.toMap(),
+                cpuCap = v["cap"]?.toDoubleOrNull(),
+                gpuLoad = v["gpu"]?.toDoubleOrNull(),
+                gpuCap = v["gpu_cap"]?.toDoubleOrNull(),
+                gpuLimiter = v["gpu_by"],
+                freeMb = v["free_mb"]?.toDoubleOrNull(),
+                stall = v["stall"]?.toDoubleOrNull(),
+                cpuTemp = v["cpu_c"]?.toDoubleOrNull(),
+                gpuTemp = v["gpu_c"]?.toDoubleOrNull(),
+                skinTemp = v["skin_c"]?.toDoubleOrNull(),
+                batteryTemp = v["bat_c"]?.toDoubleOrNull(),
+                watts = v["watt"]?.toDoubleOrNull(),
+                pluggedIn = v["plugged"] == "1",
+                thermalStatus = v["hot"]?.toIntOrNull(),
+                thread = line.substringAfter(" name=", "").ifEmpty { null },
+                threadLoad = v["thread"]?.toDoubleOrNull(),
+            )
+        },
     )
 }
 
-enum class Cause { NO_FRAMES, TOO_SHORT, HEAT, GPU, CPU, FRAME_CAP, UNCLEAR }
+private fun values(line: String) = line.split(' ').filter { '=' in it }.associate { it.substringBefore('=') to it.substringAfter('=') }
+
+enum class Cause { NO_FRAMES, TOO_SHORT, HEAT, MEMORY, GPU_LIMITED, GPU, CPU, FRAME_CAP, UNCLEAR }
 
 data class Verdict(
     val cause: Cause,
@@ -134,7 +95,7 @@ private fun averageFps(s: List<Sample>): Double {
     return if (seconds > 0) s.sumOf { it.frames } / seconds else 0.0
 }
 
-private fun <T : Number> List<T?>.mean(): Double? = filterNotNull().takeIf { it.isNotEmpty() }?.map { it.toDouble() }?.average()
+private fun List<Double?>.mean(): Double? = filterNotNull().takeIf { it.isNotEmpty() }?.average()
 
 fun judge(r: Recording): Verdict {
     val gaps = r.samples.zipWithNext().any { (a, b) -> b.time - a.time > r.step * 4 + 10 }
@@ -163,14 +124,17 @@ fun judge(r: Recording): Verdict {
     if (played.size * r.step < 180) return base.copy(cause = Cause.TOO_SHORT)
 
     val end = played.takeLast(part)
-    val capFell = (played.take(part).map { it.cpuCap }.mean() ?: 1.0) - (end.map { it.cpuCap }.mean() ?: 1.0) > 0.05
+    fun fell(cap: (Sample) -> Double?) = (played.take(part).map(cap).mean() ?: 1.0) - (end.map(cap).mean() ?: 1.0) > 0.05
+    val capFell = fell { it.cpuCap } || fell { it.gpuCap }
     val hot = end.any { (it.thermalStatus ?: 0) >= 2 }
     return base.copy(
         cause = when {
             last < first * 0.9 && (capFell || hot) -> Cause.HEAT
             base.cap != null && slow < 3 -> Cause.FRAME_CAP
-            (played.map { it.gpuLoad }.mean() ?: 0.0) >= 90 -> Cause.GPU
-            (played.map { it.busiestCore }.mean() ?: 0.0) >= 90 -> Cause.CPU
+            (played.map { it.stall }.mean() ?: 0.0) >= 5 -> Cause.MEMORY
+            (played.map { it.gpuLoad }.mean() ?: 0.0) >= 90 ->
+                if ((played.map { it.gpuCap }.mean() ?: 1.0) < 0.8) Cause.GPU_LIMITED else Cause.GPU
+            (played.map { it.threadLoad }.mean() ?: 0.0) >= 85 -> Cause.CPU
             else -> Cause.UNCLEAR
         },
     )
@@ -185,8 +149,12 @@ fun describe(r: Recording): String {
         Cause.TOO_SHORT -> "Rekaman terlalu pendek untuk disimpulkan. Main minimal 3 menit, sebaiknya 15 menit, supaya efek panas terlihat."
         Cause.HEAT -> "Panas. FPS turun seiring waktu sementara sistem membatasi kecepatan. Menaikkan clock akan memperburuknya; " +
             "yang membantu adalah mengurangi beban atau menahan FPS di angka yang stabil."
+        Cause.MEMORY -> "RAM kurang. Game sering menunggu data dipindah dari dan ke memori terkompresi. " +
+            "Menutup aplikasi latar sebelum main paling membantu."
+        Cause.GPU_LIMITED -> "GPU penuh, padahal sistem tidak mengizinkannya berjalan secepat kemampuannya. " +
+            "Yang perlu diperiksa adalah pembatas di bawah ini, dan suhunya."
         Cause.GPU -> "GPU penuh. Yang paling membantu adalah menurunkan resolusi render atau efek grafis."
-        Cause.CPU -> "Satu inti CPU penuh. Menurunkan resolusi tidak banyak menolong; penempatan inti dan clock lebih berpengaruh."
+        Cause.CPU -> "CPU penuh di satu thread game. Menurunkan resolusi tidak banyak menolong; penempatan inti dan clock lebih berpengaruh."
         Cause.FRAME_CAP -> "Stabil di batas ${v.cap} FPS. Pembatasnya kemungkinan pengaturan game atau sistem, bukan tenaga HP."
         Cause.UNCLEAR -> "Penyebabnya belum jelas dari angka ini. Kirim laporannya untuk diperiksa."
     }
@@ -203,15 +171,25 @@ fun describe(r: Recording): String {
             add("Frame tersendat: ${n(v.slowFrames)}%")
         }
         s.map { it.gpuLoad }.mean()?.let { add("Beban GPU rata-rata: ${n(it)}%") }
-        s.map { it.busiestCore }.mean()?.let { add("Inti CPU tersibuk rata-rata: ${n(it)}%") }
+        s.map { it.threadLoad }.mean()?.let { load ->
+            val name = s.mapNotNull { it.thread }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            add("Thread game tersibuk: $name, rata-rata ${n(load)}% dari satu inti")
+        }
+        s.map { it.watts }.mean()?.let { add("Daya rata-rata: ${n(it)} watt") }
         s.mapNotNull { it.cpuCap }.minOrNull()?.let { add("Batas clock CPU terendah: ${n(it * 100)}%") }
+        s.map { it.gpuCap }.mean()?.let { cap ->
+            val by = s.mapNotNull { it.gpuLimiter }.groupingBy { it }.eachCount().maxByOrNull { it.value }?.key
+            add("Batas clock GPU rata-rata: ${n(cap * 100)}%" + if (by == null) "" else ", paling sering oleh $by")
+        }
+        s.mapNotNull { it.freeMb }.minOrNull()?.let { add("RAM tersedia paling sedikit: ${n(it / 1024)} GB") }
+        s.map { it.stall }.mean()?.let { add("Waktu menunggu memori: ${n(it)}%") }
         listOfNotNull(
             peak("Suhu CPU tertinggi", " °C") { it.cpuTemp },
             peak("Suhu GPU tertinggi", " °C") { it.gpuTemp },
             peak("Suhu bodi tertinggi", " °C") { it.skinTemp },
             peak("Suhu baterai tertinggi", " °C") { it.batteryTemp },
         ).forEach(::add)
-        if (s.any { it.charging }) add("Catatan: HP sedang diisi daya, jadi lebih panas dari biasanya.")
+        if (s.any { it.pluggedIn }) add("Catatan: kabel daya terpasang, jadi HP lebih panas dan daya game tidak bisa diukur.")
         if (v.gaps) add("Catatan: ada bagian yang tidak terekam karena sistem menahan perekam.")
     }.joinToString("\n")
 }

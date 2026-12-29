@@ -17,7 +17,8 @@ Sasaran: POCO X8 Pro dengan ColorOS 17 / Android 17. Minimum Android 13.
 - Tidak punya izin internet. Laporan hanya keluar lewat menu berbagi.
 - File, foto, pesan, dan akun tidak dibaca. Daftar aplikasi, IMEI, dan nomor seri tidak masuk laporan; nama game yang direkam masuk.
 - Tidak menyuntik game dan tidak membaca memorinya. Game yang menolak HP ber-root tetap bisa menolak.
-- Pencatat FPS milik Android (`dumpsys SurfaceFlinger --timestats`) dinyalakan selama merekam, lalu dimatikan lagi.
+- Yang dibaca dari proses game hanya daftar thread dan waktu CPU-nya di `/proc`.
+- Pencatat FPS milik Android (timestats di SurfaceFlinger) dinyalakan selama merekam, lalu dimatikan lagi.
 
 Laporan memuat rincian sistem dan modul root. Repositori ini publik, jadi jangan simpan laporan di sini.
 
@@ -26,16 +27,26 @@ Laporan memuat rincian sistem dan modul root. Repositori ini publik, jadi jangan
 | Berkas | Guna |
 | --- | --- |
 | `app/src/main/assets/probe.sh` | Membaca kondisi HP |
-| `app/src/main/assets/record.sh` | Mencatat FPS, clock, beban, dan suhu tiap 5 detik |
-| `Recording.kt` | Mengurai rekaman dan menyimpulkan penyebab FPS turun |
+| `rust/` | Perekam game: FPS, batas CPU dan GPU, beban, RAM, suhu, daya, dan thread tersibuk tiap 2 detik |
+| `Recording.kt` | Menyimpulkan penyebab FPS turun dari rekaman |
 
-Lokasi beban GPU MediaTek (`/sys/kernel/ged`, `/proc/gpufreqv2`) belum dipastikan ada di HP ini. Jika tidak
-ada, bagian itu dikosongkan dan kesimpulan tidak memakainya.
+Perekamnya satu proses Rust tanpa pustaka tambahan. File kernel dibuka sekali lalu dibaca ulang, dan
+SurfaceFlinger ditanya langsung lewat binder, jadi tidak ada proses baru selama game berjalan. Jika binder tidak
+bisa dipakai, ia kembali memakai `dumpsys`; baris pertama rekaman (`via=`) menunjukkan jalur yang dipakai.
+Ia berprioritas rendah dan berjalan di inti kecil jika ROM mengizinkan.
+
+Beban GPU dibaca dari `/sys/kernel/ged/hal/gpu_utilization`, dan batas clock-nya beserta pembatasnya dari
+`/proc/gpufreqv2`. Keduanya khas MediaTek; di HP lain bagian itu dikosongkan.
+
+Perekam sudah dijalankan di emulator Android 17 (API 37). Di sana binder, FPS, dan berhenti otomatis berfungsi.
+Pembacaan GPU MediaTek hanya diuji dengan salinan format filenya.
 
 ## Membangun
 
+Perlu Android SDK, NDK 28.2.13676358, dan Rust dengan dua target Android:
+
 ```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+(cd rust && cargo test)
 ./gradlew testDebugUnitTest assembleRelease
 ```
-
-Tes perekam memakai `mksh`, shell yang dipakai Android; tanpa itu tesnya dilewati.
