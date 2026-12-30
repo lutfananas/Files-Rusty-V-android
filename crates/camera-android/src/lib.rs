@@ -104,7 +104,7 @@ impl Pulse {
             let c = std::mem::take(&mut *shared.cost.lock().unwrap());
             if secs < 12.0 {
                 let ms = |t: f64, n: u32| t * 1000.0 / n.max(1) as f64;
-                droid::log::info!("screen: {:.1} drawn a second, {} of {} late; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each", self.drawn as f64 / secs, self.late, self.drawn, c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen));
+                droid::log::info!("screen: {:.1} drawn a second, {} of {} late; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each, zoom wrong by {:.3}", self.drawn as f64 / secs, self.late, self.drawn, c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen), c.wrong);
             }
             *self = Pulse { since: now, last: now, ..Default::default() };
         }

@@ -185,8 +185,9 @@ pub struct App {
     pub(crate) front: bool,
     pub(crate) mode: Mode,
     pub zoom: Zoom,
-    /// How far (in doublings) the screen is behind `zoom` because no picture shows that much yet.
-    behind: f32,
+    /// How far (in doublings) the screen is behind `zoom` because no picture shows that much yet,
+    /// and the speed of that.
+    behind: (f32, f32),
     /// When the phone came to lie level.
     pub(crate) level_at: f64,
     back_taken: bool,
@@ -303,7 +304,7 @@ impl App {
             front: false,
             mode,
             zoom: Zoom::new((1.0, 1.0)),
-            behind: 0.0,
+            behind: (0.0, 0.0),
             level_at: 0.0,
             back_taken: false,
             stops: vec![1.0],
@@ -439,12 +440,11 @@ impl App {
         if self.mode == Mode::SloMo && !l.fast.is_empty() { l.fast.clone() } else { l.films.clone() }
     }
     fn want(&self) -> Want {
-        let moving = self.zoom.moving();
         let film = self.film();
         let shown = self.zoom.now();
         // A film shows what the camera takes in, so there it has to be exact.
         let exact = self.recording || self.asked;
-        let zoom = self.lens_now().map_or(shown, |l| lens::ask(l, shown, self.zoom.goal(), moving, exact));
+        let zoom = self.lens_now().map_or(shown, |l| lens::ask(l, &self.zoom, exact));
         Want {
             on: self.on && !self.lenses.is_empty(),
             lens: self.lens,
@@ -515,16 +515,21 @@ impl App {
         let w_ = self.want();
         self.rig.want(&w_);
         self.look();
-        // A wider lens takes a moment to open. What is on screen waits, then catches up smoothly.
-        self.behind *= (-dt / 0.075).exp();
-        if self.behind < 0.002 {
-            self.behind = 0.0;
+        // A wider picture takes a moment to come. What is on screen waits, then catches up; its speed
+        // does not jump, however unevenly the pictures widen.
+        const W: f32 = 18.0;
+        let from = self.behind.0;
+        for _ in 0..8 {
+            let h = dt / 8.0;
+            self.behind.1 -= (W * W * self.behind.0 + 2.0 * W * self.behind.1) * h;
+            self.behind.0 += self.behind.1 * h;
         }
-        if let Some(c) = &self.cur {
-            self.behind = self.behind.max(c.zoom.log2() - self.zoom.s.x).min(3.0);
+        let need = if self.cur.is_some() { (self.path.zoom - self.zoom.x()).clamp(0.0, 3.0) } else { 0.0 };
+        if self.behind.0 <= need + 0.0003 {
+            self.behind = (need, if need > 0.0 && dt > 0.0 { (need - from) / dt } else { 0.0 });
         }
         self.gravity();
-        let mut busy = moving | self.path.moving() | (self.behind > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some();
+        let mut busy = moving | self.path.moving() | (self.behind.0 > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some();
         for s in [&mut self.fade, &mut self.veil, &mut self.view_y, &mut self.view_h, &mut self.wheel, &mut self.mode_x, &mut self.mode_open, &mut self.panel, &mut self.tool_in, &mut self.sheet, &mut self.press, &mut self.rolling, &mut self.blink, &mut self.spin, &mut self.tilt, &mut self.thumb_in] {
             busy |= s.step(dt);
         }
@@ -541,11 +546,11 @@ impl App {
     }
     /// The zoom on screen.
     pub(crate) fn seen(&self) -> f32 {
-        (self.zoom.s.x + self.behind).exp2()
+        (self.zoom.x() + self.behind.0).exp2()
     }
     /// The wheel clicks as it turns, and harder at a lens.
     fn ticks(&mut self, was: f32) {
-        let (a, b) = (was.log2(), self.zoom.s.x);
+        let (a, b) = (was.log2(), self.zoom.x());
         if a == b || self.wheel.x < 0.4 {
             return;
         }

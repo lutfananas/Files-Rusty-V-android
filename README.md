@@ -102,6 +102,12 @@ How the preview gets to 120: the camera's thread measures how the view moved fro
 where it would have been at that moment. This costs one camera picture of delay. Things that move by
 themselves inside the view still change at the rate of the camera.
 
+Zooming: fingers, wheel and buttons only set where the zoom shall go; what is shown follows with weight
+(`lens::Zoom`), so a finger that leaps still gives an even motion. On the way out the camera is asked for a
+wider picture ahead of time. Drivers say which zoom a picture has, often a few pictures early or late, so
+it is measured from the pictures themselves (`flow::Watch`). In the lab, with a finger leaping ten times a second, the largest change of
+speed between two refreshes went from 10 – 19 % to about 0.5 % (`shots … zoom`).
+
 Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/droid/src/rate.rs`
 watches for that and tries, one after the other, three ways a window may ask for its rate, then root
 (SurfaceFlinger's own switch for a fixed mode). What works is remembered. The root shell gives the

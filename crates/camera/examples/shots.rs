@@ -40,6 +40,8 @@ struct World {
     store: Arc<Files>,
     pan: f32,
     least: f32,
+    /// How many pictures too early the zoom is said.
+    early: usize,
     watch: camera::flow::Watch,
     /// Refreshes of the screen for one picture of the camera.
     every: u32,
@@ -103,14 +105,21 @@ impl Rig for Fake {
             return false;
         }
         s.pipe.push_back(w.zoom);
-        let zoom = if s.pipe.len() > 4 { s.pipe.pop_front().unwrap() } else { s.pipe[0] };
+        // A driver may be ahead of its pictures with what it says.
+        let (zoom, said) = (s.pipe[0], s.pipe[s.early.min(s.pipe.len() - 1)]);
+        if s.pipe.len() > 4 {
+            s.pipe.pop_front();
+        }
         let front = s.lenses[w.lens].front;
         let (turn, mirror) = if front { (270, true) } else { (90, false) };
         let i = see(&s, zoom, if w.mode.films() { 0.5625 } else { 0.75 }, 960);
         let (fw, fh, y, c) = feed::nv12(&i, turn, mirror);
         s.least = s.least.min(zoom);
         let mut f = Frame { w: fw, h: fh, y: &y, y_row: fw as usize, u: &c, v: &c[1..], c_row: fw as usize, c_step: 2, turn, mirror, lens: w.lens, serial: s.serial, zoom, time: s.time, step: None };
+        f.zoom = said;
         f.step = s.watch.see(&f);
+        f.zoom = s.watch.zoom(said);
+        if std::env::var_os("DBG").is_some() { eprintln!("DBG real {zoom:.3} said {said:.3} believed {:.3} {:?}", f.zoom, f.step.map(|m| (m.size, m.length()))); }
         show(&f);
         true
     }
@@ -212,6 +221,7 @@ fn main() {
         store: store.clone(),
         pan: 0.0,
         least: 99.0,
+        early: 0,
         watch: Default::default(),
         every: 2,
         tick: 16_666_667,
@@ -254,6 +264,44 @@ fn main() {
             p.world.borrow_mut().pan = 0.0;
             (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
         }
+    }
+    if go("zoom") {
+        // Two fingers in leaps, ten a second, first apart, then together again. How much larger do
+        // things get from one refresh of the screen to the next, in thousandths?
+        for early in [0, 3] {
+            (p.world.borrow_mut().every, p.world.borrow_mut().tick, p.world.borrow_mut().early) = (4, 8_333_333, early);
+            for (name, to) in [("in", 1.0f32), ("out", -1.0)] {
+                let gap = |i: i32| 100.0 * (to * ((i / 12).min(5) as f32) * 0.3).exp2();
+                p.app.touch(0, Phase::Down, 201.0, 300.0, p.t);
+                p.app.touch(1, Phase::Down, 201.0, 400.0, p.t);
+                let mut luma = None;
+                let (mut steps, mut lost) = (vec![], 0);
+                for i in 0..130 {
+                    p.t += 1.0 / 120.0;
+                    if i < 72 {
+                        p.app.touch(1, Phase::Move, 201.0, 300.0 + gap(i), p.t);
+                    } else if i == 72 {
+                        p.app.touch(1, Phase::Up, 201.0, 300.0 + gap(i), p.t);
+                    }
+                    p.app.frame(402, 874, 1.0, p.t, 44.0, 24.0, None);
+                    let s = p.app.gpu.screenshot().unwrap().crop(0, 170, 400, 300);
+                    let (w, h, y, c) = feed::nv12(&s, 0, false);
+                    let l = camera::flow::Luma::of(&Frame { w, h, y: &y, y_row: w as usize, u: &c, v: &c[1..], c_row: w as usize, c_step: 2, turn: 0, mirror: false, lens: 0, serial: 0, zoom: 1.0, time: 0, step: None });
+                    if let Some(o) = luma.replace(l) {
+                        match camera::flow::measure(&o, 1.0, luma.as_ref().unwrap(), 1.0, Default::default()) {
+                            Some(m) => steps.push(m.size * 1000.0),
+                            None => lost += 1,
+                        }
+                    }
+                }
+                let jolt = steps.windows(2).map(|s| (s[1] - s[0]).abs()).fold(0.0, f32::max);
+                let most = steps.iter().map(|s| s.abs()).fold(0.0, f32::max);
+                println!("{name}, {early} early: largest step {most:.1}, largest change of it {jolt:.1}, {lost} lost, ends at {:.2}", p.app.zoom.now());
+                println!("  {}", steps.iter().map(|s| format!("{s:.0}")).collect::<Vec<_>>().join(" "));
+                p.run(0.5);
+            }
+        }
+        (p.world.borrow_mut().every, p.world.borrow_mut().tick, p.world.borrow_mut().early) = (2, 16_666_667, 0);
     }
     if go("photo") {
         p.shot("photo");

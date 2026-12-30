@@ -225,18 +225,19 @@ impl App {
     }
 
     // ------------------------------------------------------------------ picture
-    /// The rectangle a preview picture covers so that the middle shows `zoom`.
-    fn cover(&self, s: &Shown) -> Rect {
+    /// The rectangle a preview picture covers so that the middle shows the zoom. With `pair` a wider
+    /// one lies beneath, and this one may be a little too small.
+    fn cover(&self, s: &Shown, pair: bool) -> Rect {
         let v = self.view;
         let a = s.tex.w as f32 / s.tex.h as f32;
         let (bw, bh) = if v.w / v.h > a { (v.w, v.w / a) } else { (v.h * a, v.h) };
         // Until the camera has caught up, the graphics chip makes up the difference.
-        let k = (self.seen() / s.zoom.max(0.01)).max(1.0);
+        let k = (self.seen() / s.zoom.max(0.01)).max(if pair { 0.5 } else { 1.0 });
         rect(v.cx() - bw * k / 2.0, v.cy() - bh * k / 2.0, bw * k, bh * k)
     }
     /// The same, put where the view has moved to since.
-    fn moved(&self, s: &Shown) -> Rect {
-        let (p, m) = (self.cover(s), s.moved);
+    fn moved(&self, s: &Shown, pair: bool) -> Rect {
+        let (p, m) = (self.cover(s, pair), s.moved);
         let (one, k) = (p.h * s.zoom, m.size.exp());
         rect(p.cx() + m.x * one - p.w * k / 2.0, p.cy() + m.y * one - p.h * k / 2.0, p.w * k, p.h * k)
     }
@@ -247,9 +248,10 @@ impl App {
         self.cv.clip(v, radius);
         let r = self.recipe();
         if let Some(s) = self.cur.take() {
-            self.picture = self.cover(&s);
-            let p = self.moved(&s);
             let under = self.under.take();
+            let pair = under.is_some();
+            self.picture = self.cover(&s, false);
+            let p = self.moved(&s, pair);
             if let Some(t) = self.tuned.clone() {
                 let mut q = r.params(p.w, p.h);
                 if let Some(f) = self.subject().filter(|_| r.blur > 0.0) {
@@ -258,7 +260,7 @@ impl App {
                 // Colours cost more than plain pictures: the one beneath is only drawn where the
                 // edges are bare.
                 if let Some(u) = &under {
-                    let (up, uq) = (self.moved(u), PhotoParams { h: turned(u), ..q });
+                    let (up, uq) = (self.moved(u, pair), PhotoParams { h: turned(u), ..q });
                     let t = self.gpu.dev.with_src(&t, u.tex.clone());
                     let in_ = p.inset(1.0 + s.moved.turn.abs() * p.w.max(p.h) / 2.0);
                     for bare in [rect(v.x, v.y, in_.x - v.x, v.h), rect(in_.right(), v.y, v.right() - in_.right(), v.h), rect(v.x, v.y, v.w, in_.y - v.y), rect(v.x, in_.bottom(), v.w, v.bottom() - in_.bottom())] {
@@ -274,14 +276,14 @@ impl App {
                 self.cv.photo(&self.gpu.dev.with_src(&t, s.tex.clone()), p, 0.0, &q);
             } else {
                 for s in under.iter().chain([&s]) {
-                    self.cv.image(&s.tex, self.moved(s), 0.0, [0.0, 0.0, 1.0, 1.0], W, s.moved.turn);
+                    self.cv.image(&s.tex, self.moved(s, pair), 0.0, [0.0, 0.0, 1.0, 1.0], W, s.moved.turn);
                 }
             }
             (self.cur, self.under) = (Some(s), under);
         }
         // The other lens's last picture melts into this one.
         if let Some(o) = self.old.take() {
-            let p = self.cover(&o);
+            let p = self.cover(&o, false);
             self.cv.image(&o.tex, p, 0.0, [0.0, 0.0, 1.0, 1.0], W.a(self.fade.t()), 0.0);
             self.old = Some(o);
         }

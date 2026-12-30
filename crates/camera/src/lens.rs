@@ -1,6 +1,5 @@
 //! Zoom: which lens is used when, where the wheel stands, how it moves.
 use crate::rig::{Film, Lens};
-use lumina::ui::Spring;
 
 /// How far the wheel turns for twice the zoom, in points along its rim.
 pub const OCTAVE: f32 = 104.0;
@@ -59,52 +58,76 @@ pub fn text(z: f32) -> String {
 }
 
 /// The zoom as the eye sees it, on a scale where every doubling is one step.
+///
+/// Fingers, the wheel and the buttons only move `aim`. What is shown follows it as if it had weight:
+/// its speed never jumps, however much the finger does. This lag is of use as well: the camera is
+/// told in time where things go (see [`ask`]).
 pub struct Zoom {
-    pub s: Spring,
+    x: f32,
+    v: f32,
+    aim: f32,
+    /// `aim`, a little rounded off.
+    lead: f32,
+    /// How stiffly it follows, 1/s.
+    pull: f32,
     /// A thrown wheel runs on.
     speed: f32,
     pub held: bool,
     base: f32,
     lim: (f32, f32),
+    /// How much wider than shown the camera should look, in doublings.
+    spare: f32,
 }
+/// Under the fingers, and for the way to a button.
+const NEAR: f32 = 22.0;
+const FAR: f32 = 11.0;
 impl Zoom {
     pub fn new(lim: (f32, f32)) -> Self {
-        Zoom { s: Spring::new(0.0, 0.42, 1.0), speed: 0.0, held: false, base: 0.0, lim: (lim.0.log2(), lim.1.log2()) }
+        Zoom { x: 0.0, v: 0.0, aim: 0.0, lead: 0.0, pull: FAR, speed: 0.0, held: false, base: 0.0, lim: (lim.0.log2(), lim.1.log2()), spare: 0.0 }
     }
     pub fn limits(&mut self, lim: (f32, f32)) {
         self.lim = (lim.0.log2(), lim.1.log2());
-        let x = self.s.x.clamp(self.lim.0, self.lim.1);
-        if x != self.s.x {
-            self.s.snap(x);
+        self.aim = self.aim.clamp(self.lim.0, self.lim.1);
+        if self.x != self.x.clamp(self.lim.0, self.lim.1) {
+            self.jump(self.now());
         }
     }
+    /// In doublings.
+    pub fn x(&self) -> f32 {
+        self.x
+    }
+    /// Doublings a second.
+    pub fn v(&self) -> f32 {
+        self.v
+    }
     pub fn now(&self) -> f32 {
-        self.s.x.exp2()
+        self.x.exp2()
     }
     /// Where it will come to rest.
     pub fn goal(&self) -> f32 {
-        self.s.to.exp2()
+        self.aim.exp2()
     }
     pub fn go(&mut self, z: f32) {
-        self.speed = 0.0;
-        self.s.to = z.log2().clamp(self.lim.0, self.lim.1);
+        (self.speed, self.pull) = (0.0, FAR);
+        self.aim = z.log2().clamp(self.lim.0, self.lim.1);
     }
     pub fn jump(&mut self, z: f32) {
         self.speed = 0.0;
-        self.s.snap(z.log2().clamp(self.lim.0, self.lim.1));
+        self.x = z.log2().clamp(self.lim.0, self.lim.1);
+        (self.v, self.aim, self.lead) = (0.0, self.x, self.x);
     }
     pub fn grab(&mut self) {
-        (self.held, self.speed, self.base) = (true, 0.0, self.s.x);
-        self.s.snap(self.s.x);
+        // From where it is going on by itself, so that it does not turn back under the finger.
+        self.aim = (self.x + self.v / NEAR).clamp(self.lim.0, self.lim.1);
+        (self.held, self.speed, self.base, self.pull) = (true, 0.0, self.aim, NEAR);
     }
     /// The wheel was turned by `d` points since `grab`; close to a stop it rests a little.
     pub fn turn(&mut self, d: f32, stops: &[f32]) {
-        let x = (self.base - d / OCTAVE).clamp(self.lim.0, self.lim.1);
-        self.s.snap(rest(x, stops));
+        self.aim = rest((self.base - d / OCTAVE).clamp(self.lim.0, self.lim.1), stops);
     }
     /// Two fingers moved apart by `k` since `grab`.
     pub fn pinch(&mut self, k: f32) {
-        self.s.snap((self.base + k.max(0.01).log2()).clamp(self.lim.0, self.lim.1));
+        self.aim = (self.base + k.max(0.01).log2()).clamp(self.lim.0, self.lim.1);
     }
     /// `v`: points per second along the rim.
     pub fn release(&mut self, v: f32) {
@@ -112,20 +135,40 @@ impl Zoom {
         self.speed = if v.abs() > 60.0 { -v / OCTAVE } else { 0.0 };
     }
     pub fn moving(&self) -> bool {
-        self.held || self.speed != 0.0 || self.s.moving()
+        self.held || self.speed != 0.0 || self.x != self.aim || self.v != 0.0 || self.spare != 0.0
     }
     pub fn step(&mut self, dt: f32, stops: &[f32]) -> bool {
-        if self.speed == 0.0 {
-            return self.s.step(dt) || self.held;
+        if self.speed != 0.0 {
+            let x = self.aim + self.speed * dt;
+            self.speed *= (-dt * 5.2).exp();
+            self.aim = x.clamp(self.lim.0, self.lim.1);
+            if self.aim != x || self.speed.abs() < 0.12 {
+                self.speed = 0.0;
+                // It settles on a stop close by.
+                self.aim = rest(self.aim, stops);
+            }
         }
-        let x = self.s.x + self.speed * dt;
-        self.speed *= (-dt * 5.2).exp();
-        let c = x.clamp(self.lim.0, self.lim.1);
-        self.s.snap(c);
-        if c != x || self.speed.abs() < 0.12 {
-            self.speed = 0.0;
-            // It settles on a stop close by.
-            self.s.to = rest(c, stops);
+        if !self.moving() {
+            return false;
+        }
+        // Going out shows what lies beyond the picture, and a wider one takes a while to come.
+        let spare = if self.aim < self.x - 0.01 || self.v < -0.15 { 0.35 } else if self.held { 0.15 } else { 0.0 };
+        self.spare += (spare - self.spare) * (1.0 - (-dt / 0.08).exp());
+        if spare == 0.0 && self.spare < 0.002 {
+            self.spare = 0.0;
+        }
+        // Small steps, so that it goes the same way at 60 and at 120 pictures a second.
+        let n = (dt / 0.002).ceil().max(1.0);
+        let h = dt / n;
+        let w = self.pull;
+        for _ in 0..n as u32 {
+            self.lead += (self.aim - self.lead) * (1.0 - (-h * w * 1.6).exp());
+            self.v += (w * w * (self.lead - self.x) - 2.0 * w * self.v) * h;
+            self.x += self.v * h;
+        }
+        // A quarter of a pixel at the rim of the picture.
+        if (self.x - self.aim).abs() < 0.0005 && self.v.abs() < 0.008 {
+            (self.x, self.lead, self.v) = (self.aim, self.aim, 0.0);
         }
         true
     }
@@ -133,13 +176,16 @@ impl Zoom {
 fn rest(x: f32, stops: &[f32]) -> f32 {
     stops.iter().map(|s| s.log2()).find(|s| (s - x).abs() < 0.045).unwrap_or(x)
 }
-/// The zoom to ask the camera for. While it moves, a little more is taken in than shown, so
-/// that there is always picture left when the finger is ahead of the camera.
-pub fn ask(l: &Lens, shown: f32, goal: f32, moving: bool, exact: bool) -> f32 {
-    let z = if exact || !moving { if exact { shown } else { goal } } else { shown.min(goal.max(shown * 0.7)) * 0.86 };
-    // One camera may hold two lenses. It must not change to the wider one just for the margin.
-    let z = if shown >= l.base { z.max(l.base) } else { z };
-    z.clamp(l.range.0, l.range.1)
+/// Seconds from asking for a zoom to the first picture with it, about.
+const DELAY: f32 = 0.12;
+/// The zoom to ask the camera for. On the way out it is told ahead of time what will be shown when
+/// its picture arrives, and a little to spare, so that there is always enough of it; on the way in
+/// the graphics chip makes up the difference. At rest it is what is shown.
+pub fn ask(l: &Lens, z: &Zoom, exact: bool) -> f32 {
+    let ahead = if exact { z.x } else { (z.x + z.v.min(0.0) * DELAY).max(z.aim.min(z.x)) - z.spare };
+    // One camera may hold two lenses. It must not change to the wider one just to have some to spare.
+    let least = if z.x.min(z.aim) >= l.base.log2() - 1e-4 { l.base } else { l.range.0 };
+    ahead.exp2().max(least).clamp(l.range.0, l.range.1)
 }
 /// The films a MediaTek camera makes at sixty a second behind its own switch. `sizes`: width,
 /// height and rate as the driver lists them, which Android may keep from apps; then its fast
@@ -213,34 +259,68 @@ pub(crate) mod tests {
     fn the_wheel_follows_rests_and_runs_on() {
         let stops = [0.6, 1.0, 2.0];
         let mut z = Zoom::new((0.6, 8.0));
+        let settle = |z: &mut Zoom| { while z.step(1.0 / 120.0, &stops) && (z.now() - z.goal()).abs() > 1e-4 {} z.now() };
         z.grab();
         z.turn(-OCTAVE * 0.5, &stops);
-        assert!((z.now() - 2f32.sqrt()).abs() < 1e-3);
+        assert!((settle(&mut z) - 2f32.sqrt()).abs() < 1e-3);
         z.turn(-OCTAVE * 0.98, &stops);
-        assert_eq!(z.now(), 2.0);
+        assert!((settle(&mut z) - 2.0).abs() < 1e-3);
         z.turn(-OCTAVE * 90.0, &stops);
-        assert!((z.now() - 8.0).abs() < 1e-3);
+        assert!((settle(&mut z) - 8.0).abs() < 1e-3);
         z.turn(0.0, &stops);
+        settle(&mut z);
         z.release(-900.0);
         let mut last = z.now();
         for _ in 0..400 {
             z.step(1.0 / 120.0, &stops);
-            assert!(z.now() >= last - 1e-3 || !z.moving() || (z.now() - last).abs() < 0.05);
+            assert!(z.now() >= last - 1e-3);
             last = z.now();
         }
         assert!(!z.moving() && last > 1.5 && last <= 8.0, "{last}");
     }
+    /// The finger comes in leaps of a third of a doubling, ten a second. On the screen the speed
+    /// may change only little from one refresh to the next, and it never goes back.
     #[test]
-    fn the_camera_takes_in_more_while_moving() {
-        let l = lens("0", false, 1.0, (1.0, 10.0));
-        assert!(ask(&l, 3.0, 5.0, true, false) < 3.0);
-        assert_eq!(ask(&l, 3.0, 3.0, false, false), 3.0);
-        assert_eq!(ask(&l, 3.0, 5.0, true, true), 3.0);
-        assert_eq!(ask(&l, 1.0, 1.0, true, false), 1.0);
-        // Main and wide lens in one camera: at 1× and above it stays with the main one.
+    fn a_leaping_finger_zooms_smoothly() {
+        let mut z = Zoom::new((0.6, 10.0));
+        z.jump(1.0);
+        z.grab();
+        let (mut x, mut v, mut most, mut fastest) = (0.0, 0.0f32, 0.0f32, 0.0f32);
+        for i in 0..240 {
+            z.pinch(((i / 12).min(8) as f32 / 3.0).exp2());
+            if i == 110 {
+                z.release(0.0);
+            }
+            z.step(1.0 / 120.0, &[]);
+            let d = z.x() - x;
+            assert!(d >= -1e-5, "{i}: back by {d}");
+            (x, most, v, fastest) = (z.x(), most.max((d - v).abs()), d, fastest.max(d));
+        }
+        // The leaps themselves are 0.33.
+        assert!(fastest < 0.05 && most < 0.012, "steps up to {fastest}, changing by {most}");
+        assert!((x - 8.0 / 3.0).abs() < 1e-3 && !z.moving());
+    }
+    #[test]
+    fn the_camera_is_told_ahead_of_time() {
         let l = lens("0", false, 1.0, (0.6, 10.0));
-        assert_eq!(ask(&l, 1.05, 3.0, true, false), 1.0);
-        assert!(ask(&l, 0.8, 0.6, true, false) < 0.8);
+        let mut z = Zoom::new((0.6, 10.0));
+        z.jump(4.0);
+        assert_eq!(ask(&l, &z, false), 4.0);
+        for to in [0.6, 5.0, 1.0] {
+            z.go(to);
+            let mut last = ask(&l, &z, false);
+            while z.step(1.0 / 120.0, &[]) {
+                let a = ask(&l, &z, false);
+                // Never more than shown and never a leap; the film gets what is shown.
+                assert!(a <= z.now() * 1.0001 && a >= to.min(z.now()) * 0.78, "{a} at {}", z.now());
+                assert!((a / last).log2().abs() < 0.17, "{last} to {a}");
+                // Above 1 the main lens is enough.
+                assert!(a >= 0.9999 || to < 1.0 || z.now() < 1.0);
+                assert!((ask(&l, &z, true) - z.now()).abs() < 1e-3);
+                last = a;
+            }
+            assert!((last - to).abs() < 1e-3);
+        }
     }
     #[test]
     fn sixty_a_second_behind_the_makers_switch() {

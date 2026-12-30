@@ -85,6 +85,8 @@ pub struct Cost {
     pub measuring: f64,
     pub seen: u32,
     pub showing: f64,
+    /// By how much, at most, the driver was wrong about the zoom of a picture (1: not at all).
+    pub wrong: f32,
 }
 #[derive(Default)]
 pub struct Shared {
@@ -263,7 +265,12 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     let i = Image(i);
     let zoom = c.shared.zoom_at(i.time());
     // Measured here, so that the drawing thread keeps its time for the 120 pictures a second.
-    let step = i.frame(c.about, zoom, None).and_then(|f| c.watch.lock().unwrap().see(&f));
+    let (zoom, step, wrong) = {
+        let mut w = c.watch.lock().unwrap();
+        let step = i.frame(c.about, zoom, None).and_then(|f| w.see(&f));
+        let z = w.zoom(zoom);
+        (z, step, (z / zoom).max(zoom / z))
+    };
     let mut s = c.shared.slot.lock().unwrap();
     // One the screen never saw: its motion belongs to the way to this one.
     s.step = if s.image.is_some() && s.about.serial == c.about.serial { s.step.zip(step).map(|(a, b)| a.then(b)) } else { step };
@@ -272,7 +279,7 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     c.shared.last.store((start * 1e3) as i64, Relaxed);
     c.phone.wake();
     let mut k = c.shared.cost.lock().unwrap();
-    (k.came, k.measuring) = (k.came + 1, k.measuring + droid::shell::clock() - start);
+    (k.came, k.measuring, k.wrong) = (k.came + 1, k.measuring + droid::shell::clock() - start, k.wrong.max(wrong));
 }
 unsafe extern "C" fn on_jpeg(p: *mut c_void, r: *mut sys::AImageReader) {
     let c = unsafe { ctx(p) };

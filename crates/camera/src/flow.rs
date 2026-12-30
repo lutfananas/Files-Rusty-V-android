@@ -169,7 +169,7 @@ pub fn measure(a: &Luma, za: f32, b: &Luma, zb: f32, guess: Motion) -> Option<Mo
         let f = (1 << l) as f64;
         // The finest grid has more spots than are needed to be exact.
         let every = if l == 0 { 2 } else { 1 };
-        for _ in 0..if l == 0 { 6 } else { 8 } {
+        for _ in 0..if l == 0 { 10 } else { 24 } {
             let mut h = [[0.0; 6]; 5];
             let (_, n) = diff(la, lb, every, k, t, dx / f, dy / f, m, Some(&mut h));
             if n * 3 * every * every < la.w * la.h {
@@ -189,7 +189,7 @@ pub fn measure(a: &Luma, za: f32, b: &Luma, zb: f32, guess: Motion) -> Option<Mo
             let half = la.h as f64 / 2.0;
             (dx, dy) = (dx + d[0] * f, dy + d[1] * f);
             (k, t, m) = (k + d[2] / half, t + d[3] / half, m + d[4]);
-            if d[0].abs() + d[1].abs() + d[2].abs() + d[3].abs() < if l == 0 { 0.004 } else { 0.03 } {
+            if d[0].abs() + d[1].abs() + d[2].abs() + d[3].abs() < if l == 0 { 0.004 } else { 0.01 } {
                 break;
             }
         }
@@ -213,9 +213,16 @@ pub fn measure(a: &Luma, za: f32, b: &Luma, zb: f32, guess: Motion) -> Option<Mo
 pub struct Watch {
     last: Option<(Luma, f32, u32)>,
     step: Motion,
+    /// How much closer the last picture really is than the driver said, as a logarithm.
+    off: f32,
+    /// When the zoom last changed, and the time of the last picture, in seconds.
+    zoomed: f64,
+    time: f64,
     /// Pictures to let pass, and how many it was the last time.
     rest: u32,
     rested: u32,
+    /// Slow ones in a row.
+    slow: u32,
 }
 /// Longer than this for one picture, in seconds, and the camera would run out of buffers.
 const SLOW: f64 = 0.02;
@@ -233,23 +240,59 @@ impl Watch {
         step
     }
     fn took(&mut self, secs: f64) {
-        if secs > SLOW {
+        self.slow = if secs > SLOW { self.slow + 1 } else { 0 };
+        // One hiccup is what the spare buffers are for.
+        if self.slow > 3 || secs > SLOW * 5.0 {
+            self.slow = 0;
             self.rested = (self.rested * 4).clamp(60, 1 << 20);
-            (self.rest, self.last, self.step) = (self.rested, None, Motion::default());
-        } else if self.last.is_some() && self.rested > 0 {
+            (self.rest, self.last, self.step, self.off) = (self.rested, None, Motion::default(), 0.0);
+        } else if self.slow == 0 && self.last.is_some() && self.rested > 0 {
             // Fine again; forgotten bit by bit.
             self.rested -= 1;
         }
     }
+    /// Drivers say for each picture which zoom it has, and are often a few pictures early or late
+    /// with it. Shown by that number, a zoom would jolt. So while the zoom changes, how much
+    /// larger things really became is believed instead, and the difference is kept in `off`.
     fn compare(&mut self, f: &Frame) -> Option<Motion> {
         let l = Luma::of(f);
-        let step = self.last.as_ref().filter(|p| p.2 == f.serial).and_then(|(p, z, _)| {
-            // Motion goes on much as before; failing that, it began or ended just now.
-            measure(p, *z, &l, f.zoom, self.step).or_else(|| (self.step != Motion::default()).then(|| measure(p, *z, &l, f.zoom, Motion::default()))?)
+        let time = f.time as f64 * 1e-9;
+        let dt = (time - self.time).clamp(0.0, 1.0) as f32;
+        let Some((p, z, _)) = self.last.as_ref().filter(|p| p.2 == f.serial) else {
+            (self.last, self.step, self.off, self.zoomed, self.time) = (Some((l, f.zoom, f.serial)), Motion::default(), 0.0, f64::MIN, time);
+            return None;
+        };
+        let said = (f.zoom / z).ln();
+        // Motion goes on much as before; failing that, it began or ended just now, or the zoom did
+        // not change yet, whatever the driver says.
+        let guesses = [self.step, Motion::default(), Motion { size: -said, ..self.step }];
+        let found = (0..3).filter(|i| !guesses[..*i].contains(&guesses[*i])).find_map(|i| measure(p, *z, &l, f.zoom, guesses[i]));
+        if said.abs() > 0.0005 {
+            self.zoomed = time;
+        }
+        let calm = time - self.zoomed > 0.3;
+        let was = self.off;
+        self.step = found.unwrap_or_default();
+        let step = found.map(|m| {
+            if !calm || was != 0.0 {
+                self.off = (was + m.size).clamp(-0.7, 0.7);
+            }
+            if calm {
+                // By now the driver is right; back to its number, too slowly to be seen.
+                self.off *= (-dt / 0.35).exp();
+                if self.off.abs() < 0.0003 {
+                    self.off = 0.0;
+                }
+            }
+            Motion { size: m.size - (self.off - was), ..m }
         });
         self.last = Some((l, f.zoom, f.serial));
-        self.step = step.unwrap_or_default();
+        self.time = time;
         step
+    }
+    /// The zoom that a picture just seen really has.
+    pub fn zoom(&self, said: f32) -> f32 {
+        said * self.off.exp()
     }
 }
 
@@ -272,6 +315,8 @@ pub struct Path {
     late: VecDeque<f64>,
     /// Seconds between two pictures.
     period: f64,
+    /// Doublings of the zoom between the pictures at the moment that is shown.
+    pub zoom: f32,
     /// The moment on the screen, and when that was asked for.
     shown: f64,
     asked: f64,
@@ -329,8 +374,12 @@ impl Path {
         (self.shown, self.asked) = (t, now);
         let i = self.all.iter().position(|s| s.time >= t).unwrap_or(self.all.len() - 1);
         let b = &self.all[i];
-        let (Some(a), Some(step)) = (i.checked_sub(1).map(|i| &self.all[i]), b.step) else { return Some(((b.clone(), Motion::default()), None)) };
+        let (Some(a), Some(step)) = (i.checked_sub(1).map(|i| &self.all[i]), b.step) else {
+            self.zoom = b.zoom.log2();
+            return Some(((b.clone(), Motion::default()), None));
+        };
         let k = ((t - a.time) / (b.time - a.time)).clamp(0.0, 1.0) as f32;
+        self.zoom = a.zoom.log2() * (1.0 - k) + b.zoom.log2() * k;
         // The nearer one is moved: less to make up, and things that move by themselves keep an even beat.
         let (a, b) = ((a.clone(), step.part(k)), (b.clone(), step.part(k - 1.0)));
         Some(if k < 0.5 { (a, Some(b)) } else { (b, Some(a)) })
@@ -411,6 +460,14 @@ mod tests {
         assert!((0..60).all(|_| s.see(&f).is_none()) && s.rest == 0 && s.last.is_none());
         s.took(1.0);
         assert_eq!(s.rest, 240);
+        // Now and then a slow one does no harm, four in a row do.
+        let mut s = Watch::default();
+        for i in 0..40 {
+            s.took(if i % 4 < 3 { 0.03 } else { 0.004 });
+        }
+        assert_eq!(s.rest, 0);
+        (0..4).for_each(|_| s.took(0.03));
+        assert_eq!(s.rest, 60);
     }
     #[test]
     fn zooming_is_not_motion() {
@@ -420,6 +477,38 @@ mod tests {
         let (a, b) = (luma(&see(Motion::default(), 2.0, 0.0), 90, false), luma(&see(Motion { x: 0.01, ..Default::default() }, 2.0, 0.0), 90, false));
         let g = measure(&a, 2.0, &b, 2.0, Motion::default()).unwrap();
         assert!((g.x - 0.01).abs() < 0.0006, "{g:?}");
+    }
+    /// The zoom goes from 1 to 2 and rests. The driver says so three pictures too early.
+    #[test]
+    fn a_driver_that_errs_about_the_zoom() {
+        let real = |i: i32| 2f32.powf(((i - 5) as f32 / 12.0).clamp(0.0, 1.0));
+        let mut s = Watch::default();
+        let (mut last, mut worst, mut said_worst) = (None::<f32>, 0.0f32, 0.0f32);
+        for i in 0..40 {
+            let (w, h, y, c) = nv12(&see(Motion::default(), real(i), 0.0), 90, false);
+            let said = real(i + 3);
+            let step = s.see(&Frame { w, h, y: &y, y_row: w as usize, u: &c, v: &c[1..], c_row: w as usize, c_step: 2, turn: 90, mirror: false, lens: 0, serial: 0, zoom: said, time: i as i64 * 33_333_333, step: None });
+            // How large things look when shown at zoom 1 by the number that is believed.
+            let look = (real(i) / s.zoom(said)).ln();
+            if let Some(l) = last {
+                let m = step.expect("found");
+                // What is left is known as motion, so the screen can spread it.
+                assert!((look - l - m.size).abs() < 0.004, "{i}: {} for {}", m.size, look - l);
+                worst = worst.max((look - l).abs());
+                said_worst = said_worst.max(((real(i) / said) / (real(i - 1) / real(i + 2))).ln().abs());
+            }
+            last = Some(look);
+        }
+        assert!(worst < 0.025 && said_worst > 0.05, "leaps of {worst}, by the driver's word {said_worst}");
+        assert!(last.unwrap().abs() < 0.01 && s.off.abs() < 0.001, "{last:?} {}", s.off);
+    }
+    #[test]
+    fn a_zoom_the_driver_kept_silent_about() {
+        for k in [1.15f32, 1.0 / 1.15, 1.25, 0.8] {
+            let (a, b) = (luma(&see(Motion::default(), 1.0, 0.0), 90, false), luma(&see(Motion::default(), k, 0.0), 90, false));
+            let g = measure(&a, 1.0, &b, 1.0, Motion::default()).expect("found");
+            assert!((g.size - k.ln()).abs() < 0.0015, "{k}: {} for {}", g.size, k.ln());
+        }
     }
     #[test]
     fn nothing_to_see_stands_still_and_a_cut_is_no_motion() {
