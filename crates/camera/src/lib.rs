@@ -5,6 +5,7 @@ pub mod dng;
 pub mod feed;
 pub mod flow;
 pub mod hold;
+pub mod iris;
 pub mod lens;
 pub mod rig;
 pub mod still;

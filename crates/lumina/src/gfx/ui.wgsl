@@ -175,6 +175,12 @@ fn plain_fs(i: QOut) -> @location(0) vec4f {
     return vec4f(textureSampleLevel(tex, smp, i.uv, 0.0).rgb, 1.0);
 }
 
+// The same with see-through parts; colours come multiplied by their opacity.
+@fragment
+fn sprite_fs(i: QOut) -> @location(0) vec4f {
+    return textureSampleLevel(tex, smp, i.uv, 0.0) * i.extra.z;
+}
+
 // ---------------------------------------------------------------- liquid glass
 struct GOut {
     @builtin(position) pos: vec4f,

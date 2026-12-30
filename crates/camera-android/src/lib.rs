@@ -75,6 +75,9 @@ impl Rig for Rigged {
     fn sound(&self, which: u8) {
         self.phone.sound(which);
     }
+    fn calm(&self) -> bool {
+        self.phone.calm()
+    }
     fn store(&self) -> Arc<dyn Store> {
         self.phone.clone()
     }

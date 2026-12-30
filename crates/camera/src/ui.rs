@@ -14,6 +14,10 @@ const W: Color = Color::WHITE;
 const K: Color = Color::BLACK;
 /// Dark clear glass, as over a viewfinder.
 const DARK: Color = Color([0.08, 0.08, 0.09, 0.34]);
+/// Buttons on black.
+const FLAT: Color = Color::hex(0x1F1F20);
+/// From one zoom stop to the next.
+const STOP: f32 = 39.0;
 
 fn glass(r: Rect, radius: f32, tint: Color) -> Glass {
     Glass { shadow: 0.22, bezel: 11.0, refract: 13.0, ..Glass::new(r, radius, tint) }
@@ -27,36 +31,42 @@ pub(crate) fn tool_icon(t: Tool) -> &'static str {
         Tool::Flash => "bolt_fill",
         Tool::Live => "smallcircle_circle",
         Tool::Timer => "timer",
-        Tool::Exposure => "plus_slash_minus",
+        Tool::Exposure => "plus_minus",
         Tool::Styles => "square_grid_3x2",
         Tool::Aspect => "selection_pin_in_out",
-        Tool::Night => "moon",
+        Tool::Night => "moon_dots",
         Tool::Format => "photo",
+        Tool::Classic => "camera",
         Tool::Grid => "square_grid_3x2",
         Tool::Level => "line_horizontal_3_decrease",
         Tool::Size => "videocam",
         Tool::Steady => "hand_draw",
-        Tool::Depth => "f_cursive_circle",
+        Tool::Depth => "f_cursive",
         Tool::Settings => "gear",
     }
 }
 fn tool_name(t: Tool) -> &'static str {
     match t {
-        Tool::Flash => tr("Flash", "Lampu Kilat"),
-        Tool::Live => tr("Live", "Live"),
-        Tool::Timer => tr("Timer", "Timer"),
-        Tool::Exposure => tr("Exposure", "Pajanan"),
-        Tool::Styles => tr("Styles", "Gaya"),
-        Tool::Aspect => tr("Aspect", "Aspek"),
-        Tool::Night => tr("Night", "Malam"),
-        Tool::Format => "RAW",
-        Tool::Grid => tr("Grid", "Kisi"),
-        Tool::Level => tr("Level", "Datar"),
-        Tool::Size => tr("Resolution", "Resolusi"),
-        Tool::Steady => tr("Stabilize", "Stabil"),
-        Tool::Depth => tr("Depth", "Kedalaman"),
-        Tool::Settings => tr("Settings", "Pengaturan"),
+        Tool::Flash => tr("FLASH", "KILAT"),
+        Tool::Live => "LIVE",
+        Tool::Timer => "TIMER",
+        Tool::Exposure => tr("EXPOSURE", "PAJANAN"),
+        Tool::Styles => tr("STYLES", "GAYA"),
+        Tool::Aspect => tr("ASPECT", "ASPEK"),
+        Tool::Night => tr("NIGHT MODE", "MODE MALAM"),
+        Tool::Format => "FORMAT",
+        Tool::Grid => tr("GRID", "KISI"),
+        Tool::Level => tr("LEVEL", "DATAR"),
+        Tool::Size => tr("RESOLUTION", "RESOLUSI"),
+        Tool::Steady => tr("STABILIZE", "STABIL"),
+        Tool::Depth => tr("DEPTH", "KEDALAMAN"),
+        Tool::Settings => tr("SETTINGS", "PENGATURAN"),
+        Tool::Classic => tr("CLASSIC", "KLASIK"),
     }
+}
+/// Capitals with a little more air between them.
+fn spaced(t: &str) -> String {
+    t.chars().flat_map(|c| [c, '\u{200A}']).collect::<String>().trim_end().to_owned()
 }
 /// What the lens blur stands for as an aperture.
 fn stop(depth: f32) -> f32 {
@@ -77,13 +87,17 @@ fn turned(s: &Shown) -> [[f32; 3]; 3] {
 
 impl App {
     fn tools(&self) -> Vec<Tool> {
-        let raw = self.lens_now().is_some_and(|l| l.raw);
         match self.mode {
-            Mode::Photo => [Tool::Flash, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Aspect, Tool::Night, Tool::Format, Tool::Grid, Tool::Level, Tool::Settings].into_iter().filter(|t| *t != Tool::Format || raw).collect(),
-            Mode::Portrait => vec![Tool::Flash, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Depth, Tool::Grid, Tool::Level, Tool::Settings],
-            Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level, Tool::Settings],
-            _ => vec![Tool::Flash, Tool::Exposure, Tool::Size, Tool::Steady, Tool::Grid, Tool::Settings],
+            Mode::Photo => vec![Tool::Flash, Tool::Depth, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Aspect, Tool::Night, Tool::Grid, Tool::Level, Tool::Format, Tool::Classic],
+            Mode::Portrait => vec![Tool::Flash, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Grid, Tool::Level],
+            Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
+            _ => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Grid],
         }
+    }
+    /// "12" for 12 megapixels.
+    fn pixels(&self, i: usize) -> String {
+        let of = |s: &(u32, u32)| format!("{:.0}", (s.0 as f32 * s.1 as f32 / 1e6).round());
+        self.lens_now().and_then(|l| l.photos.get(i.min(l.photos.len().saturating_sub(1)))).map_or(String::new(), of)
     }
     fn lit(&self, t: Tool) -> bool {
         let p = &self.prefs;
@@ -100,6 +114,8 @@ impl App {
             Tool::Grid => p.grid,
             Tool::Level => p.level,
             Tool::Steady => p.steady,
+            Tool::Depth => self.mode == Mode::Portrait,
+            Tool::Classic => p.classic,
             _ => false,
         }
     }
@@ -121,68 +137,135 @@ impl App {
         self.cv.label(t, x, y, size, weight, c, Align::Center);
         self.cv.restore();
     }
+    /// The ground of a control: flat on black, clear glass where the picture lies beneath it.
+    fn ground(&mut self, r: Rect, act: Option<(Act, f32, f32)>) {
+        let h = act.map_or(0.0, |a| self.held(a.0));
+        if self.over {
+            let touch = act.filter(|_| h > 0.0).map(|(_, x, y)| (x, y, h));
+            self.cv.glass(Glass { touch, ..glass(r, r.h / 2.0, DARK) });
+        } else {
+            self.cv.rrect(r, r.h / 2.0, FLAT.mix(W, 0.10 * h));
+        }
+    }
     fn knob(&mut self, x: f32, y: f32, d: f32, act: Act) {
-        let h = self.held(act);
-        let r = rect(x - d / 2.0, y - d / 2.0, d, d).inset(-h * 2.5);
-        self.cv.glass(Glass { touch: (h > 0.0).then_some((x, y, h)), ..glass(r, r.h / 2.0, DARK) });
+        let r = rect(x - d / 2.0, y - d / 2.0, d, d).inset(-self.held(act) * 2.0);
+        self.ground(r, Some((act, x, y)));
         self.hits.push((r.inset(-6.0), Zone::Act(act)));
     }
+    /// A small "A" in a disc: the app decides by itself.
+    fn by_itself(&mut self, x: f32, y: f32, size: f32, c: Color) {
+        let d = size * 0.53;
+        self.cv.save();
+        self.cv.turn(x, y, self.spin.x);
+        let (bx, by) = (x + size * 0.45, y + size * 0.27);
+        self.cv.rrect(rect(bx - d / 2.0, by - d / 2.0, d, d).inset(-size * 0.055), d, Color::hex(0x101011));
+        self.cv.rrect(rect(bx - d / 2.0, by - d / 2.0, d, d), d / 2.0, c);
+        self.cv.label("A", bx, by, size * 0.38, 700, Color::hex(0x101011), Align::Center);
+        self.cv.restore();
+    }
+    /// Two lines, as "HEIF" over "24".
+    fn two(&mut self, a: &str, b: &str, x: f32, y: f32, c: Color) {
+        self.cv.save();
+        self.cv.turn(x, y, self.spin.x);
+        self.cv.label(a, x, y - 5.5, 14.0, 550, c, Align::Center);
+        self.cv.label(b, x, y + 9.0, 10.0, 550, c, Align::Center);
+        self.cv.restore();
+    }
+    /// `size` is the height of the drawing.
     fn draw_tool(&mut self, t: Tool, x: f32, y: f32, size: f32, c: Color) {
         let films = self.mode.films();
+        let thin = (size * 0.055).max(1.0);
         match t {
             Tool::Flash => {
-                self.sign("bolt_fill", x, y, size, c);
+                self.sign("bolt_fill", x - size * 0.03, y, size * 1.12, c);
                 let off = if films { !self.torch } else { self.prefs.flash == Flash::Off };
                 if off {
                     self.slash(x, y, size, c);
                 } else if !films && self.prefs.flash == Flash::Auto {
-                    self.word("A", x + size * 0.42, y + size * 0.36, size * 0.42, 700, c);
+                    self.by_itself(x, y, size, c);
                 }
             }
             Tool::Live => {
-                self.cv.ring(x, y, size * 0.13, size * 0.13, 1.0, c);
-                self.cv.ring(x, y, size * 0.30, size * 0.075, 1.0, c);
-                for i in 0..16 {
-                    let a = i as f32 / 16.0 * TAU;
-                    let (s, k) = a.sin_cos();
-                    let d = size * 0.075;
-                    self.cv.rrect(rect(x + s * size * 0.46 - d / 2.0, y + k * size * 0.46 - d / 2.0, d, d), d / 2.0, c);
+                self.cv.ring(x, y, size * 0.15, size * 0.075, 1.0, c);
+                self.cv.ring(x, y, size * 0.31, thin, 1.0, c);
+                let n = 30;
+                for i in 0..n {
+                    let (s, k) = (i as f32 / n as f32 * TAU).sin_cos();
+                    let d = size * 0.05;
+                    self.cv.rrect(rect(x + s * size * 0.47 - d / 2.0, y + k * size * 0.47 - d / 2.0, d, d), d / 2.0, c);
                 }
                 if !self.prefs.live {
                     self.slash(x, y, size, c);
                 }
             }
-            Tool::Aspect => self.word(["4:3", "16:9", "1:1"][self.prefs.aspect.min(2) as usize], x, y, size * 0.60, 650, c),
-            Tool::Timer if self.prefs.timer > 0 => self.word(&format!("{}s", self.prefs.timer), x, y, size * 0.72, 650, c),
-            Tool::Exposure if self.ev != 0.0 => self.word(&format!("{:+.1}", self.ev), x, y, size * 0.66, 650, c),
-            Tool::Format => self.word("RAW", x, y, size * 0.52, 700, c),
+            Tool::Aspect => {
+                let q = size * 0.47;
+                self.cv.save();
+                self.cv.turn(x, y, self.spin.x);
+                let word = ["4:3", "16:9", "1:1"][self.prefs.aspect.min(2) as usize];
+                self.cv.label(word, x, y, size * if word.len() > 3 { 0.36 } else { 0.44 }, 500, c, Align::Center);
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (l, k) = (size * 0.22, size * 0.10);
+                    self.cv.line((x + sx * (q - k), y + sy * q), (x + sx * (q - l), y + sy * q), thin, c);
+                    self.cv.line((x + sx * q, y + sy * (q - k)), (x + sx * q, y + sy * (q - l)), thin, c);
+                    self.cv.line((x + sx * q, y + sy * (q - k)), (x + sx * (q - k), y + sy * q), thin, c);
+                }
+                self.cv.restore();
+            }
+            Tool::Timer if self.prefs.timer > 0 => self.word(&format!("{}s", self.prefs.timer), x, y, size * 0.66, 600, c),
+            Tool::Exposure if self.ev != 0.0 => self.word(&format!("{:+.1}", self.ev), x, y, size * 0.62, 600, c),
+            Tool::Format => {
+                let mp = self.pixels(self.prefs.photo);
+                self.two(if self.prefs.raw { "RAW" } else { "JPEG" }, &mp, x, y, c);
+            }
             Tool::Size => {
                 let f = self.film();
-                self.word(f.name(), x, y - size * 0.24, size * 0.50, 700, c);
-                self.word(&f.fps.to_string(), x, y + size * 0.30, size * 0.50, 700, c);
+                self.two(f.name(), &f.fps.to_string(), x, y, c);
+            }
+            Tool::Night => {
+                self.sign("moon_dots", x, y, size * 1.1, c);
+                if !self.prefs.night {
+                    self.slash(x, y, size, c);
+                }
+            }
+            Tool::Depth => {
+                self.sign("f_cursive", x, y, size * 0.95, c);
+                if self.mode != Mode::Portrait {
+                    self.slash(x, y, size * 0.9, c);
+                }
             }
             Tool::Styles => {
-                for i in 0..9 {
-                    let (a, b) = ((i % 3) as f32 - 1.0, (i / 3) as f32 - 1.0);
-                    let d = size * if a == 0.0 && b == 0.0 { 0.24 } else { 0.16 };
-                    self.cv.rrect(rect(x + a * size * 0.33 - d / 2.0, y + b * size * 0.33 - d / 2.0, d, d), d / 2.0, c);
+                for i in 0..25 {
+                    let (a, b) = ((i % 5) as f32 - 2.0, (i / 5) as f32 - 2.0);
+                    if (a, b) == (0.0, 0.0) {
+                        self.cv.ring(x, y, size * 0.10, thin, 1.0, c);
+                        continue;
+                    }
+                    let d = size * if a == 0.0 || b == 0.0 { 0.085 } else { 0.055 };
+                    self.cv.rrect(rect(x + a * size * 0.21 - d / 2.0, y + b * size * 0.21 - d / 2.0, d, d), d / 2.0, c);
                 }
             }
             Tool::Grid => {
-                let r = rect(x - size * 0.42, y - size * 0.42, size * 0.84, size * 0.84);
-                self.cv.border(r, size * 0.16, c.a(0.0), size * 0.07, c);
-                for i in [1.0, 2.0] {
-                    let d = r.w * i / 3.0;
-                    self.cv.fill(rect(r.x + d - 0.5, r.y, 1.0, r.h), c);
-                    self.cv.fill(rect(r.x, r.y + d - 0.5, r.w, 1.0), c);
+                for d in [-0.17, 0.17] {
+                    self.cv.line((x + size * d, y - size * 0.44), (x + size * d, y + size * 0.44), thin * 1.1, c);
+                    self.cv.line((x - size * 0.44, y + size * d), (x + size * 0.44, y + size * d), thin * 1.1, c);
                 }
             }
             Tool::Level => {
-                let l = size * 0.17;
-                self.cv.line((x - size * 0.48, y), (x - l, y), size * 0.085, c);
-                self.cv.line((x + l, y), (x + size * 0.48, y), size * 0.085, c);
-                self.cv.ring(x, y, l * 0.9, size * 0.075, 1.0, c);
+                self.cv.ring(x, y, size * 0.48, thin * 1.1, 1.0, c);
+                self.cv.line((x - size * 0.64, y), (x + size * 0.64, y), thin * 1.1, c);
             }
+            // The blades of its shutter.
+            Tool::Classic => {
+                let o = size * 0.5;
+                self.cv.ring(x, y, o, thin * 1.1, 1.0, c);
+                for i in 0..8 {
+                    let (s, k) = (i as f32 / 8.0 * TAU).sin_cos();
+                    let (s2, k2) = ((i as f32 / 8.0) * TAU + 1.25).sin_cos();
+                    self.cv.line((x + s * o * 0.36, y + k * o * 0.36), (x + s2 * o * 0.92, y + k2 * o * 0.92), thin, c);
+                }
+            }
+            Tool::Timer => self.sign("timer", x, y, size * 1.2, c),
             _ => self.sign(tool_icon(t), x, y, size, c),
         }
     }
@@ -190,19 +273,19 @@ impl App {
         let d = size * 0.46;
         self.cv.save();
         self.cv.turn(x, y, self.spin.x);
-        self.cv.line((x - d, y - d), (x + d, y + d), size * 0.09, c);
+        self.cv.line((x - d, y - d), (x + d, y + d), (size * 0.065).max(1.2), c);
         self.cv.restore();
     }
 
     pub(crate) fn draw(&mut self, top: f32, bottom: f32) {
         self.hits.clear();
         let (w, h) = (self.cv.w, self.cv.h);
-        let low = bottom.max(12.0);
-        let pill_y = h - low - 38.0;
-        let shutter_y = pill_y - 76.0;
+        // Places as on a screen of 402 by 874.
+        let pill_y = h - (bottom + 34.0).max(58.0);
+        let shutter_y = pill_y - 96.0;
         // -- where the picture goes
         let tall = (w / self.aspect()).min(h - top - 8.0);
-        let photo_top = top + 46.0;
+        let photo_top = (shutter_y - 56.0 - w / 0.75).clamp(top + 46.0, (top + 46.0).max(129.0));
         let y = match self.aspect() {
             a if a > 0.9 => photo_top + (w / 0.75 - tall) / 2.0,
             a if a > 0.7 => photo_top,
@@ -216,13 +299,22 @@ impl App {
         self.picture_layer();
         self.hits.push((self.view, Zone::View));
         self.aids();
-        self.cv.backdrop();
+        self.shutter_blades();
+        // Without a picture beneath the controls there is no glass, and nothing to blur.
+        self.over = self.view.bottom() > shutter_y - 46.0;
+        if self.over || self.recording {
+            self.cv.backdrop();
+        }
         self.marks();
-        let zoom_y = (self.view.bottom() - 34.0).min(shutter_y - 66.0);
+        let zoom_y = (self.view.bottom() - 36.0).min(shutter_y - 72.0);
+        // The list of all tools covers what is down here, which would only show through as spots.
+        self.cv.save();
+        self.cv.fade(1.0 - self.panel.x.clamp(0.0, 1.0) * (1.0 - self.tool_in.t()));
         self.zoom_controls(zoom_y, w);
-        self.top_bar(top + 22.0, w);
         self.bottom_bar(shutter_y, pill_y, w);
-        self.panel_layer(shutter_y - 50.0, w);
+        self.cv.restore();
+        self.top_bar(photo_top - 45.0, w);
+        self.panel_layer((shutter_y - 54.0, h - 8.0), w);
         self.overlays(w, h);
         if self.sheet.x > 0.002 {
             self.sheet_layer(top, bottom);
@@ -313,6 +405,16 @@ impl App {
             self.cv.fill(v, K.a(self.blink.t() * 0.85));
         }
         self.cv.restore();
+    }
+    /// The classic shutter, over all that belongs to the picture.
+    fn shutter_blades(&mut self) {
+        if self.iris.busy() {
+            let v = self.view;
+            self.iris.draw(&mut self.cv, v);
+            if self.aspect() < 0.6 {
+                self.cv.corners(v, 22.0, K);
+            }
+        }
     }
     /// Lines that help to aim.
     fn aids(&mut self) {
@@ -448,7 +550,7 @@ impl App {
     /// The stop a finger at `x` is on.
     pub(crate) fn stop_at(&self, x: f32) -> Option<f32> {
         let n = self.stops.len() as f32;
-        let i = ((x - self.cv.w / 2.0) / 44.0 + n / 2.0).floor();
+        let i = ((x - self.cv.w / 2.0) / STOP + n / 2.0).floor();
         self.stops.get(i.max(0.0) as usize).copied().filter(|_| i >= 0.0)
     }
     fn zoom_controls(&mut self, y: f32, w: f32) {
@@ -466,18 +568,23 @@ impl App {
             self.cv.fade(1.0 - open * 1.6);
             for (i, s) in self.stops.clone().into_iter().enumerate() {
                 let on = i == mine;
-                let x = w / 2.0 + (i as f32 - (n - 1.0) / 2.0) * lerp(44.0, 60.0, open);
-                let d = if on { 40.0 } else { 31.0 } * (1.0 - 0.25 * open);
-                self.cv.glass(Glass { alpha: (1.0 - open * 1.6).max(0.0), ..glass(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, DARK) });
-                let t = if on { format!("{}×", lens::text(z)) } else { lens::text(s) };
-                self.word(&t, x, y, if on { 13.5 } else { 12.0 }, 650, if on { YELLOW } else { W });
+                let x = w / 2.0 + (i as f32 - (n - 1.0) / 2.0) * lerp(STOP, 56.0, open);
+                if on {
+                    let d = 38.0 * (1.0 - 0.25 * open);
+                    self.cv.rrect(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, K.a(0.52));
+                    self.word(&format!("{}×", lens::text(z)), x, y, 14.5, 550, YELLOW);
+                } else {
+                    let t = lens::text(s);
+                    self.word(&t, x + 0.4, y + 0.8, 14.5, 550, K.a(0.35));
+                    self.word(&t, x, y, 14.5, 550, W);
+                }
             }
             self.cv.restore();
         }
         if open > 0.01 {
             self.dial(y, w, open.min(1.0), z);
         }
-        let hw = if self.wheel.to > 0.0 { w } else { n * 44.0 + 14.0 };
+        let hw = if self.wheel.to > 0.0 { w } else { n * STOP + 16.0 };
         let r = if self.wheel.to > 0.0 { rect(0.0, y - 78.0, w, 112.0) } else { rect((w - hw) / 2.0, y - 26.0, hw, 50.0) };
         if self.panel.to == 0.0 {
             self.hits.push((r, Zone::Zoom));
@@ -551,23 +658,33 @@ impl App {
             return;
         }
         let known = self.tools();
-        let pins: Vec<Tool> = if films { &self.prefs.film_pins } else { &self.prefs.pins }.iter().copied().filter(|t| known.contains(t)).collect();
-        // The first stays left, the others line up on the right.
-        for (i, t) in pins.iter().copied().enumerate() {
-            let x = if i == 0 { 32.0 } else { w - 32.0 - (pins.len() - 1 - i) as f32 * 46.0 };
-            self.knob(x, y, 38.0, Act::Tool(t));
-            let c = if self.lit(t) { YELLOW } else { W };
-            self.draw_tool(t, x, y, if t == Tool::Size { 24.0 } else { 20.0 }, c);
-        }
+        let mut row: Vec<Tool> = if films { &self.prefs.film_pins } else { &self.prefs.pins }.iter().copied().filter(|t| known.contains(t)).collect();
+        // At night it says for how long to hold still.
         let night = self.night();
-        if night > 0 {
-            let s = (night as f32 * self.rig.light().seconds).max(1.0).round();
-            let x = if pins.is_empty() { 32.0 } else { 82.0 };
-            let r = rect(x - 19.0, y - 15.0, 56.0, 30.0);
-            self.cv.rrect(r, 15.0, YELLOW);
-            self.cv.icon("moon", r.x + 17.0, y, 16.0, K);
-            self.cv.label(&format!("{s:.0}s"), r.x + 38.0, y, 13.5, 650, K, Align::Center);
-            self.hits.push((r, Zone::Act(Act::Tool(Tool::Night))));
+        if night > 0 && !row.contains(&Tool::Night) {
+            row.push(Tool::Night);
+        }
+        const GAP: f32 = 27.5;
+        let wide = |t: Tool| match t {
+            Tool::Format | Tool::Size => 33.0,
+            Tool::Night if night > 0 => 50.0,
+            _ => 17.0,
+        };
+        let mut x = (w - row.iter().map(|t| wide(*t) + GAP).sum::<f32>() + GAP) / 2.0;
+        for t in row {
+            let (tw, act) = (wide(t), Act::Tool(t));
+            let cx = x + tw / 2.0;
+            if t == Tool::Night && night > 0 {
+                let s = (night as f32 * self.rig.light().seconds).max(1.0).round();
+                self.cv.rrect(rect(x, y - 13.0, tw, 26.0), 13.0, YELLOW);
+                self.cv.icon("moon_dots", x + 15.0, y, 16.0, K);
+                self.cv.label(&format!("{s:.0}s"), x + 34.0, y, 13.0, 650, K, Align::Center);
+            } else {
+                let c = if self.lit(t) && t != Tool::Night && t != Tool::Format { YELLOW } else { W };
+                self.draw_tool(t, cx, y, 17.5, c.a(1.0 - 0.5 * self.held(act)));
+            }
+            self.hits.push((rect(x - GAP / 2.0, y - 22.0, tw + GAP, 44.0), Zone::Act(act)));
+            x += tw + GAP;
         }
     }
     fn bottom_bar(&mut self, y: f32, pill_y: f32, w: f32) {
@@ -576,15 +693,16 @@ impl App {
         let roll = self.rolling.x.clamp(0.0, 1.1);
         let films = self.mode.films();
         let press = self.press.x;
-        let out = 38.0;
-        self.cv.ring(cx, y, out, 3.6, 1.0, W);
+        let out = 39.7;
+        self.cv.rrect(rect(cx - out, y - out, out * 2.0, out * 2.0), out, if self.over { K.a(0.35) } else { FLAT });
+        self.cv.ring(cx, y, out, 0.9, 1.0, W.a(0.36));
         if self.mode == Mode::TimeLapse {
             for i in 0..36 {
                 let (s, c) = (i as f32 / 36.0 * TAU).sin_cos();
-                self.cv.line((cx + s * 30.0, y + c * 30.0), (cx + s * 33.0, y + c * 33.0), 1.0, W.a(0.8));
+                self.cv.line((cx + s * 31.0, y + c * 31.0), (cx + s * 35.0, y + c * 35.0), 1.0, W.a(0.8));
             }
         }
-        let r0 = if self.mode == Mode::TimeLapse { 27.0 } else { 32.0 };
+        let r0 = if self.mode == Mode::TimeLapse { 27.0 } else { 34.0 };
         let side = lerp(r0 * 2.0, 30.0, roll) * (1.0 - 0.09 * press.clamp(-0.4, 1.0));
         let color = if films || self.pano.is_some() { RED } else { W };
         let (side, round) = if self.pano.is_some() { (28.0, 7.0) } else { (side, lerp(side / 2.0, 8.0, roll)) };
@@ -598,31 +716,34 @@ impl App {
             self.cv.label(&self.burst.to_string(), cx, y - 58.0, 26.0, 600, W, Align::Center);
         }
         // -- beside it
-        let sx = 84.0f32.min(w * 0.21);
+        let side_x = 58.0f32.min(w * 0.145);
         if self.recording {
             // At 60 a second the camera has no time for full pictures in between.
             if !self.quick_film() {
-                self.knob(cx - sx - 24.0, y, 46.0, Act::Still);
-                self.cv.rrect(rect(cx - sx - 24.0 - 14.0, y - 14.0, 28.0, 28.0), 14.0, W);
+                self.knob(side_x, y, 48.0, Act::Still);
+                self.cv.rrect(rect(side_x - 14.0, y - 14.0, 28.0, 28.0), 14.0, W);
             }
             // Pausing makes no sense for single pictures.
             if self.mode == Mode::Video {
-                let x = cx + sx + 24.0;
-                self.knob(x, y, 46.0, Act::Pause);
+                let x = w - side_x;
+                self.knob(x, y, 48.0, Act::Pause);
                 self.sign(if self.paused { "videocam_fill" } else { "pause_fill" }, x, y, 20.0, if self.paused { RED } else { W });
             }
         } else {
-            let x = cx + sx + 24.0;
-            self.knob(x, y, 42.0, Act::Panel);
+            let x = w - side_x;
+            self.knob(x, y, 48.0, Act::Panel);
             let c = if self.panel.to > 0.0 { YELLOW } else { W };
             for i in 0..6 {
                 let (a, b) = ((i % 3) as f32 - 1.0, (i / 3) as f32 - 0.5);
-                self.cv.rrect(rect(x + a * 8.0 - 2.4, y + b * 8.0 - 2.4, 4.8, 4.8), 2.4, c);
+                self.cv.rrect(rect(x + a * 6.6 - 2.3, y + b * 6.6 - 2.3, 4.6, 4.6), 2.3, c);
             }
-            if self.mode == Mode::Portrait {
-                let x = cx - sx - 24.0;
-                self.knob(x, y, 42.0, Act::Tool(Tool::Depth));
-                self.word(&format!("ƒ{:.1}", stop(self.prefs.depth)), x, y, 12.5, 650, YELLOW);
+            if matches!(self.mode, Mode::Photo | Mode::Portrait) {
+                self.knob(side_x, y, 48.0, Act::Tool(Tool::Depth));
+                if self.mode == Mode::Portrait {
+                    self.word(&format!("ƒ{:.1}", stop(self.prefs.depth)), side_x, y, 13.5, 600, YELLOW);
+                } else {
+                    self.sign("f_cursive", side_x, y, 19.0, W);
+                }
             }
         }
         // -- picture, modes, other side
@@ -630,25 +751,24 @@ impl App {
         if away < 0.99 {
             self.cv.save();
             self.cv.fade(1.0 - away);
-            let gx = 42.0 - away * 30.0;
+            let gx = side_x - away * 40.0;
             let k = self.thumb_in.x;
-            let d = 46.0;
+            let d = 48.0;
             if let Some(t) = self.thumb.clone() {
                 let a = t.w as f32 / t.h as f32;
                 let uv = if a > 1.0 { [0.5 - 0.5 / a, 0.0, 0.5 + 0.5 / a, 1.0] } else { [0.0, 0.5 - 0.5 * a, 1.0, 0.5 + 0.5 * a] };
                 let s = d * k;
                 self.cv.image(&t, rect(gx - s / 2.0, pill_y - s / 2.0, s, s), s / 2.0, uv, W, self.spin.x);
-                self.cv.ring(gx, pill_y, s / 2.0, 1.0, 1.0, W.a(0.35));
             } else {
                 self.cv.rrect(rect(gx - d / 2.0, pill_y - d / 2.0, d, d), d / 2.0, W.a(0.14));
             }
             if self.saving > 0 {
                 let a = (self.now * 1.2).fract() as f32 * TAU;
-                self.cv.rrect(rect(gx + a.sin() * 26.0 - 2.0, pill_y - a.cos() * 26.0 - 2.0, 4.0, 4.0), 2.0, W);
+                self.cv.rrect(rect(gx + a.sin() * 27.0 - 2.0, pill_y - a.cos() * 27.0 - 2.0, 4.0, 4.0), 2.0, W);
             }
-            let fx = w - 42.0 + away * 30.0;
-            self.cv.glass(Glass { alpha: 1.0 - away, ..glass(rect(fx - 23.0, pill_y - 23.0, 46.0, 46.0).inset(-2.0 * self.held(Act::Flip)), 23.0, DARK) });
-            self.sign("arrow_2_squarepath", fx, pill_y, 24.0, W);
+            let fx = w - side_x + away * 40.0;
+            self.ground(rect(fx - 24.0, pill_y - 24.0, 48.0, 48.0).inset(-2.0 * self.held(Act::Flip)), Some((Act::Flip, fx, pill_y)));
+            self.sign("camera_flip", fx, pill_y, 28.0, W);
             self.cv.restore();
             if away < 0.5 {
                 self.hits.push((rect(gx - 28.0, pill_y - 28.0, 56.0, 56.0), Zone::Act(Act::Gallery)));
@@ -663,7 +783,7 @@ impl App {
     fn names(&mut self) -> Vec<(f32, f32)> {
         let mut x = 0.0;
         MODES.iter().map(|m| {
-            let w = self.cv.measure(mode_name(*m), 13.5, 650) + 26.0;
+            let w = self.cv.measure(mode_name(*m), 14.5, 550) + 33.0;
             x += w;
             (x - w / 2.0, w)
         }).collect()
@@ -675,14 +795,9 @@ impl App {
         let x = self.mode_x.x.clamp(0.0, last as f32);
         let (i, t) = (x as usize, x.fract());
         let mid = lerp(n[i].0, n[(i + 1).min(last)].0, t);
-        // At rest: this mode and its neighbour on the way to Video or Photo.
-        let pair = |i: usize| if i < 2 { (i, i + 1) } else if i == 2 { (2, 3) } else { (i - 1, i) };
-        let span = |i: usize| { let (a, b) = pair(i); (n[a].0 - n[a].1 / 2.0, n[b].0 + n[b].1 / 2.0) };
-        let (a, b) = (span(i), span((i + 1).min(last)));
-        let (l, r) = (lerp(a.0, b.0, t), lerp(a.1, b.1, t));
+        // At rest: as wide as fits between the picture and the button.
         let open = self.mode_open.x.clamp(0.0, 1.05);
-        let half = (w - 28.0) / 2.0;
-        (n, lerp((l + r) / 2.0, mid, open), lerp((r - l) / 2.0 + 4.0, half, open))
+        (n, mid, lerp((w - 180.0) / 2.0, (w - 28.0) / 2.0, open))
     }
     pub(crate) fn mode_at(&mut self, x: f32) -> f32 {
         let w = self.cv.w;
@@ -692,24 +807,30 @@ impl App {
     }
     fn mode_pill(&mut self, y: f32, w: f32, alpha: f32) {
         let (n, mid, half) = self.window(w);
-        let r = rect(w / 2.0 - half, y - 23.0, half * 2.0, 46.0);
+        let r = rect(w / 2.0 - half, y - 24.0, half * 2.0, 48.0);
         self.cv.save();
         self.cv.fade(alpha);
-        self.cv.glass(Glass { alpha, ..glass(r, 23.0, DARK) });
-        self.cv.clip(r, 23.0);
+        self.ground(r, None);
+        self.cv.clip(r, 24.0);
         let last = n.len() - 1;
         let x = self.mode_x.x.clamp(0.0, last as f32);
         let (i, t) = (x as usize, x.fract());
         let j = (i + 1).min(last);
         let (c, cw) = (lerp(n[i].0, n[j].0, t), lerp(n[i].1, n[j].1, t));
         let at = |p: f32| w / 2.0 + p - mid;
-        self.cv.rrect(rect(at(c) - cw / 2.0 + 1.0, y - 19.0, cw - 2.0, 38.0), 19.0, W.a(0.17));
+        self.cv.border(rect(at(c) - cw / 2.0 - 5.0, y - 20.5, cw + 10.0, 41.0), 20.5, W.a(0.075), 0.8, W.a(0.30));
         for (k, m) in MODES.iter().enumerate() {
             let near = (1.0 - (x - k as f32).abs()).clamp(0.0, 1.0);
             // Names fade towards the rounded ends.
             let p = at(n[k].0);
-            let edge = ((half - (p - w / 2.0).abs()) / 34.0).clamp(0.0, 1.0);
-            self.cv.label(mode_name(*m), p, y, 13.5, 650, W.mix(YELLOW, near).a(edge), Align::Center);
+            let edge = ((half - (p - w / 2.0).abs()) / 46.0).clamp(0.0, 1.0);
+            self.cv.label(mode_name(*m), p, y, 14.5, 550, W.mix(YELLOW, near).a(edge), Align::Center);
+        }
+        if !self.over {
+            // They sink into the ground there.
+            let c = FLAT.a(0.0);
+            self.cv.gradient(rect(r.x, r.y, 30.0, r.h), 0.0, FLAT, c, true);
+            self.cv.gradient(rect(r.right() - 30.0, r.y, 30.0, r.h), 0.0, c, FLAT, true);
         }
         self.cv.restore();
         if !self.recording {
@@ -718,61 +839,78 @@ impl App {
     }
 
     // ------------------------------------------------------------------ controls
-    fn panel_layer(&mut self, low: f32, w: f32) {
+    /// `low`: where a tool ends, just above the shutter, and where the list of all tools does.
+    fn panel_layer(&mut self, low: (f32, f32), w: f32) {
         let t = self.panel.x;
         if t < 0.004 {
             return;
         }
         let tools = self.tools();
-        let rows = tools.len().div_ceil(4) as f32;
-        let inner = match self.tool {
-            Some(Tool::Styles) => 268.0,
-            Some(Tool::Size) => 58.0 + 48.0 * (self.films().len() as f32 / 2.0).ceil().max(1.0) + 10.0,
-            Some(_) => 142.0,
-            None => 54.0 + rows * 84.0,
-        };
-        let full = 54.0 + rows * 84.0;
-        let tall = if self.tool.is_some() { lerp(full, inner, self.tool_in.t()) } else { full };
-        let r = rect(10.0, low - tall * (0.55 + 0.45 * t), w - 20.0, tall * (0.55 + 0.45 * t));
+        let rows = tools.len().div_ceil(3) as f32;
+        match self.tool {
+            Some(Tool::Styles) => self.page = 268.0,
+            Some(Tool::Size | Tool::Format) => {
+                let n = if self.tool == Some(Tool::Size) { self.films().len() } else { self.lens_now().map_or(1, |l| l.photos.len() + l.raw as usize) };
+                self.page = 58.0 + 48.0 * (n as f32 / 2.0).ceil().max(1.0) + 10.0;
+            }
+            Some(_) => self.page = 142.0,
+            None => {}
+        }
+        // Four rows fill what a tall screen has below the row of icons.
+        let step_y = ((low.1 - 140.0 - 177.0) / 3.0).min(132.0);
+        let full = 177.0 + (rows - 1.0) * step_y;
+        let k = self.tool_in.x.clamp(0.0, 1.0);
+        let tall = lerp(full, self.page, k) * (0.55 + 0.45 * t);
+        let r = rect(8.0, lerp(low.1, low.0, k) - tall, w - 16.0, tall);
+        let radius = lerp(55.0, 36.0, k);
         let a = (t * 1.6).clamp(0.0, 1.0);
         self.cv.save();
         self.cv.backdrop();
-        self.cv.glass(Glass { alpha: a, blur: 4.4, bezel: 17.0, refract: 20.0, ..glass(r, 34.0, Color([0.09, 0.09, 0.10, 0.62])) });
+        self.cv.glass(Glass { alpha: a, blur: 3.4, bezel: 17.0, refract: 24.0, ..glass(r, radius, Color([0.155, 0.155, 0.16, 0.66])) });
         self.cv.fade(a);
-        self.cv.clip(r, 34.0);
+        self.cv.clip(r, radius);
         // Touches on the glass itself do nothing.
         self.hits.push((r, Zone::Act(Act::Nothing)));
-        let ty = r.y + 27.0;
+        self.cv.rrect(rect(r.cx() - 19.0, r.y + 10.0, 38.0, 4.0), 2.0, W.a(0.42));
+        let ty = r.y + 32.0;
         match self.tool {
             None => {
                 let ed = self.editing;
-                self.text_button(if ed { tr("Done", "Selesai") } else { tr("Edit", "Edit") }, r.x + 20.0, ty, Act::PanelEdit, Align::Left);
+                self.cv.fade(1.0 - k);
+                self.text_button(if ed { tr("Done", "Selesai") } else { tr("Edit", "Edit") }, r.x + 26.0, ty, Act::PanelEdit, Align::Left);
                 if ed {
-                    self.text_button(tr("Reset", "Atur Ulang"), r.right() - 20.0, ty, Act::PanelReset, Align::Right);
-                    self.cv.label(tr("Choose what stays on screen", "Pilih yang tampil di layar"), r.cx(), ty, 12.5, 500, W.a(0.65), Align::Center);
+                    self.text_button(tr("Reset", "Atur Ulang"), r.right() - 26.0, ty, Act::PanelReset, Align::Right);
+                    self.cv.label(tr("Choose what stays on screen", "Pilih yang tampil di layar"), r.cx(), ty + 1.0, 12.0, 500, W.a(0.65), Align::Center);
+                } else {
+                    let act = Act::Settings(true);
+                    let x = r.right() - 36.0;
+                    self.cv.icon("gear", x, ty, 20.0, W.a(0.75 - 0.35 * self.held(act)));
+                    self.hits.push((rect(x - 24.0, ty - 22.0, 48.0, 44.0), Zone::Act(act)));
                 }
-                let step = (r.w - 24.0) / 4.0;
+                let step = 115.4 * w / 402.0;
                 let pins = if self.mode.films() { self.prefs.film_pins.clone() } else { self.prefs.pins.clone() };
                 for (i, t) in tools.into_iter().enumerate() {
-                    let (x, y) = (r.x + 12.0 + step * ((i % 4) as f32 + 0.5), r.y + 78.0 + (i / 4) as f32 * 84.0);
-                    let on = if ed { pins.contains(&t) } else { self.lit(t) };
-                    let h = self.held(Act::Tool(t));
-                    let d = 54.0 + h * 4.0;
-                    self.cv.rrect(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, if on { W.a(0.94) } else { W.a(0.13 + 0.12 * h) });
-                    self.draw_tool(t, x, y, 24.0, if on { K } else { W });
-                    self.cv.label(tool_name(t), x, y + 39.0, 11.5, 550, W.a(0.85), Align::Center);
+                    let (x, y) = (r.cx() + step * ((i % 3) as f32 - 1.0), r.y + 84.0 + (i / 3) as f32 * step_y);
+                    let act = Act::Tool(t);
+                    let h = self.held(act);
+                    let d = 68.0 + h * 4.0;
+                    self.cv.rrect(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, K.mix(W, 0.16 * h).a(0.44));
+                    self.draw_tool(t, x, y, 27.0, if self.lit(t) && t != Tool::Night { YELLOW } else { W });
+                    self.cv.label(&spaced(tool_name(t)), x, y + 51.0, 13.5, 420, W.a(0.88), Align::Center);
                     if ed {
-                        let (bx, by) = (x + 20.0, y - 20.0);
-                        self.cv.rrect(rect(bx - 9.0, by - 9.0, 18.0, 18.0), 9.0, if on { RED } else { Color::hex(0x34C759) });
-                        self.cv.icon(if on { "minus" } else { "plus" }, bx, by, 11.0, W);
+                        let on = pins.contains(&t);
+                        let (bx, by) = (x + 25.0, y - 25.0);
+                        self.cv.rrect(rect(bx - 10.0, by - 10.0, 20.0, 20.0), 10.0, if on { RED } else { Color::hex(0x34C759) });
+                        self.cv.icon(if on { "minus" } else { "plus" }, bx, by, 12.0, W);
                     }
-                    self.hits.push((rect(x - step / 2.0, y - 34.0, step, 82.0), Zone::Act(Act::Tool(t))));
+                    self.hits.push((rect(x - step / 2.0, y - 40.0, step, 104.0), Zone::Act(act)));
                 }
             }
             Some(t) => {
+                self.cv.fade(k);
                 self.cv.icon("chevron_left", r.x + 25.0, ty, 18.0, W);
                 self.hits.push((rect(r.x, r.y, 64.0, 52.0), Zone::Act(Act::PanelBack)));
-                self.cv.label(tool_name(t), r.cx(), ty, 16.0, 650, W, Align::Center);
+                self.cv.label(tool_name(t), r.cx(), ty, 14.0, 550, W, Align::Center);
                 self.tool_page(t, r);
             }
         }
@@ -825,6 +963,16 @@ impl App {
                 let (all, now) = (self.films(), self.film());
                 let i = all.iter().position(|f| *f == now).unwrap_or(0);
                 self.choices(t, r, &all.iter().map(|f| format!("{} · {} fps", f.name(), f.fps)).collect::<Vec<_>>(), i, 2);
+            }
+            Tool::Format => {
+                let l = self.lens_now();
+                let (n, raw) = l.map_or((0, false), |l| (l.photos.len(), l.raw));
+                let mut all: Vec<String> = (0..n).map(|i| format!("JPEG · {} MP", self.pixels(i))).collect();
+                if raw {
+                    all.push("RAW".into());
+                }
+                let now = if self.prefs.raw && raw { n } else { self.prefs.photo.min(n.saturating_sub(1)) };
+                self.choices(t, r, &all, now, 2);
             }
             Tool::Exposure => {
                 let v = self.ev;
@@ -955,6 +1103,7 @@ impl App {
             sw(tr("Level", "Penanda Datar"), p.level),
             sw(tr("Mirror Front Camera", "Cerminkan Kamera Depan"), p.mirror),
             head(tr("OTHER", "LAINNYA")),
+            sw(tr("Classic Mode (iOS 6 Shutter)", "Mode Klasik (Rana iOS 6)"), p.classic),
             sw(tr("Scan QR Codes", "Pindai Kode QR"), p.codes),
             sw(tr("Camera Sounds", "Suara Kamera"), p.sound),
             sw(tr("Keep Last Mode", "Pertahankan Mode Terakhir"), p.keep),
@@ -973,9 +1122,10 @@ impl App {
             7 => p.grid = !p.grid,
             8 => p.level = !p.level,
             9 => p.mirror = !p.mirror,
-            11 => p.codes = !p.codes,
-            12 => p.sound = !p.sound,
-            13 => p.keep = !p.keep,
+            11 => p.classic = !p.classic,
+            12 => p.codes = !p.codes,
+            13 => p.sound = !p.sound,
+            14 => p.keep = !p.keep,
             _ => {}
         }
     }

@@ -109,6 +109,14 @@ impl Phone {
             Ok(())
         });
     }
+    /// "Remove animations" in Android's settings sets this scale to 0.
+    pub fn calm(&self) -> bool {
+        self.env.jvm.with(|e, act| {
+            let r = resolver(e, act)?;
+            let name = str(e, "animator_duration_scale")?;
+            Ok(e.call_static_method("android/provider/Settings$Global", "getFloat", "(Landroid/content/ContentResolver;Ljava/lang/String;F)F", &[(&r).into(), (&name).into(), JValue::Float(1.0)])?.f()? == 0.0)
+        }).unwrap_or(false)
+    }
     pub fn sound(&self, which: u8) {
         // Android's own: 0 shutter, 1 focus, 2 film starts, 3 film ends.
         let n = [0, 2, 3, 1][which.min(3) as usize];

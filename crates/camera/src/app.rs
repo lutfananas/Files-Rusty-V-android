@@ -2,6 +2,7 @@
 use crate::eyes::{Eyes, Keep};
 use crate::feed::Feed;
 use crate::flow::{self, Motion, Still};
+use crate::iris::Iris;
 use crate::lens::{self, Zoom};
 use crate::rig::*;
 use crate::still::{Cut, Pano};
@@ -32,6 +33,7 @@ pub enum Tool {
     Steady,
     Depth,
     Settings,
+    Classic,
 }
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,6 +63,23 @@ pub struct Prefs {
     pub amount: f32,
     pub pins: Vec<Tool>,
     pub film_pins: Vec<Tool>,
+    /// The shutter closes over the picture with blades, as it did in iOS 6.
+    pub classic: bool,
+    /// Which arrangement of the screen the pins were chosen for; 0 before there were several.
+    #[serde(default)]
+    pub layout: u8,
+}
+const LAYOUT: u8 = 1;
+impl Prefs {
+    /// Settings kept by an earlier version, brought up to this one.
+    fn read(d: &[u8]) -> Option<Self> {
+        let mut p: Prefs = serde_json::from_slice(d).ok()?;
+        if p.layout < LAYOUT {
+            let new = Prefs::default();
+            (p.pins, p.film_pins, p.layout) = (new.pins, new.film_pins, new.layout);
+        }
+        Some(p)
+    }
 }
 impl Default for Prefs {
     fn default() -> Self {
@@ -87,8 +106,10 @@ impl Default for Prefs {
             tone: 0.0,
             color: 0.0,
             amount: 1.0,
-            pins: vec![Tool::Flash, Tool::Live],
-            film_pins: vec![Tool::Flash, Tool::Size],
+            pins: vec![Tool::Format, Tool::Flash, Tool::Live, Tool::Night],
+            film_pins: vec![Tool::Size, Tool::Flash],
+            classic: false,
+            layout: LAYOUT,
         }
     }
 }
@@ -136,6 +157,8 @@ pub(crate) enum Hand {
     /// The stop under the finger, and whether the wheel is out.
     Zoom { stop: Option<f32>, open: bool },
     Shutter { film: bool, burst: bool, locked: bool },
+    /// The shutter of the classic mode did its work at the touch.
+    Done,
     Modes { base: f32, moved: bool },
     Slide(Slider, f32),
     View { kind: View },
@@ -226,6 +249,15 @@ pub struct App {
     pub(crate) press: Spring,
     pub(crate) rolling: Spring,
     pub(crate) blink: Spring,
+    pub(crate) iris: Iris,
+    /// Pictures of the classic mode whose sensor time was not reported yet: they had their sound.
+    quiet: u32,
+    /// The owner of the phone asked for less motion.
+    calm: bool,
+    /// The picture reaches beneath the controls, which then are of glass.
+    pub(crate) over: bool,
+    /// Height of the tool page that is or was open.
+    pub(crate) page: f32,
     pub(crate) spin: Spring,
     pub(crate) tilt: Spring,
     pub(crate) thumb_in: Spring,
@@ -282,7 +314,7 @@ pub(crate) fn mode_name(m: Mode) -> &'static str {
 impl App {
     pub fn new(gpu: Renderer, rig: Box<dyn Rig>, fonts: &[&str]) -> Self {
         let store = rig.store();
-        let prefs: Prefs = store.load("prefs").and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let prefs: Prefs = store.load("prefs").and_then(|d| Prefs::read(&d)).unwrap_or_default();
         let mode = if prefs.keep { prefs.mode } else { Mode::Photo };
         let s = Spring::new;
         let last = crate::work::last(&*store);
@@ -328,7 +360,7 @@ impl App {
             mode_until: 0.0,
             panel: s(0.0, 0.4, 0.86),
             tool: None,
-            tool_in: s(0.0, 0.34, 0.92),
+            tool_in: s(0.0, 0.36, 0.95),
             editing: false,
             sheet: s(0.0, 0.45, 1.0),
             sheet_y: 0.0,
@@ -338,6 +370,11 @@ impl App {
             press: s(0.0, 0.26, 0.72),
             rolling: s(0.0, 0.36, 0.82),
             blink: s(0.0, 0.16, 1.0),
+            iris: Iris::default(),
+            quiet: 0,
+            calm: false,
+            over: false,
+            page: 0.0,
             spin: s(0.0, 0.42, 0.85),
             tilt: s(0.0, 0.12, 1.0),
             thumb_in: s(1.0, 0.4, 0.62),
@@ -403,9 +440,12 @@ impl App {
     pub fn active(&mut self, on: bool) {
         self.on = on;
         if on {
+            self.calm = self.rig.calm();
             self.veil.snap(1.0);
             self.veil_since = self.now;
         } else {
+            self.iris.stop();
+            (self.press.to, self.pressed, self.quiet) = (0.0, None, 0);
             if self.recording {
                 self.rig.send(Cmd::Record(false));
             }
@@ -494,6 +534,12 @@ impl App {
         self.now = time;
         self.events();
         self.hold();
+        if self.iris.step(time, dt as f64) {
+            self.take(true);
+        }
+        if self.classic() {
+            self.iris.ready(&self.gpu.dev, self.view, scale);
+        }
         let was = self.zoom.now();
         // The mode and the film decide how wide it goes.
         let stops = lens::stops(&self.lenses, self.front, self.quick_film());
@@ -527,7 +573,7 @@ impl App {
             self.behind = (need, if need > 0.0 && dt > 0.0 { (need - from) / dt } else { 0.0 });
         }
         self.gravity();
-        let mut busy = moving | self.path.moving() | (self.behind.0 > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some();
+        let mut busy = moving | self.path.moving() | (self.behind.0 > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some() | self.iris.busy();
         for s in [&mut self.fade, &mut self.veil, &mut self.view_y, &mut self.view_h, &mut self.wheel, &mut self.mode_x, &mut self.mode_open, &mut self.panel, &mut self.tool_in, &mut self.sheet, &mut self.press, &mut self.rolling, &mut self.blink, &mut self.spin, &mut self.tilt, &mut self.thumb_in] {
             busy |= s.step(dt);
         }
@@ -561,6 +607,7 @@ impl App {
     fn events(&mut self) {
         for e in self.rig.events() {
             match e {
+                Event::Exposed if self.quiet > 0 => self.quiet -= 1,
                 Event::Exposed => {
                     self.blink.to = 1.0;
                     if self.prefs.sound && !self.recording {
@@ -608,6 +655,8 @@ impl App {
                 }
                 Event::Trouble(t) => {
                     log::warn!("trouble: {t}");
+                    self.iris.stop();
+                    self.quiet = 0;
                     self.say(t);
                     (self.busy, self.waiting, self.asked, self.recording) = (None, 0, false, false);
                     self.rolling.to = 0.0;
@@ -758,6 +807,7 @@ impl App {
         if self.recording || m == self.mode {
             return;
         }
+        self.leave_iris();
         let i = MODES.iter().position(|x| *x == m).unwrap_or(3);
         self.mode_x.to = i as f32;
         self.mode = m;
@@ -817,14 +867,41 @@ impl App {
         self.snap();
     }
     fn snap(&mut self) {
-        if self.waiting > 2 || self.busy.is_some() {
+        if self.waiting > 2 || self.busy.is_some() || self.iris.busy() {
             return;
+        }
+        self.rig.haptic(Haptic::Tap);
+        if self.classic() {
+            // The blades start now, the picture is taken once they are shut.
+            self.iris.start(self.calm);
+        } else {
+            self.take(false);
+        }
+    }
+    /// Blades instead of a blink: only for photos.
+    pub(crate) fn classic(&self) -> bool {
+        self.prefs.classic && self.mode == Mode::Photo
+    }
+    /// Nothing of the shutter is left when the mode or the side changes, but the picture that was
+    /// asked for is taken.
+    fn leave_iris(&mut self) {
+        if self.iris.owes() {
+            self.take(true);
+        }
+        self.iris.stop();
+    }
+    /// `shut`: behind closed blades, which make their own sound.
+    fn take(&mut self, shut: bool) {
+        if shut {
+            self.quiet += 1;
+            if self.prefs.sound {
+                self.rig.sound(0);
+            }
         }
         let n = self.night();
         if n > 0 {
             self.busy = Some((self.now, n as f32 * self.rig.light().seconds.max(0.066) + 0.5));
         }
-        self.rig.haptic(Haptic::Tap);
         self.fire(n.max(1));
         self.picture_in();
     }
@@ -935,7 +1012,13 @@ impl App {
                     Zone::Shutter => {
                         self.press.to = 1.0;
                         self.burst = 0;
-                        Hand::Shutter { film: false, burst: false, locked: false }
+                        if self.classic() {
+                            // At the touch itself, not when the finger leaves.
+                            self.shoot();
+                            Hand::Done
+                        } else {
+                            Hand::Shutter { film: false, burst: false, locked: false }
+                        }
                     }
                     Zone::Modes => Hand::Modes { base: self.mode_x.x, moved: false },
                     Zone::Slide(s) => {
@@ -1051,7 +1134,12 @@ impl App {
                 }
                 _ => {}
             },
-            Hand::Act(..) => {}
+            Hand::Act(..) if self.panel.to > 0.0 && dy > 46.0 && dy > dx.abs() * 1.3 => {
+                a.hand = Hand::Done;
+                self.pressed = None;
+                self.open_panel(false);
+            }
+            Hand::Act(..) | Hand::Done => {}
         }
     }
     fn lift(&mut self, a: Touch, up: bool, t: f64) {
@@ -1116,6 +1204,9 @@ impl App {
     }
     pub(crate) fn open_panel(&mut self, on: bool) {
         self.panel.to = on as u8 as f32;
+        if on && self.tool.is_none() && self.panel.x < 0.05 {
+            self.tool_in.snap(0.0);
+        }
         if !on {
             self.tool = None;
             self.editing = false;
@@ -1172,6 +1263,7 @@ impl App {
                 if self.recording || lens::side(&self.lenses, !self.front).next().is_none() {
                     return;
                 }
+                self.leave_iris();
                 self.front = !self.front;
                 self.veil.snap(self.veil.x.max(0.6));
                 self.veil_on();
@@ -1187,6 +1279,7 @@ impl App {
             }
             Act::PanelBack => {
                 self.tool = None;
+                self.tool_in.to = 0.0;
                 self.keep();
             }
             Act::PanelEdit => self.editing = !self.editing,
@@ -1258,19 +1351,29 @@ impl App {
             Tool::Level => p.level = !p.level,
             Tool::Steady => p.steady = !p.steady,
             Tool::Night => p.night = !p.night,
-            Tool::Format => p.raw = !p.raw,
+            Tool::Classic => p.classic = !p.classic,
+            // Depth is what the portrait mode is for.
+            Tool::Depth if self.mode != Mode::Portrait => {
+                self.open_panel(false);
+                return self.set_mode(Mode::Portrait);
+            }
             Tool::Flash if self.mode.films() => self.torch = !self.torch,
             Tool::Settings => return self.act(Act::Settings(true)),
             // From the top bar the panel opens right at the tool.
             _ => {
+                if self.panel.x < 0.05 {
+                    self.tool_in.snap(1.0);
+                }
                 self.panel.to = 1.0;
                 self.tool = Some(t);
-                self.tool_in.snap(0.0);
                 self.tool_in.to = 1.0;
             }
         }
         if t == Tool::Live {
             self.say(if self.prefs.live { tr("Live On", "Live Aktif") } else { tr("Live Off", "Live Nonaktif") });
+        }
+        if t == Tool::Classic {
+            self.say(if self.prefs.classic { tr("Classic Mode On", "Mode Klasik Aktif") } else { tr("Classic Mode Off", "Mode Klasik Nonaktif") });
         }
         self.keep();
     }
@@ -1279,6 +1382,14 @@ impl App {
             Tool::Flash => self.prefs.flash = [Flash::Auto, Flash::On, Flash::Off][i.min(2)],
             Tool::Timer => self.prefs.timer = [0, 3, 5, 10][i.min(3)],
             Tool::Aspect => self.prefs.aspect = i as u8,
+            Tool::Format => {
+                // The sizes, and after them raw.
+                let n = self.lens_now().map_or(0, |l| l.photos.len());
+                self.prefs.raw = i >= n;
+                if i < n {
+                    self.prefs.photo = i;
+                }
+            }
             Tool::Size => {
                 if let Some(f) = self.films().get(i).copied() {
                     if self.mode == Mode::SloMo { self.prefs.slow = f } else { self.prefs.film = f }
@@ -1326,5 +1437,19 @@ impl App {
     }
     pub fn moving(&self) -> bool {
         self.zoom.moving()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn settings_of_an_earlier_version_get_the_new_arrangement() {
+        let old = br#"{"flash":"Off","pins":["Flash","Live"],"grid":true}"#;
+        let p = Prefs::read(old).unwrap();
+        assert_eq!((p.pins.clone(), p.layout, p.classic, p.grid, p.flash), (Prefs::default().pins, LAYOUT, false, true, Flash::Off));
+        // What the owner chooses from then on stays.
+        let mine = Prefs { pins: vec![Tool::Grid], classic: true, ..p };
+        assert_eq!(Prefs::read(&serde_json::to_vec(&mine).unwrap()), Some(mine));
     }
 }

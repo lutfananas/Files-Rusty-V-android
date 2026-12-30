@@ -183,6 +183,10 @@ pub trait Rig {
     fn haptic(&self, h: Haptic);
     /// 0 shutter, 1 film starts, 2 film ends, 3 timer.
     fn sound(&self, _which: u8) {}
+    /// Whether the system is set to show less motion.
+    fn calm(&self) -> bool {
+        false
+    }
     fn store(&self) -> Arc<dyn Store>;
     /// Opens a picture in the gallery; without one, the gallery itself.
     fn open(&self, uri: Option<&str>);

@@ -95,6 +95,8 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
 | Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the name of the app the driver is told it works for, the maker's number for filming, without steadying), each on a freshly opened camera and measured for less than a second, and the first that really gives 60 is remembered for each size. Why the name: Xiaomi's driver has a list of apps whose frame rate it lets choose the sensor's mode (`misensormodesettings.json`), and its own setting for that, `com.xiaomi.sessionparams.clientName`, is open to every app. On the phone it was made for this gives 60, in 4K and in HD. A recording waits until the session has proven itself. If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
+| Tools | A row of plain icons above the picture, and a glass sheet with all of them, three in a row; "Edit" chooses what stays in the row, the gear opens the settings. On black the controls are flat, glass is only drawn over the picture |
+| Classic mode | In the sheet and in the settings: the shutter of iOS 6 with eight blades, see below |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
 
 How the preview gets to 120: the camera's thread measures how the view moved from picture to picture
@@ -117,6 +119,14 @@ performance service. If one refresh in twenty is still missed, the app asks for 
 least clock (`uclampset`; Android refuses this to plain apps), and on MediaTek the graphics chip one as well, given
 back when the app leaves the foreground.
 `adb logcat -s LuminaCamera` tells every ten seconds where the time went.
+
+In the classic mode (`crates/camera/src/iris.rs`) a touch on the shutter closes eight curved blades over the
+picture: 150 ms to close with a turn of 38 degrees, 45 ms shut, 220 ms to open. The first frame after the touch
+moves already. The picture is taken and the shutter heard in the frame nearest to 150 ms; finishing and saving
+happen on another thread. A blade is painted once, as soon as the mode is on, and from then on only moved and
+turned by the graphics chip. Eight blades that each lie on the one before have no order in which they can be painted at
+once, so every quarter of the view has its own. Holding the shutter to film and sliding it for a burst are off in this mode, as
+the picture is taken at the touch. With "Remove animations" set in Android there is a short dark blink instead.
 
 Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/camera/src/hold.rs`
 watches for that and asks the window for its rate anew each time, as a wish that was there before counts for

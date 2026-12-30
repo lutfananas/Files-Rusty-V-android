@@ -301,6 +301,8 @@ enum Cmd {
     Photo(usize),
     /// One quad and what it may cover, in pixels.
     Plain(u32, Arc<Tex>, [f32; 4]),
+    /// The same for quads whose picture has see-through parts.
+    Sprites(std::ops::Range<u32>, Arc<Tex>, [f32; 4]),
     Backdrop,
 }
 
@@ -528,6 +530,31 @@ impl Canvas {
             self.quads.push(q);
         }
     }
+    /// A picture with see-through parts, its colours already multiplied by its opacity. Cheap like
+    /// [`Canvas::picture`], and like there the clip has no round corners.
+    pub fn sprite(&mut self, tex: &Arc<Tex>, r: Rect, rot: f32, alpha: f32) {
+        let mut q = self.base(r, 0.0, 5.0, Color([1.0; 4]));
+        q.extra[0] = rot;
+        q.extra[2] *= alpha;
+        if q.extra[2] <= 0.002 || q.clip[2] <= 0.0 || q.clip[3] <= 0.0 {
+            return;
+        }
+        // How far it reaches once it is turned.
+        let (s, c) = (rot.sin().abs(), rot.cos().abs());
+        let half = [(q.rect[2] * c + q.rect[3] * s) / 2.0, (q.rect[2] * s + q.rect[3] * c) / 2.0];
+        for k in 0..2 {
+            let mid = q.rect[k] + q.rect[k + 2] / 2.0;
+            if mid + half[k] < q.clip[k] || mid - half[k] > q.clip[k] + q.clip[k + 2] {
+                return;
+            }
+        }
+        let n = self.quads.len() as u32;
+        self.quads.push(q);
+        match self.cmds.last_mut() {
+            Some(Cmd::Sprites(range, t, clip)) if Arc::ptr_eq(t, tex) && *clip == q.clip => range.end = n + 1,
+            _ => self.cmds.push(Cmd::Sprites(n..n + 1, tex.clone(), q.clip)),
+        }
+    }
     /// Rounds the corners of what was drawn in `r`, by painting what lies outside of them.
     pub fn corners(&mut self, r: Rect, radius: f32, c: Color) {
         let out = rect(r.x - radius, r.y - radius, r.w + 2.0 * radius, r.h + 2.0 * radius);
@@ -749,6 +776,7 @@ const MIPS: u32 = 6;
 struct Set {
     quad: wgpu::RenderPipeline,
     plain: wgpu::RenderPipeline,
+    sprite: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     photo: wgpu::RenderPipeline,
@@ -758,6 +786,7 @@ impl Set {
         let d = &dev.device;
         Set {
             plain: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "plain_fs", format, blend: false, vec4s: 7, strip: true }),
+            sprite: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "sprite_fs", format, blend: true, vec4s: 7, strip: true }),
             quad: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "quad_fs", format, blend: true, vec4s: 7, strip: true }),
             glass: pipeline(d, PipeDesc { layouts: &[Some(main)], shader: ui, vs: "glass_vs", fs: "glass_fs", format, blend: true, vec4s: 6, strip: true }),
             down: pipeline(d, PipeDesc { layouts: &[Some(src)], shader: blur, vs: "blit_vs", fs: "down_fs", format, blend: false, vec4s: 0, strip: false }),
@@ -1224,14 +1253,19 @@ impl Renderer {
                             p.draw(0..4, 0..1);
                         }
                     }
-                    Cmd::Plain(n, tex, clip) => {
+                    Cmd::Plain(_, tex, clip) | Cmd::Sprites(_, tex, clip) => {
                         if let Some(s) = within(*clip) {
+                            let (range, pipe) = match c {
+                                Cmd::Sprites(r, ..) => (r.clone(), &set.sprite),
+                                Cmd::Plain(n, ..) => (*n..*n + 1, &set.plain),
+                                _ => continue,
+                            };
                             p.set_scissor_rect(s.0, s.1, s.2, s.3);
-                            p.set_pipeline(&set.plain);
+                            p.set_pipeline(pipe);
                             p.set_bind_group(0, main, &[]);
                             p.set_bind_group(1, &tex.bind, &[]);
                             p.set_vertex_buffer(0, self.quad_buf.slice(..));
-                            p.draw(0..4, *n..*n + 1);
+                            p.draw(0..4, range);
                             p.set_scissor_rect(full.0, full.1, full.2, full.3);
                         }
                     }

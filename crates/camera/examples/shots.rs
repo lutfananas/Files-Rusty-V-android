@@ -43,6 +43,9 @@ struct World {
     /// How many pictures too early the zoom is said.
     early: usize,
     watch: camera::flow::Watch,
+    /// When pictures were asked for and the shutter was heard.
+    heard: Vec<(char, i64)>,
+    calm: bool,
     /// Refreshes of the screen for one picture of the camera.
     every: u32,
     /// Nanoseconds between two of these refreshes, and since the start.
@@ -77,6 +80,8 @@ impl Rig for Fake {
         let mut s = self.0.borrow_mut();
         match c {
             Cmd::Shoot(n) => {
+                let t = s.time;
+                s.heard.push(('p', t));
                 s.events.push(Event::Exposed);
                 let i = see(&s, s.want.as_ref().unwrap().zoom, 0.75, 1024);
                 let j = lumina::meta::jpeg(&i, 92, None).unwrap();
@@ -130,6 +135,16 @@ impl Rig for Fake {
         self.0.borrow().gravity
     }
     fn haptic(&self, _: Haptic) {}
+    fn sound(&self, which: u8) {
+        if which == 0 {
+            let mut s = self.0.borrow_mut();
+            let t = s.time;
+            s.heard.push(('s', t));
+        }
+    }
+    fn calm(&self) -> bool {
+        self.0.borrow().calm
+    }
     fn store(&self) -> Arc<dyn Store> {
         self.0.borrow().store.clone()
     }
@@ -223,6 +238,8 @@ fn main() {
         least: 99.0,
         early: 0,
         watch: Default::default(),
+        heard: vec![],
+        calm: false,
         every: 2,
         tick: 16_666_667,
         time: 0,
@@ -283,17 +300,27 @@ fn main() {
         p.app.gpu.lean = true;
         let t = p.app.gpu.dev.texture(1268, 2756, wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let v = t.create_view(&Default::default());
-        let mut all: Vec<f64> = (0..40)
+        for (name, shut) in [("", false), (" under closed blades", true)] {
+            if shut {
+                p.app.act_for_tests(Act::Tool(Tool::Classic));
+                p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, None);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, None);
+                p.app.shoot();
+                (0..18).for_each(|_| { p.t += 1.0 / 120.0; p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, None); });
+            }
+            let mut all: Vec<f64> = (0..if shut { 5 } else { 40 })
             .map(|_| {
-                p.t += 1.0 / 120.0;
+                p.t += if shut { 0.001 } else { 1.0 / 120.0 };
                 p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, Some((&v, t.format())));
                 let from = std::time::Instant::now();
                 p.app.gpu.dev.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 from.elapsed().as_secs_f64() * 1e3
             })
             .collect();
-        all.sort_by(f64::total_cmp);
-        println!("graphics for a frame: {:.1} ms", all[all.len() / 2]);
+            all.sort_by(f64::total_cmp);
+            println!("graphics for a frame{name}: {:.1} ms", all[all.len() / 2]);
+        }
         (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
     }
     if go("zoom") {
@@ -337,24 +364,24 @@ fn main() {
     if go("photo") {
         p.shot("photo");
         // The wheel comes out of the lens button and turns with the finger.
-        p.drag((201.0, 594.0), (150.0, 594.0), 0.25);
+        p.drag((201.0, 628.0), (150.0, 628.0), 0.25);
         p.shot("wheel");
-        p.at(Phase::Move, 262.0, 594.0);
+        p.at(Phase::Move, 262.0, 628.0);
         p.run(0.1);
         p.shot("wheel_wide");
         p.run(0.5);
         p.shot("wheel_wide2");
-        p.at(Phase::Up, 262.0, 594.0);
+        p.at(Phase::Up, 262.0, 628.0);
         p.run(1.6);
-        p.tap(245.0, 594.0);
+        p.tap(240.0, 628.0);
         p.shot("two");
     }
     if go("panel") {
-        p.tap(309.0, 736.0);
+        p.tap(344.0, 720.0);
         p.shot("panel");
-        p.tap(44.0, 407.0);
+        p.tap(44.0, 325.0);
         p.shot("panel_edit");
-        p.tap(44.0, 407.0);
+        p.tap(44.0, 325.0);
         p.app.act_for_tests(Act::Tool(Tool::Size));
         p.run(0.5);
         p.shot("panel_b");
@@ -374,6 +401,63 @@ fn main() {
         p.app.act_for_tests(Act::Look(0));
         p.run(0.5);
     }
+    if go("classic") {
+        // The blades of the classic mode, frame by frame at 120 a second.
+        (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (4, 8_333_333);
+        p.app.act_for_tests(Act::Tool(Tool::Classic));
+        for _ in 0..40 {
+            p.run(0.1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for (name, calm) in [("iris", false), ("calm", true)] {
+            p.world.borrow_mut().calm = calm;
+            p.app.active(true);
+            p.run(1.0);
+            p.world.borrow_mut().heard.clear();
+            let from = p.world.borrow().time;
+            p.at(Phase::Down, 201.0, 720.0);
+            for i in 1..=60 {
+                p.t += 1.0 / 120.0;
+                if i == 10 {
+                    p.at(Phase::Up, 201.0, 720.0);
+                }
+                // Hammering at it changes nothing while it runs.
+                if [14, 30, 46].contains(&i) && !calm {
+                    p.at(Phase::Down, 201.0, 720.0);
+                    p.at(Phase::Up, 201.0, 720.0);
+                }
+                let look = [1, 6, 10, 13, 15, 16, 20, 24, 26, 28, 31, 36, 42, 49].contains(&i) && (!calm || [6, 10].contains(&i));
+                let k = if look { S } else { 1.0 };
+                p.app.frame((402.0 * k) as u32, (874.0 * k) as u32, k, p.t, 44.0, 24.0, None);
+                if look {
+                    std::fs::write(format!("{}/{name}_{i:02}.png", p.out), lumina::meta::png(&p.app.gpu.screenshot().unwrap()).unwrap()).unwrap();
+                }
+            }
+            let heard: Vec<_> = p.world.borrow().heard.iter().map(|h| (h.0, (h.1 - from) / 1_000_000)).collect();
+            println!("{name}: picture (p) and sound (s) after ms {heard:?}");
+            assert_eq!(heard.len(), 2, "one picture and one sound for one press");
+        }
+        // Gone to the background midway: no picture, blades away.
+        p.world.borrow_mut().calm = false;
+        p.app.active(true);
+        p.run(0.5);
+        p.world.borrow_mut().heard.clear();
+        p.at(Phase::Down, 201.0, 720.0);
+        p.run(0.08);
+        p.app.active(false);
+        p.app.active(true);
+        p.run(1.0);
+        assert!(p.world.borrow().heard.is_empty());
+        // Other modes do without.
+        p.app.set_mode(Mode::Portrait);
+        p.run(1.0);
+        p.tap(201.0, 720.0);
+        assert_eq!(p.world.borrow().heard.len(), 2);
+        p.app.set_mode(Mode::Photo);
+        p.app.act_for_tests(Act::Tool(Tool::Classic));
+        p.run(4.0);
+        (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
+    }
     if go("focus") {
         p.app.prefs.grid = true;
         p.world.borrow_mut().gravity = [0.6, 9.7, 0.0];
@@ -387,25 +471,25 @@ fn main() {
         p.run(0.8);
     }
     if go("modes") {
-        p.drag((201.0, 810.0), (240.0, 810.0), 0.2);
+        p.drag((201.0, 816.0), (240.0, 816.0), 0.2);
         p.shot("modes");
-        p.at(Phase::Up, 240.0, 810.0);
+        p.at(Phase::Up, 240.0, 816.0);
         p.run(1.6);
         p.shot("video");
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.run(2.0);
         p.shot("filming");
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.app.set_mode(Mode::Pano);
         p.run(1.2);
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         for _ in 0..90 {
             p.world.borrow_mut().pan += 5.0;
             p.run(1.0 / 60.0);
             std::thread::sleep(std::time::Duration::from_millis(12));
         }
         p.shot("pano");
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.world.borrow_mut().pan = 0.0;
         p.app.set_mode(Mode::Portrait);
         p.run(1.0);
@@ -417,20 +501,20 @@ fn main() {
     }
     if go("save") {
         // Plain, square with a style, night, live.
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.app.prefs.aspect = 2;
         p.app.prefs.look = "kyoto".into();
         p.run(0.5);
         p.shot("square");
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.app.prefs.aspect = 0;
         p.app.prefs.look = String::new();
         p.app.prefs.live = true;
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.world.borrow_mut().light = Light { iso: 3200.0, seconds: 0.05, focused: true };
         p.run(0.4);
         p.shot("night");
-        p.tap(201.0, 736.0);
+        p.tap(201.0, 720.0);
         p.app.act_for_tests(Act::Settings(true));
         p.run(0.8);
         p.shot("settings");
