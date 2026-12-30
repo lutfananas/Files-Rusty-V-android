@@ -2,7 +2,7 @@
 use crate::jvm::{Env, Jvm, Obj, call, new, obj, service, sobj, str, strings, text};
 use crate::video::Clip;
 use android_activity::{AndroidApp, AndroidAppWaker, WindowManagerFlags};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use jni::objects::{GlobalRef, JObject, JValue};
 use lumina::gfx::Image;
 use lumina::platform::{Access, Haptic, Media, Platform, Video};
@@ -28,7 +28,7 @@ pub struct System {
     pub sdk: i32,
     /// The library changed behind the app's back.
     pub reload: AtomicBool,
-    field: Mutex<Option<GlobalRef>>,
+    field: Arc<Mutex<Option<GlobalRef>>>, // created, used and dropped on the main thread only
     typed: Arc<Mutex<Option<(String, bool)>>>,
     pub typing: AtomicBool,
     reading: Arc<AtomicBool>,
@@ -168,6 +168,19 @@ fn bitmap(env: &mut Env, b: &Obj) -> Option<Image> {
     }
     let (e, raw) = (env.get_raw().cast::<c_void>(), b.as_raw().cast::<c_void>());
     let mut i = BitmapInfo::default();
+    // SAFETY: `b` is a live bitmap reference.
+    if unsafe { AndroidBitmap_getInfo(e, raw, &mut i) } == 0 && i.format != RGBA_8888 {
+        // Previews of HDR pictures can come in half floats.
+        let n = str(env, "ARGB_8888").ok()?;
+        let c = sobj(env, "android/graphics/Bitmap$Config", "valueOf", "(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;", &[(&n).into()]).ok()?;
+        let b = obj(env, b, "copy", "(Landroid/graphics/Bitmap$Config;Z)Landroid/graphics/Bitmap;", &[(&c).into(), JValue::Bool(0)]).ok()?;
+        return if b.is_null() { None } else { pixels(env, &b) };
+    }
+    pixels(env, b)
+}
+fn pixels(env: &mut Env, b: &Obj) -> Option<Image> {
+    let (e, raw) = (env.get_raw().cast::<c_void>(), b.as_raw().cast::<c_void>());
+    let mut i = BitmapInfo::default();
     // SAFETY: `b` is a live bitmap reference and is unlocked before returning.
     let img = unsafe {
         let mut p = std::ptr::null_mut();
@@ -196,7 +209,7 @@ impl System {
             app,
             jvm,
             reload: AtomicBool::new(false),
-            field: Mutex::new(None),
+            field: Arc::default(),
             typed: Arc::default(),
             typing: AtomicBool::new(false),
             reading: Arc::default(),
@@ -292,13 +305,13 @@ impl System {
     }
     /// Fetches the text field's content for `typed`.
     pub fn poll_text(&self) {
-        let Some(f) = self.field.lock().unwrap().clone() else { return };
         if self.reading.swap(true, Relaxed) {
             return;
         }
-        let (out, busy, waker, jvm) = (self.typed.clone(), self.reading.clone(), self.waker.clone(), self.jvm.clone());
+        let (field, out, busy, waker, jvm) = (self.field.clone(), self.typed.clone(), self.reading.clone(), self.waker.clone(), self.jvm.clone());
         self.app.run_on_java_main_thread(Box::new(move || {
             let t = jvm.with(|env, _| {
+                let f = field.lock().unwrap().clone().context("no field")?;
                 let e = obj(env, f.as_obj(), "getText", "()Landroid/text/Editable;", &[])?;
                 let s = obj(env, &e, "toString", "()Ljava/lang/String;", &[])?;
                 Ok(text(env, &s).unwrap_or_default())
@@ -409,10 +422,28 @@ impl System {
             done
         })
     }
+    /// For videos the system has no preview of.
+    fn first_frame(&self, m: &Media, px: u32) -> Result<Image> {
+        self.jvm.with(|env, act| {
+            let u = uri(env, m)?;
+            let r = new(env, "android/media/MediaMetadataRetriever", "()V", &[])?;
+            let side = JValue::Int(px as i32 * 2);
+            let b = call(env, &r, "setDataSource", "(Landroid/content/Context;Landroid/net/Uri;)V", &[act.into(), (&u).into()])
+                .and_then(|_| obj(env, &r, "getScaledFrameAtTime", "(JIII)Landroid/graphics/Bitmap;", &[JValue::Long(0), JValue::Int(2), side, side]));
+            if b.is_err() {
+                clear(env);
+            }
+            let i = b.and_then(|b| bitmap(env, &b).ok_or_else(|| anyhow!("no frame")));
+            clear(env);
+            let _ = call(env, &r, "release", "()V", &[]);
+            i
+        })
+    }
     /// Own files change silently, others go through the system's confirmation sheet.
     fn change(&self, items: &[Media], method: &str, trash: Option<bool>) {
-        let (mine, other): (Vec<_>, Vec<_>) = items.iter().partition(|m| m.owner == PACKAGE);
-        for m in &mine {
+        // One foreign file and the whole set waits for that sheet, so it happens completely or not at all.
+        let ask = items.iter().any(|m| m.owner != PACKAGE);
+        for m in items.iter().filter(|_| !ask) {
             self.jvm.quiet(method, |env, act| {
                 let (r, u) = (resolver(env, act)?, uri(env, m)?);
                 match trash {
@@ -428,18 +459,16 @@ impl System {
                 Ok(())
             });
         }
-        if !mine.is_empty() {
+        if !ask {
             self.reload.store(true, Relaxed);
             crate::wake(&self.waker);
-        }
-        if other.is_empty() {
             return;
         }
         self.jvm.quiet(method, |env, act| {
             let r = resolver(env, act)?;
             let list = new(env, "java/util/ArrayList", "()V", &[])?;
             // The system takes at most 2000 per request.
-            for m in other.iter().take(2000) {
+            for m in items.iter().take(2000) {
                 let u = uri(env, m)?;
                 call(env, &list, "add", "(Ljava/lang/Object;)Z", &[(&u).into()])?;
                 env.delete_local_ref(u)?;
@@ -552,7 +581,10 @@ impl Platform for System {
             Ok(i) => Some(i),
             Err(e) => {
                 log::warn!("thumbnail {}: {e}", m.id);
-                let f = (!m.video).then(|| self.jvm.with(|env, act| { let u = uri(env, m)?; open_fd(env, act, &u, "r") }).ok()).flatten()?;
+                if m.video {
+                    return self.first_frame(m, px).inspect_err(|e| log::warn!("first frame {}: {e}", m.id)).ok();
+                }
+                let f = self.jvm.with(|env, act| { let u = uri(env, m)?; open_fd(env, act, &u, "r") }).ok()?;
                 decode_fd(&f, px)
             }
         }
@@ -621,26 +653,24 @@ impl Platform for System {
     fn keyboard(&self, t: Option<&str>) {
         self.typing.store(t.is_some(), Relaxed);
         *self.typed.lock().unwrap() = t.map(|t| (t.to_owned(), false));
-        let old = self.field.lock().unwrap().take();
+        let field = self.field.clone();
         let Some(t) = t else {
-            if let Some(f) = old {
-                self.on_main("hiding the keyboard", move |env, act| {
-                    let imm = service(env, act, "input_method")?;
-                    let tok = obj(env, f.as_obj(), "getWindowToken", "()Landroid/os/IBinder;", &[])?;
-                    call(env, &imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z", &[(&tok).into(), JValue::Int(0)])?;
-                    let p = obj(env, f.as_obj(), "getParent", "()Landroid/view/ViewParent;", &[])?;
-                    if !p.is_null() {
-                        call(env, &p, "removeView", "(Landroid/view/View;)V", &[f.as_obj().into()])?;
-                    }
-                    Ok(())
-                });
-            }
-            return;
+            return self.on_main("hiding the keyboard", move |env, act| {
+                let Some(f) = field.lock().unwrap().take() else { return Ok(()) };
+                let imm = service(env, act, "input_method")?;
+                let tok = obj(env, f.as_obj(), "getWindowToken", "()Landroid/os/IBinder;", &[])?;
+                call(env, &imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z", &[(&tok).into(), JValue::Int(0)])?;
+                let p = obj(env, f.as_obj(), "getParent", "()Landroid/view/ViewParent;", &[])?;
+                if !p.is_null() {
+                    call(env, &p, "removeView", "(Landroid/view/View;)V", &[f.as_obj().into()])?;
+                }
+                Ok(())
+            });
         };
         let t = t.to_owned();
         // A real, invisible text field, so every keyboard, suggestion and language works.
-        let (tx, rx) = std::sync::mpsc::channel();
         self.on_main("showing the keyboard", move |env, act| {
+            let old = field.lock().unwrap().clone();
             let f = match old {
                 Some(f) => f,
                 None => {
@@ -651,7 +681,9 @@ impl Platform for System {
                     call(env, &f, "setImeOptions", "(I)V", &[JValue::Int(0x0200_0000 | 0x1000_0000)])?;
                     let lp = new(env, "android/view/ViewGroup$LayoutParams", "(II)V", &[JValue::Int(2), JValue::Int(2)])?;
                     call(env, act, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", &[(&f).into(), (&lp).into()])?;
-                    env.new_global_ref(f)?
+                    let f = env.new_global_ref(f)?;
+                    *field.lock().unwrap() = Some(f.clone());
+                    f
                 }
             };
             let s = str(env, &t)?;
@@ -661,11 +693,8 @@ impl Platform for System {
             call(env, f.as_obj(), "requestFocus", "()Z", &[])?;
             let imm = service(env, act, "input_method")?;
             call(env, &imm, "showSoftInput", "(Landroid/view/View;I)Z", &[f.as_obj().into(), JValue::Int(0)])?;
-            let _ = tx.send(f);
             Ok(())
         });
-        // Creating a view takes a millisecond or two; without it the text could not be read.
-        *self.field.lock().unwrap() = rx.recv_timeout(std::time::Duration::from_millis(400)).ok();
     }
     fn typed(&self) -> Option<(String, bool)> {
         self.typed.lock().unwrap().clone()
@@ -686,7 +715,7 @@ impl Platform for System {
     fn unlock(&self) {
         self.jvm.quiet("device lock", |env, act| {
             let k = service(env, act, "keyguard")?;
-            let (t, d) = (str(env, tr("Hidden Album", "Album Tersembunyi"))?, str(env, tr("Unlock to view", "Buka kunci untuk melihat"))?);
+            let (t, d) = (str(env, tr("Private Photos", "Foto Pribadi"))?, str(env, tr("Unlock to view", "Buka kunci untuk melihat"))?);
             let i = obj(env, &k, "createConfirmDeviceCredentialIntent", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/Intent;", &[(&t).into(), (&d).into()])?;
             ensure!(!i.is_null(), "the phone has no screen lock");
             call(env, act, "startActivityForResult", "(Landroid/content/Intent;I)V", &[(&i).into(), JValue::Int(9)])?;
@@ -695,7 +724,7 @@ impl Platform for System {
     }
     fn unlocked(&self) -> bool {
         // A phone without a screen lock has nothing to check against.
-        !self.secure() || self.gate().map_err(|e| log::info!("hidden album stays locked: {e}")).is_ok()
+        !self.secure() || self.gate().map_err(|e| log::info!("private pages stay locked: {e}")).is_ok()
     }
     fn video(&self, m: &Media) -> Option<Box<dyn Video>> {
         Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), m)))

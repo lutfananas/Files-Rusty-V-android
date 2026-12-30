@@ -219,6 +219,23 @@ fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rn
         let s = s.filter(|s| good(s.0, s.1)).unwrap_or_else(|| sources[rng.next() as usize % sources.len()]);
         f.off.push((s.0 - x, s.1 - y));
     }
+    // What lies near the rim is known best: it leads, and the picture grows inwards from there.
+    let mut depth = vec![0i32; (w * h) as usize];
+    let far = |x: i32, y: i32, d: &[i32]| if x < 0 || y < 0 || x >= w || y >= h { 99 } else { d[idx(x, y)] };
+    for y in 0..h {
+        for x in 0..w {
+            if hole[idx(x, y)] {
+                depth[idx(x, y)] = 99.min(1 + far(x - 1, y, &depth).min(far(x, y - 1, &depth)));
+            }
+        }
+    }
+    for y in (0..h).rev() {
+        for x in (0..w).rev() {
+            let i = idx(x, y);
+            depth[i] = depth[i].min(1 + far(x + 1, y, &depth).min(far(x, y + 1, &depth)));
+        }
+    }
+    let trust: Vec<f32> = f.targets.iter().map(|t| 1.3f32.powi(-depth[idx(t.0, t.1)])).collect();
     for round in 0..em {
         let mut cost: Vec<f32> = f.targets.iter().zip(&f.off).map(|(t, o)| dist(p, *t, (t.0 + o.0, t.1 + o.1), f32::MAX)).collect();
         for it in 0..4 {
@@ -264,7 +281,7 @@ fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rn
         let sigma = (*s75).max(1e-4) * if round + 1 == em { 0.35 } else { 0.8 };
         let mut acc = vec![[0.0f32; 4]; (w * h) as usize];
         for (k, t) in f.targets.iter().enumerate() {
-            let wt = (-cost[k] / sigma).exp() + 1e-6;
+            let wt = ((-cost[k] / sigma).exp() + 1e-6) * trust[k];
             let o = f.off[k];
             for dy in -R..=R {
                 for dx in -R..=R {
@@ -419,7 +436,25 @@ pub fn extend(img: &Image, by: [f32; 4]) -> Image {
             mask[row + l as usize..row + (l + w) as usize].fill(0);
         }
     }
+    let mirrored = out.px.clone();
     fill_from(&mut out, &mask, true);
+    // The mirror image meets the photo without a step; it hands over to the new picture within a few pixels.
+    let soft = w.min(h) as f32 * 0.035;
+    for y in 0..nh as i32 {
+        let dy = (t as i32 - y).max(y - (t + h) as i32 + 1).max(0) as f32;
+        for x in 0..nw as i32 {
+            let dx = (l as i32 - x).max(x - (l + w) as i32 + 1).max(0) as f32;
+            let d = (dx * dx + dy * dy).sqrt() / soft;
+            if d <= 0.0 || d >= 1.0 {
+                continue;
+            }
+            let a = d * d * (3.0 - 2.0 * d);
+            let i = ((y as u32 * nw + x as u32) * 4) as usize;
+            for c in i..i + 3 {
+                out.px[c] = (mirrored[c] as f32 * (1.0 - a) + out.px[c] as f32 * a + 0.5) as u8;
+            }
+        }
+    }
     out
 }
 fn mirror(i: i32, n: i32) -> u32 {

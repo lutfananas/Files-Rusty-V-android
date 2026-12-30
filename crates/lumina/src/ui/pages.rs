@@ -9,7 +9,7 @@ impl App {
         let (w, l) = (self.ui.cv.w, self.ui.th.label);
         self.ui.round_icon(38.0, top + 30.0, 44.0, "chevron_left", 20.0, l, Act::Back);
         let y = if sub.is_empty() { top + 30.0 } else { top + 22.0 };
-        self.ui.cv.label_max(title, 72.0, y, 21.0, 700, l, Align::Left, w - 72.0 - right);
+        self.ui.cv.label_fit(title, 72.0, y, 21.0, 700, l, w - 72.0 - right);
         if !sub.is_empty() {
             self.ui.cv.label_max(sub, 72.0, top + 43.0, 13.0, 600, l.a(0.78), Align::Left, w - 72.0 - right);
         }
@@ -21,7 +21,7 @@ impl App {
         let picked = self.sel.as_ref().map(|s| s.len());
         let sub = match &g.src {
             Source::Moment(m) if !m.sub.is_empty() => m.sub.clone(),
-            Source::Trash => tr("Kept for 30 days, then removed", "Disimpan 30 hari, lalu dihapus").into(),
+            Source::Trash => tr("Kept for 30 days", "Disimpan 30 hari").into(),
             _ => count,
         };
         let title = picked.map_or(title, |n| self.picked_text(n));
@@ -312,9 +312,10 @@ impl App {
         y = self.tiles(tr("Places", "Tempat"), &places, y);
         if y < y0 + 80.0 {
             let t = tr("Search by month, place, person, thing, caption or album. For example: “beach 2025”.", "Cari berdasarkan bulan, tempat, orang, benda, keterangan, atau album. Contoh: “pantai 2025”.");
-            self.ui.cv.rrect(rect(16.0, y, s.w - 32.0, 88.0), 24.0, card);
+            let h = self.ui.cv.paragraph(t, rect(34.0, y + 16.0, s.w - 68.0, 70.0), 15.0, 400, d.a(0.0), Align::Left, 3) + 32.0;
+            self.ui.cv.rrect(rect(16.0, y, s.w - 32.0, h), 24.0, card);
             self.ui.cv.paragraph(t, rect(34.0, y + 16.0, s.w - 68.0, 70.0), 15.0, 400, d, Align::Left, 3);
-            y += 100.0;
+            y += h + 12.0;
         }
         self.heights.insert(20, y - y0 + 180.0 + self.ui.inset.keyboard);
     }

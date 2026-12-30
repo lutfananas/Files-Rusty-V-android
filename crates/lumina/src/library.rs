@@ -119,6 +119,12 @@ pub enum Source {
     Imports,
     Search(String),
 }
+impl Source {
+    /// Behind the device lock.
+    pub fn private(&self) -> bool {
+        matches!(self, Source::Hidden | Source::Trash)
+    }
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Moment {
@@ -163,7 +169,23 @@ impl Library {
         self.all = all;
         self.trash = trash;
         self.trash.sort_by_key(|m| (m.taken, m.id));
-        self.superseded = self.user.edits.iter().filter(|(k, _)| self.by_id.contains_key(k)).map(|(_, e)| e.original).collect();
+        // An original stays out of sight while its edited version lies beside it, in the library or in the trash.
+        let bin: HashSet<u64> = self.trash.iter().map(|m| m.id).collect();
+        let hides = |k: &u64, o: &u64| self.by_id.contains_key(k) || (bin.contains(k) && bin.contains(o));
+        self.superseded = self.user.edits.iter().filter(|(k, e)| hides(k, &e.original)).map(|(_, e)| e.original).collect();
+    }
+    /// The items together with the originals behind edited ones: they are deleted and restored as one.
+    pub fn with_originals(&self, items: &[Media]) -> Vec<Media> {
+        let mut v = items.to_vec();
+        for m in items {
+            if let Some(o) = self.user.edits.get(&m.id).and_then(|e| self.get(e.original)) {
+                let together = self.by_id.contains_key(&m.id) == self.by_id.contains_key(&o.id);
+                if together && !v.iter().any(|x| x.id == o.id) {
+                    v.push(o.clone());
+                }
+            }
+        }
+        v
     }
     pub fn get(&self, id: u64) -> Option<&Media> {
         self.by_id.get(&id).map(|&i| &self.all[i]).or_else(|| self.trash.iter().find(|m| m.id == id))
@@ -229,7 +251,7 @@ impl Library {
                 && (f.stars == 0 || self.user.rating.get(&m.id).is_some_and(|r| *r >= f.stars))
         };
         let mut v: Vec<&Media> = match s {
-            Source::Trash => return self.trash.iter().map(|m| m.id).collect(),
+            Source::Trash => return self.trash.iter().filter(|m| !self.superseded.contains(&m.id)).map(|m| m.id).collect(),
             Source::Hidden => self.all.iter().filter(|m| self.user.hidden.contains(&m.id)).collect(),
             Source::Album(id) => {
                 let a = self.user.albums.iter().find(|a| a.id == *id);
@@ -489,7 +511,8 @@ impl Library {
 
     /// Every word must match something: date, place, person, album, caption, keyword, content, name.
     pub fn search(&self, q: &str) -> Vec<u64> {
-        let words: Vec<String> = q.to_lowercase().split_whitespace().filter(|w| !matches!(*w, "di" | "in" | "at" | "on" | "the" | "pada" | "of" | "foto" | "photos" | "dan" | "and")).map(str::to_owned).collect();
+        let q = q.to_lowercase().replace("hari ini", "today").replace("bulan ini", "thismonth").replace("this month", "thismonth");
+        let words: Vec<String> = q.split_whitespace().filter(|w| !matches!(*w, "di" | "in" | "at" | "on" | "the" | "pada" | "of" | "foto" | "photos" | "dan" | "and")).map(str::to_owned).collect();
         if words.is_empty() {
             return vec![];
         }
@@ -512,6 +535,14 @@ impl Library {
             h.push_str(&s.to_lowercase());
             h.push(' ');
         };
+        let day = |t: i64| (t + self.offset).div_euclid(DAY);
+        match day(self.now) - day(m.taken) {
+            0 => push("today"),
+            1 => push("yesterday kemarin"),
+            _ => {}
+        }
+        let now = date(self.now, self.offset);
+        if (now.y, now.m) == (d.y, d.m) { push("thismonth") }
         if m.video { push("video videos") } else { push("photo") }
         if Self::shot(m) { push("screenshot jepretan layar tangkapan") }
         if self.is_fav(m) { push("favorite favorit") }
@@ -558,6 +589,23 @@ mod tests {
         assert!(l.list(&Source::All, &Filter::default()).contains(&3));
     }
     #[test]
+    fn an_edit_and_its_original_share_the_trash() {
+        let mut l = lib(6);
+        l.user.edits.insert(5, Edit { original: 3, recipe: Recipe::default() });
+        let edited = l.get(5).unwrap().clone();
+        assert_eq!(l.with_originals(&[edited.clone()]).iter().map(|m| m.id).collect::<Vec<_>>(), vec![5, 3]);
+        let (bin, all): (Vec<_>, Vec<_>) = l.all.clone().into_iter().partition(|m| m.id == 5 || m.id == 3);
+        l.set_media(all.clone(), bin);
+        assert_eq!(l.list(&Source::Trash, &Filter::default()), vec![5]);
+        // Another app put only the edited file in the trash: the original must not vanish.
+        let mut all = all;
+        all.push(l.get(3).unwrap().clone());
+        l.set_media(all, vec![edited]);
+        assert!(l.list(&Source::All, &Filter::default()).contains(&3));
+        assert_eq!(l.list(&Source::Trash, &Filter::default()), vec![5]);
+        assert_eq!(l.with_originals(&[l.get(5).unwrap().clone()]).len(), 1);
+    }
+    #[test]
     fn search_needs_every_word() {
         let mut l = lib(40);
         l.user.caption.insert(7, "Ulang tahun Rani".into());
@@ -565,6 +613,7 @@ mod tests {
         assert_eq!(l.search("rani zebra"), Vec::<u64>::new());
         assert!(l.search("whatsapp").len() == 20);
         assert!(l.search("  ").is_empty());
+        assert_eq!(l.search("Hari ini").len() + l.search("yesterday").len(), 1); // the newest is one day old
     }
     #[test]
     fn duplicates_group_near_hashes() {

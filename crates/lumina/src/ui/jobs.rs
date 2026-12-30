@@ -198,8 +198,8 @@ impl App {
         }
     }
 
-    fn arrange(&mut self, mut all: Vec<Media>, trash: Vec<Media>) {
-        for m in all.iter_mut().filter(|m| m.undated) {
+    fn arrange(&mut self, mut all: Vec<Media>, mut trash: Vec<Media>) {
+        for m in all.iter_mut().chain(&mut trash).filter(|m| m.undated) {
             if let Some(t) = self.lib.index.dates.get(&m.id).filter(|t| **t != 0) {
                 m.taken = t - self.lib.offset;
             }

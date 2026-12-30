@@ -187,6 +187,11 @@ fn run(droid: AndroidApp) -> Result<()> {
                         a.paused();
                     }
                 }
+                MainEvent::Stop => {
+                    if let Some(a) = &mut app {
+                        a.lock();
+                    }
+                }
                 MainEvent::LowMemory => {
                     if let Some(a) = &mut app {
                         a.ui.trim();

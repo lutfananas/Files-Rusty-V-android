@@ -143,7 +143,9 @@ impl App {
         let veil = self.viewer.as_ref().map_or(0.0, |v| (v.open.x * 2.2).clamp(0.0, 1.0));
         self.ui.cv.backdrop();
         let top = self.ui.inset.top;
-        self.ui.top_edge(if self.tab == 2 && self.query.is_empty() { top + 6.0 } else { top + 104.0 });
+        // Search has its title in the page: the blur comes in as that scrolls away.
+        let rest = if self.tab == 2 { self.results.as_ref().and_then(|g| self.ui.scrolls.get(&g.sid)).map_or(0.0, |s| (s.pos / 60.0).clamp(0.0, 1.0)) } else { 1.0 };
+        self.ui.top_edge(top + 6.0 + 98.0 * rest);
         self.ui.bottom_edge(150.0);
         for i in 0..=n {
             let own = if i == 0 { 1.0 } else { stack[i - 1].x.x.clamp(0.0, 1.0) };
@@ -281,7 +283,7 @@ impl App {
         let title = if sx > 0.5 { self.picked_text(picked) } else if compact > 0.5 { when.clone() } else { name.to_owned() };
         let room = w - PAD * 2.0 - lerp(150.0, 160.0, sx);
         let size = if compact > 0.5 || sx > 0.5 { 22.0 } else { 32.0 };
-        self.ui.cv.label_max(&title, PAD, top + 26.0, size, 700, l, Align::Left, room);
+        self.ui.cv.label_fit(&title, PAD, top + 26.0, size, 700, l, room);
         let sub = if self.filter.active() { tr("Filtered", "Difilter").to_owned() } else if compact > 0.5 || sx > 0.5 { count_text(self.cache.total.0, self.cache.total.1) } else { when };
         self.ui.cv.label_max(&sub, PAD, top + 52.0, 13.5, 600, l.a(0.78), Align::Left, room);
         if self.zone == 2 {
@@ -683,9 +685,9 @@ impl App {
         self.ui.cv.rrect(rect(16.0, y, w - 32.0, h), 24.0, card);
         for (i, (icon, s, k)) in rows.iter().enumerate() {
             let n = self.cache.counts.get(k).copied().unwrap_or(0);
-            // The locked album does not give away its size.
-            let v = if *s == Source::Hidden && !self.hidden_open { String::new() } else { util::count(n) };
-            let lock = *s == Source::Hidden && !self.hidden_open;
+            // A locked page does not give away its size.
+            let lock = s.private() && !self.unlocked;
+            let v = if lock { String::new() } else { util::count(n) };
             self.row(rect(16.0, y + i as f32 * 50.0, w - 32.0, 50.0), icon, &self.lib.title(s), &v, i + 1 < rows.len(), Act::Go(Box::new(Go::Grid(s.clone()))));
             if lock {
                 let f = self.ui.th.faint;

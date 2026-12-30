@@ -283,8 +283,8 @@ pub struct App {
     indexer: jobs::Indexer,
     saving: usize,
     metas: HashMap<u64, crate::meta::Meta>,
-    hidden_open: bool,
-    want_hidden: bool,
+    unlocked: bool,        // the private pages are open
+    want: Option<Source>, // private page waiting for the device lock
     find: Spring, // search field open
     kb: Spring,
     heights: HashMap<u32, f32>,
@@ -344,8 +344,8 @@ impl App {
             indexer,
             saving: 0,
             metas: HashMap::new(),
-            hidden_open: false,
-            want_hidden: false,
+            unlocked: false,
+            want: None,
             find: Spring::new(0.0, 0.40, 0.86),
             kb: Spring::new(0.0, 0.32, 1.0),
             heights: HashMap::new(),
@@ -375,18 +375,27 @@ impl App {
             self.access = a;
         }
         self.reload();
-        if self.want_hidden && self.ui.plat.unlocked() {
-            self.want_hidden = false;
-            self.hidden_open = true;
-            self.act(Act::Go(Box::new(Go::Grid(Source::Hidden))));
+        if let Some(s) = self.want.take() {
+            if self.ui.plat.unlocked() {
+                self.unlocked = true;
+                self.act(Act::Go(Box::new(Go::Grid(s))));
+            }
+        }
+    }
+    /// Hidden and Recently Deleted lock again whenever the app leaves the screen, which a
+    /// system sheet over it does not count as.
+    pub fn lock(&mut self) {
+        self.unlocked = false;
+        for s in &mut self.stacks {
+            s.retain(|n| !matches!(&n.page, Page::Grid(g) if g.src.private()));
+        }
+        let seen = self.viewer.as_ref().and_then(|v| v.id());
+        if seen.is_some_and(|i| self.lib.user.hidden.contains(&i) || !self.lib.by_id.contains_key(&i)) {
+            self.viewer = None;
+            self.menu = None;
         }
     }
     pub fn paused(&mut self) {
-        // The hidden album locks again whenever the app leaves the screen.
-        self.hidden_open = false;
-        for s in &mut self.stacks {
-            s.retain(|n| !matches!(&n.page, Page::Grid(g) if g.src == Source::Hidden));
-        }
         if let Some(v) = &mut self.viewer {
             v.pause();
         }
@@ -396,6 +405,10 @@ impl App {
         self.ui.plat.keep_awake(false);
         self.save_user();
         self.indexer.save(&self.lib, &self.ui.plat.data_dir());
+    }
+    /// Photos still waiting for recognition.
+    pub fn unseen(&self) -> usize {
+        self.indexer.left()
     }
     /// Light or white icons in the status bar.
     pub fn light_bars(&self) -> bool {
@@ -949,18 +962,19 @@ impl App {
         self.changed();
         let items: Vec<_> = gone.iter().filter_map(|i| self.lib.get(*i).cloned()).collect();
         if !items.is_empty() {
-            self.ui.plat.trash(&items, true);
+            self.ui.plat.trash(&self.lib.with_originals(&items), true);
         }
     }
 
     fn go(&mut self, g: Go) {
-        if g == Go::Grid(Source::Hidden) && !self.hidden_open {
-            if self.ui.plat.unlocked() {
-                self.hidden_open = true;
-            } else {
-                self.want_hidden = true;
-                self.ui.plat.unlock();
-                return;
+        if let Go::Grid(s) = &g {
+            if s.private() && !self.unlocked {
+                if !self.ui.plat.unlocked() {
+                    self.want = Some(s.clone());
+                    self.ui.plat.unlock();
+                    return;
+                }
+                self.unlocked = true;
             }
         }
         if self.typing {
@@ -1002,7 +1016,8 @@ impl App {
         let lifted = self.menu.as_ref().filter(|m| m.peek.is_some_and(|p| p.0 == ids[i])).map(|m| m.lifted);
         let from = self.cells.iter().find(|c| c.0 == ids[i]).map(|c| c.1).unwrap_or_else(|| self.ui.cv.screen().inset(self.ui.cv.w * 0.35));
         let from = lifted.unwrap_or(from);
-        self.viewer = Some(Viewer::new(ids, i, from));
+        let in_trash = self.lib.trash.iter().any(|m| m.id == ids[i]);
+        self.viewer = Some(Viewer::new(ids, i, from, in_trash));
     }
 
     fn op(&mut self, o: Op) {
@@ -1033,9 +1048,9 @@ impl App {
                 self.changed();
                 self.say(if on { tr("Moved to Hidden", "Dipindahkan ke Tersembunyi") } else { tr("Visible again", "Ditampilkan lagi") });
             }
-            Op::Trash => plat.trash(&items, true),
-            Op::Restore => plat.trash(&items, false),
-            Op::Delete => plat.delete(&items),
+            Op::Trash => plat.trash(&self.lib.with_originals(&items), true),
+            Op::Restore => plat.trash(&self.lib.with_originals(&items), false),
+            Op::Delete => plat.delete(&self.lib.with_originals(&items)),
             Op::AddTo(a) => {
                 let mut name = String::new();
                 if let Some(a) = self.lib.user.albums.iter_mut().find(|x| x.id == a) {
@@ -1173,7 +1188,7 @@ impl App {
                 self.show = Some(s);
             }
         }
-        self.draw_overlays();
+        self.over_dark(Self::draw_overlays);
     }
 }
 

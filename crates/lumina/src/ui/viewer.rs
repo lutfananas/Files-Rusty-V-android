@@ -7,6 +7,7 @@ use std::rc::Rc;
 pub struct Viewer {
     pub ids: Rc<Vec<u64>>,
     pub i: usize,
+    in_trash: bool, // opened from Recently Deleted
     x: Spring, // sideways offset of the current photo
     pub open: Spring,
     from: Rect,
@@ -47,7 +48,7 @@ fn clamp_pan(z: f32, base: &Rect, s: &Rect) -> (f32, f32) {
 }
 
 impl Viewer {
-    pub fn new(ids: Rc<Vec<u64>>, i: usize, from: Rect) -> Self {
+    pub fn new(ids: Rc<Vec<u64>>, i: usize, from: Rect, in_trash: bool) -> Self {
         let mut open = Spring::new(0.0, 0.40, 0.84);
         open.to = 1.0;
         let s = |x| Spring::new(x, 0.36, 0.90);
@@ -55,6 +56,7 @@ impl Viewer {
             strip: i as f32,
             ids,
             i,
+            in_trash,
             x: Spring::new(0.0, 0.36, 0.98),
             open,
             from,
@@ -112,7 +114,9 @@ impl Viewer {
         self.ids = Rc::new(self.ids.iter().map(|i| if *i == old { new } else { *i }).collect());
     }
     pub fn prune(&mut self, lib: &Library) {
-        let keep = |i: &u64| lib.get(*i).is_some_and(|m| lib.trash.iter().any(|t| t.id == *i) || lib.visible(m) || lib.user.hidden.contains(i));
+        // A picture leaves when it moves into the trash, or out of it when browsing the trash.
+        let trash: std::collections::HashSet<u64> = lib.trash.iter().map(|m| m.id).collect();
+        let keep = |i: &u64| lib.get(*i).is_some_and(|m| trash.contains(i) == self.in_trash && (lib.visible(m) || lib.user.hidden.contains(i)));
         if self.ids.iter().all(keep) {
             return;
         }

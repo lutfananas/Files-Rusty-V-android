@@ -528,6 +528,11 @@ impl Canvas {
         self.draw_layout(&l, x, y - h / 2.0, c);
         w
     }
+    /// A title that shrinks a little before it is cut.
+    pub fn label_fit(&mut self, s: &str, x: f32, y: f32, size: f32, weight: u16, c: Color, max: f32) -> f32 {
+        let k = (0.98 * max / self.measure(s, size, weight).max(1.0)).clamp(0.74, 1.0);
+        self.label_max(s, x, y, size * k, weight, c, Align::Left, max)
+    }
     /// Wrapped text; `y` is the top. Returns the height.
     pub fn paragraph(&mut self, s: &str, r: Rect, size: f32, weight: u16, c: Color, al: Align, lines: u16) -> f32 {
         let l = self.text.layout(s, size * self.scale, weight, Some(r.w * self.scale), lines);

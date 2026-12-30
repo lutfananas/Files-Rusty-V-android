@@ -324,6 +324,15 @@ impl App {
     }
 
     // --------------------------------------------------------------------- drawing
+    /// Menus over the editor and the player are dark, like everything there.
+    pub fn over_dark(&mut self, draw: impl FnOnce(&mut Self)) {
+        let th = self.ui.th;
+        if self.editor.is_some() || self.show.is_some() {
+            self.ui.th = Theme::new(true);
+        }
+        draw(self);
+        self.ui.th = th;
+    }
     pub fn draw_overlays(&mut self) {
         if let Some(mut m) = self.menu.take() {
             self.ui.run(&mut m.x);

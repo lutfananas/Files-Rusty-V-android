@@ -1,7 +1,7 @@
 //! A pretend phone: the real app over a folder of photos, driven by a script.
 //!
 //! Script lines: size W H SCALE | dark | id | tap X Y | hold X Y | drag X0 Y0 X1 Y1 MS | fling X0 Y0 X1 Y1
-//! | pinch CX CY D0 D1 MS [stay] | release | type TEXT | back | wait MS | idle | shot NAME | time MS
+//! | pinch CX CY D0 D1 MS [stay] | release | type TEXT | back | wait MS | idle | index | shot NAME | time MS
 use anyhow::{Context, Result};
 use lumina::gfx::{Image, Renderer};
 use lumina::platform::{Access, Frame, Haptic, Media, Platform, Video};
@@ -116,7 +116,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
         let video = i % 23 == 11;
         let folder = ["Camera", "Camera", "Camera", "Instagram", "WhatsApp Images", "Camera"][i % 6];
         let dir = if folder == "Camera" { "DCIM/Camera/" } else { "Pictures/" };
-        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur: if video { 15_000 } else { 0 }, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.jpg", i + 1), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3 });
+        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur: if video { 15_000 } else { 0 }, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.jpg", i + 1), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3, ..Default::default() });
     }
     let lab = Arc::new(Lab { all: Mutex::new(all), trash: Mutex::default(), dir: data, text: Mutex::default(), next: AtomicU64::new(100_000), dark: AtomicBool::new(false) });
     let wake = Arc::new(AtomicBool::new(false));
@@ -198,6 +198,18 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
                 }
                 full.set(true);
             }
+            "index" => {
+                // Waits for recognition to finish, then keeps its result for the next run.
+                full.set(false);
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(600);
+                while app.unseen() > 0 && std::time::Instant::now() < end {
+                    step(&mut app, &mut t, w, h, k);
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                println!("{} not recognised", app.unseen());
+                app.paused();
+                full.set(true);
+            }
             "noindex" => app.lib.user.no_index = true,
             "shot" => {
                 step(&mut app, &mut t, w, h, k);
@@ -212,5 +224,6 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
         }
     }
     app.paused();
+    app.lock();
     Ok(())
 }
