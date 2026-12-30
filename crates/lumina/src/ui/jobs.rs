@@ -14,7 +14,8 @@ pub enum Done {
     Meta(u64, Meta),
     Saved(Result<(u64, Edit), String>),
     Say(String),
-    Reload,
+    /// Copies made, as (source, copy), and what went wrong if it did.
+    Copied(Vec<(u64, u64)>, Option<String>),
     Source(u64, Option<editor::Loaded>),
     Healed(u64, Image, crate::edit::PixelOp),
     Lift(u64, Option<Arc<Tex>>),
@@ -109,22 +110,18 @@ impl App {
                     self.saving = self.saving.saturating_sub(1);
                     match r {
                         Ok((id, e)) => {
-                            // Favourites, captions, ratings and albums follow the edited copy.
-                            let (from, u) = (e.original, &mut self.lib.user);
-                            let old = u.edits.iter().find(|(k, x)| x.original == from && **k != id).map(|(k, _)| *k);
-                            let src = old.unwrap_or(from);
-                            if u.fav.contains(&src) { u.fav.insert(id); }
-                            if let Some(c) = u.caption.get(&src).cloned() { u.caption.insert(id, c); }
-                            if let Some(c) = u.rating.get(&src).copied() { u.rating.insert(id, c); }
-                            if let Some(c) = u.keywords.get(&src).cloned() { u.keywords.insert(id, c); }
-                            for a in &mut u.albums {
-                                if let Some(i) = a.items.iter().position(|x| *x == src) {
-                                    a.items.insert(i, id);
-                                }
-                            }
-                            u.edits.insert(id, e);
+                            // Hiding, favourites, captions, ratings and albums follow the edited copy.
+                            let from = e.original;
+                            let old: Vec<Media> = self.lib.user.edits.iter().filter(|(k, x)| x.original == from && **k != id).filter_map(|(k, _)| self.lib.by_id.get(k).map(|&i| self.lib.all[i].clone())).collect();
+                            let src = old.last().map_or(from, |m| m.id);
+                            self.lib.hand_over(src, id);
+                            self.lib.user.edits.insert(id, e);
                             if let Some(v) = &mut self.viewer {
                                 v.replace(src, id);
+                            }
+                            // The new version takes the place of the one before it.
+                            if !old.is_empty() {
+                                self.ui.plat.delete(&old);
                             }
                             self.changed();
                             self.save_user();
@@ -139,7 +136,16 @@ impl App {
                     }
                 }
                 Done::Say(s) => self.say(s),
-                Done::Reload => self.reload(),
+                Done::Copied(v, e) => {
+                    // The copy of a hidden photo is hidden too.
+                    let hidden = &mut self.lib.user.hidden;
+                    hidden.extend(v.iter().filter(|c| hidden.contains(&c.0)).map(|c| c.1).collect::<Vec<_>>());
+                    self.save_user();
+                    self.reload();
+                    if let Some(e) = e {
+                        self.say(format!("{}: {e}", tr("Could not duplicate", "Gagal menduplikat")));
+                    }
+                }
                 Done::Source(id, l) => {
                     if let Some(mut e) = self.editor.take() {
                         e.loaded(self, id, l);
@@ -274,16 +280,18 @@ impl App {
     pub fn duplicate(&mut self, items: Vec<Media>) {
         let plat = self.ui.plat.clone();
         self.job(true, move || {
+            let mut made = vec![];
             for m in items.iter().filter(|m| !m.video) {
                 let r = match plat.head(m, usize::MAX) {
                     Some(d) if m.mime == "image/jpeg" => plat.save_jpeg(&d, &m.name, m.taken),
                     _ => plat.decode(m, 8192).ok_or_else(|| anyhow::anyhow!("unreadable")).and_then(|i| plat.save_jpeg(&meta::jpeg(&i, 95, None)?, &m.name, m.taken)),
                 };
-                if let Err(e) = r {
-                    return Done::Say(format!("{}: {e}", tr("Could not duplicate", "Gagal menduplikat")));
+                match r {
+                    Ok(id) => made.push((m.id, id)),
+                    Err(e) => return Done::Copied(made, Some(e.to_string())),
                 }
             }
-            Done::Reload
+            Done::Copied(made, None)
         });
     }
 }

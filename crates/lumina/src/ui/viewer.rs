@@ -120,6 +120,9 @@ impl Viewer {
         if self.ids.iter().all(keep) {
             return;
         }
+        // A reverted edit makes room for its original, in the same place.
+        let back = |i: &u64| lib.user.edits.get(i).map(|e| e.original).filter(|o| !keep(i) && keep(o) && !self.ids.contains(o));
+        self.ids = Rc::new(self.ids.iter().map(|i| back(i).unwrap_or(*i)).collect());
         let before = self.ids[..self.i].iter().filter(|i| keep(i)).count();
         self.ids = Rc::new(self.ids.iter().copied().filter(keep).collect());
         self.i = before.min(self.ids.len().saturating_sub(1));

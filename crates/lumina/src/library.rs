@@ -187,6 +187,33 @@ impl Library {
         }
         v
     }
+    /// Gives one version of a photo everything the user attached to the other: an edit takes it over
+    /// from its original, and the original gets it back when the edit is reverted.
+    pub fn hand_over(&mut self, from: u64, to: u64) {
+        fn set(s: &mut BTreeSet<u64>, from: u64, to: u64) {
+            if s.contains(&from) { s.insert(to) } else { s.remove(&to) };
+        }
+        fn map<T: Clone>(m: &mut BTreeMap<u64, T>, from: u64, to: u64) {
+            match m.get(&from).cloned() {
+                Some(v) => m.insert(to, v),
+                None => m.remove(&to),
+            };
+        }
+        let u = &mut self.user;
+        set(&mut u.hidden, from, to);
+        set(&mut u.fav, from, to);
+        set(&mut u.unfav, from, to);
+        map(&mut u.caption, from, to);
+        map(&mut u.rating, from, to);
+        map(&mut u.keywords, from, to);
+        for a in &mut u.albums {
+            match a.items.iter().position(|x| *x == from) {
+                Some(i) if !a.items.contains(&to) => a.items.insert(i, to),
+                Some(_) => {}
+                None => a.items.retain(|x| *x != to),
+            }
+        }
+    }
     pub fn get(&self, id: u64) -> Option<&Media> {
         self.by_id.get(&id).map(|&i| &self.all[i]).or_else(|| self.trash.iter().find(|m| m.id == id))
     }
@@ -587,6 +614,22 @@ mod tests {
         let rest = l.all.iter().filter(|m| m.id != 5).cloned().collect();
         l.set_media(rest, vec![]);
         assert!(l.list(&Source::All, &Filter::default()).contains(&3));
+    }
+    #[test]
+    fn an_edit_stays_hidden_and_gives_everything_back() {
+        let mut l = lib(6);
+        l.user.hidden.insert(3);
+        l.user.rating.insert(3, 4);
+        l.hand_over(3, 5);
+        l.user.edits.insert(5, Edit { original: 3, recipe: Recipe::default() });
+        let all = l.all.clone();
+        l.set_media(all, vec![]);
+        assert!(!l.list(&Source::All, &Filter::default()).contains(&5));
+        l.user.hidden.remove(&5);
+        l.user.fav.insert(5);
+        l.user.rating.remove(&5);
+        l.hand_over(5, 3);
+        assert!(!l.user.hidden.contains(&3) && l.user.fav.contains(&3) && !l.user.rating.contains_key(&3));
     }
     #[test]
     fn an_edit_and_its_original_share_the_trash() {

@@ -1091,7 +1091,11 @@ impl App {
             Op::Revert => {
                 // The edited file goes; its original shows up again on reload.
                 let e: Vec<_> = items.iter().filter(|m| self.lib.user.edits.contains_key(&m.id)).cloned().collect();
+                for m in &e {
+                    self.lib.hand_over(m.id, self.lib.user.edits[&m.id].original);
+                }
                 if !e.is_empty() {
+                    self.changed();
                     plat.delete(&e);
                 }
             }
