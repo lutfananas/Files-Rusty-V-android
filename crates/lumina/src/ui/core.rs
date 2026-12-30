@@ -274,6 +274,16 @@ pub struct Hdr {
     pub want: f32,
     now: Spring,
 }
+impl Hdr {
+    /// Whether the frame just drawn needs a screen that goes above white.
+    pub fn on(&self) -> bool {
+        self.can && (self.want > 1.0 || self.now.x > 1.01)
+    }
+    /// The brightest thing in it.
+    pub fn top(&self) -> f32 {
+        self.now.x.max(1.0)
+    }
+}
 impl Default for Hdr {
     fn default() -> Self {
         Hdr { can: false, room: 1.0, want: 1.0, now: Spring::new(1.0, 0.45, 1.0) }

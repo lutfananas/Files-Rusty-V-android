@@ -54,6 +54,10 @@ impl Platform for Lab {
         if film(m) {
             return film::still(file(m), 0, max);
         }
+        // Like a system that only knows the small preview inside a raw file.
+        if lumina::raw::known(&m.mime, &m.name) {
+            return lumina::raw::open(self.file(m).ok()?, max.min(1024)).ok().map(|p| p.plain().img);
+        }
         super::open(file(m).to_str()?).ok().map(|i| i.fit_within(max))
     }
     fn thumbnail(&self, m: &Media, px: u32) -> Option<Image> {
@@ -203,7 +207,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
     let out = PathBuf::from(std::env::var("LAB_OUT").unwrap_or_else(|_| "shots".into()));
     let data = out.join("data");
     std::fs::create_dir_all(&data)?;
-    let mut files: Vec<_> = std::fs::read_dir(photos)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "jpg")).collect();
+    let mut files: Vec<_> = std::fs::read_dir(photos)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "jpg" || e == "dng")).collect();
     files.sort();
     let mut films: Vec<_> = std::fs::read_dir(photos)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "mp4")).collect();
     films.sort();
@@ -213,7 +217,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
     let mut all = vec![];
     for i in 0..n {
         let mut p = &files[(i * 7) % files.len()];
-        let (mut w, mut h) = image::image_dimensions(p).context("size")?;
+        let (mut w, mut h) = image::image_dimensions(p).or_else(|_| lumina::raw::open(std::fs::File::open(p).unwrap(), 9000).map(|p| (p.w, p.h))).ok().context("size")?;
         // Uneven dates: dense recently, thinning out over three years.
         let back = ((n - 1 - i) as f64 / n as f64).powf(2.2) * 1100.0;
         let taken = NOW - (back * DAY as f64) as i64 - (i as i64 % 9) * 1_700_000;
@@ -224,7 +228,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
         }
         let folder = ["Camera", "Camera", "Camera", "Instagram", "WhatsApp Images", "Camera"][i % 6];
         let dir = if folder == "Camera" { "DCIM/Camera/" } else { "Pictures/" };
-        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.jpg", i + 1), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3, ..Default::default() });
+        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.{}", i + 1, p.extension().unwrap().display()), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else if p.extension().is_some_and(|e| e == "dng") { "image/x-adobe-dng" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3, ..Default::default() });
     }
     let lab = Arc::new(Lab { all: Arc::new(Mutex::new(all)), trash: Mutex::default(), dir: data, text: Mutex::default(), next: Arc::new(AtomicU64::new(100_000)), dark: AtomicBool::new(false) });
     let wake = Arc::new(AtomicBool::new(false));
@@ -235,12 +239,22 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
     let cost = std::cell::RefCell::new(Vec::<f64>::new());
     // Settling runs at a third of the size and coarser steps: only screenshots and timing need the full picture.
     let full = std::cell::Cell::new(true);
+    let wide = std::cell::RefCell::new(None::<wgpu::Texture>);
     let step = |app: &mut App, t: &mut f64, w: u32, h: u32, k: f32| {
         let (w, h, k) = if full.get() { (w, h, k) } else { (w / 3, h / 3, k / 3.0) };
         *t += if full.get() { 1.0 / 120.0 } else { 1.0 / 40.0 };
         app.ui.inset = Insets { top: 50.0, bottom: 20.0, keyboard: if lab.text.lock().unwrap().is_some() { 300.0 } else { 0.0 } };
         let s = std::time::Instant::now();
-        let more = app.frame(w, h, k, *t, None);
+        // hdr: a screen with room above white; its last picture is kept for `shot`.
+        let more = if app.ui.hdr.can && full.get() && app.ui.gpu.widen() {
+            let t2 = app.ui.gpu.dev.texture(w, h, lumina::gfx::WIDE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+            let v = t2.create_view(&Default::default());
+            let more = app.frame(w, h, k, *t, Some((&v, lumina::gfx::WIDE)));
+            *wide.borrow_mut() = Some(t2);
+            more
+        } else {
+            app.frame(w, h, k, *t, None)
+        };
         if full.get() { cost.borrow_mut().push(s.elapsed().as_secs_f64() * 1000.0); }
         more
     };
@@ -343,6 +357,23 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
                 app.act(lumina::ui::Act::Show(lumina::ui::ShowAct::Start(Box::new(lumina::library::Moment { title: a[1].replace('_', " "), sub: "2026".into(), cover: ids[0], ids }))))
             }
             "noindex" => app.lib.user.no_index = true,
+            // export ID RECIPE: saves an edit, as Done in the editor does.
+            "export" => {
+                let m = app.lib.get(f(1) as u64).cloned().context("no such photo")?;
+                app.export(m, serde_json::from_str(line.splitn(3, ' ').nth(2).unwrap_or("{}"))?);
+            }
+            // hdr ROOM: the screen can be this many times brighter than white.
+            "hdr" => (app.ui.hdr.can, app.ui.hdr.room) = (true, f(1)),
+            "shot" if app.ui.hdr.can => {
+                (0..40).for_each(|_| { step(&mut app, &mut t, w, h, k); });
+                let t2 = wide.take().context("not wide yet")?;
+                let b = app.ui.gpu.dev.read_raw(&t2, 8)?;
+                let v: Vec<f32> = b.chunks_exact(2).map(|b| lumina::gfx::unhalf(u16::from_le_bytes([b[0], b[1]]))).collect();
+                let top = v.iter().copied().fold(0.0, f32::max);
+                println!("brightest {top:.2}");
+                // Scaled, so white is not the brightest there is.
+                super::save(out.join(format!("{}.jpg", a[1])).to_str().unwrap(), &Image { w, h, px: v.iter().map(|v| (v / top.max(1.0) * 255.0) as u8).collect() })?;
+            }
             "shot" => {
                 step(&mut app, &mut t, w, h, k);
                 super::save(out.join(format!("{}.jpg", a[1])).to_str().unwrap(), &app.ui.gpu.screenshot()?)?;

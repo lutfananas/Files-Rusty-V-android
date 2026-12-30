@@ -106,6 +106,27 @@ fn main() -> Result<()> {
             c.px.chunks_exact_mut(4).for_each(|p| (0..3).for_each(|i| p[i] = ((p[i] as u32 * p[3] as u32 + [40, 160, 90][i] * (255 - p[3] as u32)) / 255) as u8));
             save(arg(2), &c)?;
         }
+        // dng <photo> <out.dng> <scale> <exposure>: what a sensor would have seen, 1.6 stops of sky lost to white
+        "dng" => {
+            let i = open(arg(1))?;
+            let (k, ev): (f32, f32) = (arg(3).parse()?, arg(4).parse()?);
+            let (w, h) = ((i.w as f32 * k) as usize / 2 * 2, (i.h as f32 * k) as usize / 2 * 2);
+            let lin = |v: u8| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            let d = dng::dng(w, h, &dng::Shot { turn: 1, baseline: 0.0, lens: true }, |x, y| {
+                let p = (((y as f32 / k) as u32).min(i.h - 1) * i.w + ((x as f32 / k) as u32).min(i.w - 1)) as usize * 4;
+                std::array::from_fn(|c| { let v = lin(i.px[p + c]); v * (1.0 + 2.0 * v * v) * ev.exp2() })
+            });
+            std::fs::write(arg(2), d)?;
+        }
+        // raw <file> <out> <max>: developed, with its map of light beside it
+        "raw" => {
+            let t = std::time::Instant::now();
+            let p = lumina::raw::open(std::fs::File::open(arg(1))?, arg(3).parse()?)?;
+            println!("{}x{} deep {} light {:?} in {:?}", p.w, p.h, p.deep, p.gain.as_ref().map(|g| (g.w, g.h, g.cap)), t.elapsed());
+            let g = p.gain.as_ref().map(|g| Image { w: g.w, h: g.h, px: g.px.iter().flat_map(|v| [(gfx::unhalf(v[1]) / g.cap[1] * 255.0) as u8; 4]).collect() });
+            let i = p.plain().img;
+            save(arg(2), &match g { Some(g) => sheet(&[i.fit_within(1000), g.resized(i.fit_within(1000).w, i.fit_within(1000).h)], 2), None => i })?;
+        }
         // heal <photo> <out> x y w h (fractions), extend <photo> <out>
         "heal" => {
             let mut img = open(arg(1))?;
@@ -144,7 +165,7 @@ fn main() -> Result<()> {
         }
         "blur" => {
             let r = Recipe { blur: arg(3).parse()?, ..Default::default() };
-            save(arg(2), &lumina::ui::render(&dev, open(arg(1))?, &r)?)?;
+            save(arg(2), &lumina::ui::render(&dev, open(arg(1))?.into(), &r)?.0)?;
         }
         // music <out dir>
         "music" => std::thread::scope(|s| {

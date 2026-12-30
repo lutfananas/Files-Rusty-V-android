@@ -5,6 +5,7 @@ mod jvm;
 mod system;
 mod tilt;
 mod video;
+mod wide;
 
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
@@ -143,6 +144,9 @@ fn run(droid: AndroidApp) -> Result<()> {
     let mut tilt = tilt::Tilt::new(&droid);
     let mut app: Option<App> = None;
     let mut screen: Option<Screen> = None;
+    let mut wide: Option<wide::Wide> = None;
+    // When the screen was last asked how bright it can be, and how many plain frames followed a bright one.
+    let (mut asked, mut plain) = (0.0, 0);
     let mut beat = Beat { time: clock(), period: 1.0 / sys.refresh_rate().max(30.0) as f64 };
     let (mut running, mut alive, mut dirty) = (false, true, true);
     let mut keyboard_until = 0.0;
@@ -157,6 +161,9 @@ fn run(droid: AndroidApp) -> Result<()> {
             Some(Duration::ZERO)
         } else if typing || clock() < keyboard_until {
             Some(Duration::from_millis(30))
+        } else if wide.as_ref().is_some_and(|w| w.shown) {
+            // The room above white follows the brightness of the screen.
+            Some(Duration::from_millis(100))
         } else {
             None
         };
@@ -166,7 +173,7 @@ fn run(droid: AndroidApp) -> Result<()> {
             PollEvent::Wake => dirty |= WOKEN.swap(false, Relaxed),
             PollEvent::Main(e) => match e {
                 MainEvent::InitWindow { .. } => window_ready = true,
-                MainEvent::TerminateWindow { .. } => screen = None,
+                MainEvent::TerminateWindow { .. } => (wide, screen) = (None, None),
                 MainEvent::WindowResized { .. } | MainEvent::RedrawNeeded { .. } | MainEvent::ContentRectChanged { .. } | MainEvent::InsetsChanged { .. } | MainEvent::GainedFocus => {
                     sys.poll_insets();
                     dirty = true;
@@ -190,6 +197,9 @@ fn run(droid: AndroidApp) -> Result<()> {
                     }
                 }
                 MainEvent::Pause => {
+                    if wide.as_ref().is_some_and(|w| !w.shown) {
+                        wide = None;
+                    }
                     running = false;
                     tilt.on(false);
                     sys.live(Life::Behind);
@@ -203,6 +213,9 @@ fn run(droid: AndroidApp) -> Result<()> {
                     }
                 }
                 MainEvent::LowMemory => {
+                    if wide.as_ref().is_some_and(|w| !w.shown) {
+                        wide = None;
+                    }
                     if let Some(a) = &mut app {
                         a.ui.trim();
                     }
@@ -225,7 +238,9 @@ fn run(droid: AndroidApp) -> Result<()> {
                     app = Some(App::new(gpu, sys.clone(), Arc::new(move || crate::wake(&wake)), &["/system/fonts"]));
                     log::info!("ready in {:.0} ms", (clock() - t) * 1000.0);
                 }
-                screen = Some(Screen::new(&app.as_ref().unwrap().ui.gpu, surface, window)?);
+                let a = app.as_mut().unwrap();
+                screen = Some(Screen::new(&a.ui.gpu, surface, window)?);
+                a.ui.hdr.can = a.ui.gpu.adapter.get_info().backend == wgpu::Backend::Vulkan && sys.bright().is_some();
                 sys.poll_insets();
                 dirty = true;
             }
@@ -258,8 +273,42 @@ fn run(droid: AndroidApp) -> Result<()> {
             a.ui.light = l;
             dirty = true;
         }
+        if a.ui.hdr.on() && clock() - asked > 0.1 {
+            asked = clock();
+            let room = sys.bright().unwrap_or(1.0);
+            dirty |= (room - a.ui.hdr.room).abs() > 0.01;
+            a.ui.hdr.room = room;
+        }
         if !dirty {
             continue;
+        }
+        // Pictures brighter than white go to their own layer, for as long as there are any.
+        if a.ui.hdr.on() && a.ui.gpu.widen() {
+            if !wide.as_ref().is_some_and(|l| l.is(w, h)) {
+                wide = None; // the old one goes first
+                match wide::Wide::new(&inst, &a.ui.gpu, &s.window, w, h) {
+                    Ok(l) => wide = Some(l),
+                    Err(e) => {
+                        log::warn!("no light above white: {e:#}");
+                        a.ui.hdr.can = false;
+                    }
+                }
+            }
+            if let Some(l) = &mut wide {
+                let Some(frame) = l.begin(&a.ui.gpu) else {
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                };
+                a.ui.inset = sys.insets(scale);
+                let view = frame.texture.create_view(&Default::default());
+                dirty = a.frame(w, h, scale, beat.next(clock()), Some((&view, lumina::gfx::WIDE)));
+                l.present(&a.ui.gpu, frame, a.ui.hdr.top(), a.ui.hdr.want);
+                // The next frame may be a plain one again.
+                dirty |= !a.ui.hdr.on();
+                plain = 0;
+                sys.bars(a.light_bars(), a.immersive());
+                continue;
+            }
         }
         use wgpu::CurrentSurfaceTexture as C;
         let frame = match s.surface.get_current_texture() {
@@ -278,6 +327,16 @@ fn run(droid: AndroidApp) -> Result<()> {
         let view = frame.texture.create_view(&Default::default());
         dirty = a.frame(w, h, scale, beat.next(clock()), Some((&view, s.config.format)));
         a.ui.gpu.dev.queue.present(frame);
+        // The window is up to date again under the bright layer; give it a moment to arrive.
+        if let Some(l) = wide.as_mut().filter(|l| l.shown) {
+            plain += 1;
+            dirty = true;
+            if plain > 2 {
+                l.hide();
+            }
+        }
+        // Bright pictures wait for their layer.
+        dirty |= a.ui.hdr.on();
         count.0 += 1;
         if clock() - count.1 > 5.0 {
             log::debug!("{} frames in {:.1} s", count.0, clock() - count.1);

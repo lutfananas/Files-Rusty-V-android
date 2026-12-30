@@ -6,6 +6,7 @@ use android_activity::{AndroidApp, AndroidAppWaker, WindowManagerFlags};
 use anyhow::{Context, Result, anyhow, ensure};
 use jni::objects::{GlobalRef, JObject, JValue};
 use lumina::gfx::Image;
+use lumina::hdr::{Gain, Scale};
 use lumina::platform::{Access, Frames, Haptic, Media, Movie, MovieSpec, Platform, Song, Sound, Track, Tune, Video};
 use lumina::ui::Insets;
 use lumina::util::tr;
@@ -139,6 +140,7 @@ struct BitmapInfo {
     flags: u32,
 }
 const RGBA_8888: i32 = 1;
+const ALPHA_8: i32 = 8;
 const SRGB: i32 = 142_671_872;
 
 /// Decodes upright into sRGB, shrinking while decoding, which is far faster than after.
@@ -171,6 +173,25 @@ fn decode_fd(f: &File, max: u32) -> Option<Image> {
         }
         AImageDecoder_delete(d);
         ok.then_some(Image { w: tw as u32, h: th as u32, px })
+    }
+}
+/// A picture with one value for each point, as most light maps are.
+fn shades(env: &mut Env, b: &Obj) -> Option<Image> {
+    let (e, raw) = (env.get_raw().cast::<c_void>(), b.as_raw().cast::<c_void>());
+    let mut i = BitmapInfo::default();
+    // SAFETY: `b` is a live bitmap reference and is unlocked before returning.
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        if b.is_null() || AndroidBitmap_getInfo(e, raw, &mut i) != 0 || i.format != ALPHA_8 || AndroidBitmap_lockPixels(e, raw, &mut p) != 0 {
+            return None;
+        }
+        let mut px = Vec::with_capacity((i.w * i.h * 4) as usize);
+        for y in 0..i.h as usize {
+            let row = std::slice::from_raw_parts(p.cast::<u8>().add(y * i.stride as usize), i.w as usize);
+            px.extend(row.iter().flat_map(|v| [*v, *v, *v, 255]));
+        }
+        AndroidBitmap_unlockPixels(e, raw);
+        Some(Image { w: i.w, h: i.h, px })
     }
 }
 fn bitmap(env: &mut Env, b: &Obj) -> Option<Image> {
@@ -311,6 +332,20 @@ impl System {
             let d = obj(env, act, "getDisplay", "()Landroid/view/Display;", &[])?;
             Ok(call(env, &d, "getRefreshRate", "()F", &[])?.f()?)
         }).unwrap_or(60.0)
+    }
+    /// How many times brighter than white this screen can be right now; `None` if it cannot tell.
+    pub fn bright(&self) -> Option<f32> {
+        if let Some(v) = std::fs::read_to_string("/data/local/tmp/lumina-hdr").ok().and_then(|s| s.trim().parse().ok()) {
+            return Some(v); // for screens that only pretend
+        }
+        if self.sdk < 34 {
+            return None;
+        }
+        self.jvm.with(|env, act| {
+            let d = obj(env, act, "getDisplay", "()Landroid/view/Display;", &[])?;
+            ensure!(call(env, &d, "isHdrSdrRatioAvailable", "()Z", &[])?.z()?, "no extended brightness");
+            Ok(call(env, &d, "getHdrSdrRatio", "()F", &[])?.f()?)
+        }).ok().filter(|v| v.is_finite())
     }
     /// Asks for the fastest mode the panel has at its current resolution.
     pub fn prefer_fast_display(&self) {
@@ -643,6 +678,42 @@ impl Platform for System {
         }
         // Raw files and video covers come from the system's own previews.
         self.thumbnail(m, max.min(2048))
+    }
+    fn gain(&self, m: &Media) -> Option<Gain> {
+        if m.video || self.sdk < 34 {
+            return None;
+        }
+        let f = self.file(m).ok()?;
+        let g = self.jvm.with(|env, _| {
+            // Only the map is needed; the picture itself can be small.
+            let o = new(env, "android/graphics/BitmapFactory$Options", "()V", &[])?;
+            env.set_field(&o, "inSampleSize", "I", JValue::Int(if m.w.max(m.h) > 2048 { 2 } else { 1 }))?;
+            let fd = new(env, "java/io/FileDescriptor", "()V", &[])?;
+            env.set_field(&fd, "descriptor", "I", JValue::Int(f.as_raw_fd()))?;
+            let b = sobj(env, "android/graphics/BitmapFactory", "decodeFileDescriptor", "(Ljava/io/FileDescriptor;Landroid/graphics/Rect;Landroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;", &[(&fd).into(), (&JObject::null()).into(), (&o).into()])?;
+            ensure!(!b.is_null(), "not a picture");
+            let g = obj(env, &b, "getGainmap", "()Landroid/graphics/Gainmap;", &[])?;
+            if g.is_null() {
+                return Ok(None);
+            }
+            // Android 16 also knows maps that lead from bright to plain.
+            if self.sdk >= 36 && call(env, &g, "getGainmapDirection", "()I", &[])?.i()? != 0 {
+                return Ok(None);
+            }
+            let mut three = |name: &str| -> Result<[f32; 3]> {
+                let a: jni::objects::JFloatArray = obj(env, &g, name, "()[F", &[])?.into();
+                let mut v = [0.0; 3];
+                env.get_float_array_region(&a, 0, &mut v)?;
+                Ok(v)
+            };
+            let (min, max, gamma, sdr, hdr) = (three("getRatioMin")?, three("getRatioMax")?, three("getGamma")?, three("getEpsilonSdr")?, three("getEpsilonHdr")?);
+            let cap = [call(env, &g, "getMinDisplayRatioForHdrTransition", "()F", &[])?.f()?, call(env, &g, "getDisplayRatioForFullHdr", "()F", &[])?.f()?];
+            let c = obj(env, &g, "getGainmapContents", "()Landroid/graphics/Bitmap;", &[])?;
+            let i = shades(env, &c).or_else(|| bitmap(env, &c)).context("unusual map")?;
+            let s = Scale { min: min.map(f32::log2), max: max.map(f32::log2), gamma, off: [sdr[0], hdr[0]], cap: cap.map(f32::log2) };
+            Ok(Gain::new(&i, &s).filter(|_| (i.w > i.h) == (m.w > m.h) || i.w == i.h))
+        });
+        g.inspect_err(|e| log::warn!("light of {}: {e:#}", m.id)).ok()?
     }
     fn thumbnail(&self, m: &Media, px: u32) -> Option<Image> {
         let r = self.jvm.with(|env, act| {

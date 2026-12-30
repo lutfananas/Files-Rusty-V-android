@@ -31,7 +31,9 @@ with the same key. To use your own, set `LUMINA_KEYSTORE` and `LUMINA_KEYSTORE_P
 | Search | Dates, places, people, things, text in photos, captions, keywords and albums, in English and Indonesian |
 | Viewer | Paging, zoom, pull down to close, filmstrip, information sheet with captions, keywords and optional star ratings, video with scrubbing, lifting the subject out of a picture, Spatial Scenes that follow the tilt of the phone |
 | Live Text | Select, copy, look up and share the writing in a photo; open addresses, mail and phone numbers |
-| Live Photos | Motion Photos play while held or loop; save as video, bounce or long exposure |
+| Live Photos | Motion Photos play while held or loop, and still do after an edit; save as video, bounce or long exposure |
+| HDR | On screens that go above white (Android 14), photos with a gain map shine as they were taken, also while they are edited. Edits are saved as Ultra HDR JPEGs that look right everywhere |
+| Raw | DNG and the raw files of most cameras are developed at full resolution, with 10 bits for each colour and the light above white kept |
 | Slideshows | Six tunes made in Rust or a song from the phone, seven transitions, speed, repeat, save as a video |
 | Shared albums | Guests on the same Wi-Fi scan a code and look, react, comment and add photos in their browser |
 | Adjust | Auto, Enhance, 18 sliders, portrait blur, Spatial Reframing |
@@ -48,9 +50,15 @@ Recognition (people, things, text, documents, duplicates) and place names work o
 - Clean Up, Extend and Spatial Reframing run on small models inside the app. They continue what is
   around an area; they do not invent new objects, and Apple's larger models do better on hard cases.
 - No iCloud. Shared albums work on the local network, over plain HTTP, while the app is open.
-- Editing a Live Photo gives a still photo; the original keeps its motion.
-- HDR photos are shown and saved in standard range. Edits are saved at up to 8192 pixels on the
-  long side.
+- An edited Live Photo keeps its motion with looks, sliders, crop and markup. Clean Up, Extend and
+  Spatial Reframing change single pixels of the still picture, so they save it without motion, and
+  the app says so.
+- HDR is for photos. Video is played and saved in standard range.
+- Spatial Reframing saves a photo without its HDR light.
+- Edits, raw files among them, are saved at up to 8192 pixels on the long side, or less where the
+  graphics chip allows less.
+- Raw files in a format the raw library does not know open as the preview Android has of them, at
+  most 2048 pixels.
 - Apple's fonts, icons and names are not included; Inter and Framework7 Icons stand in for them.
 
 ## Code
@@ -70,4 +78,6 @@ cargo run -p lumina-lab -- app <folder of JPEGs> <script>   # script commands: c
 ## Licences
 
 Inter (OFL), Framework7 Icons (MIT), YuNet (MIT), SFace, MobileNetV2, U²-Net, LaMa, Depth Anything V2
-Small and PP-OCRv3 (Apache 2.0) keep their own licences, see `licenses/`. Place names © [GeoNames](https://www.geonames.org), CC BY 4.0.
+Small and PP-OCRv3 (Apache 2.0) keep their own licences, see `licenses/`. Raw files are read by
+[rawler](https://crates.io/crates/rawler) 0.8.0 (LGPL 2.1), unchanged; to use another version of it, change
+`crates/lumina/Cargo.toml` and build again. Place names © [GeoNames](https://www.geonames.org), CC BY 4.0.
