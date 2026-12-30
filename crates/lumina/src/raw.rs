@@ -376,7 +376,8 @@ fn inner(file: Vec<u8>, max: usize) -> Result<Photo> {
 
     // Half the size from two by two pixels: no pattern to solve, and four times as fast.
     let long = crop.d.w.max(crop.d.h);
-    let two = if long / 2 >= max && !xtrans { 2 } else { 1 };
+    // A sixteenth less than asked is close enough: many sensors are 4000-odd wide, screens want 2048.
+    let two = if long / 2 >= max - max / 16 && !xtrans { 2 } else { 1 };
     let (w, h) = (crop.d.w / two, crop.d.h / two);
     let (mw, mh) = (w.div_ceil(MAP), h.div_ceil(MAP));
     let mut px = vec![0u8; w * h * 4];
