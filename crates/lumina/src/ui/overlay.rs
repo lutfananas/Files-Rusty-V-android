@@ -277,9 +277,7 @@ impl App {
         }
         v.push(item("rectangle_stack_badge_plus", tr("Add to Album…", "Tambah ke Album…"), Act::Menu(M::AddTo)));
         v.push(item("person_2", tr("Add to Shared Album…", "Tambah ke Album Bersama…"), Act::Menu(M::AddShared)));
-        if single {
-            v.push(item("play_rectangle", tr("Play as Slideshow", "Putar sebagai Salindia"), Act::Op(Op::Play)));
-        }
+        v.push(item("play_rectangle", tr("Play as Slideshow", "Putar sebagai Salindia"), Act::Op(Op::Play)));
         if let Some(Nav { page: Page::Grid(g), .. }) = self.stacks[self.tab].last() {
             if let Source::Shared(a, _) = g.src {
                 v.push(item("minus", tr("Remove from Album", "Keluarkan dari Album"), Act::Sh(Sh::Out(a))));

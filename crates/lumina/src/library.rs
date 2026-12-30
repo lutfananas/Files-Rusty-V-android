@@ -573,7 +573,7 @@ impl Library {
     /// Every word must match something: date, place, person, album, caption, keyword, content, name.
     pub fn search(&self, q: &str) -> Vec<u64> {
         let q = q.to_lowercase().replace("hari ini", "today").replace("bulan ini", "thismonth").replace("this month", "thismonth");
-        let words: Vec<String> = q.split_whitespace().filter(|w| !matches!(*w, "di" | "in" | "at" | "on" | "the" | "pada" | "of" | "foto" | "photos" | "dan" | "and")).map(str::to_owned).collect();
+        let words: Vec<String> = q.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !matches!(*w, "di" | "in" | "at" | "on" | "the" | "pada" | "of" | "foto" | "photos" | "dan" | "and")).map(str::to_owned).collect();
         if words.is_empty() {
             return vec![];
         }
@@ -693,6 +693,10 @@ mod tests {
         assert_eq!(l.search("rani zebra"), Vec::<u64>::new());
         assert!(l.search("whatsapp").len() == 20);
         assert!(l.search("  ").is_empty());
+        l.index.seen.insert(9, Facts { text: "Telp 0812-3456-7890\nwww.tokomaju.co.id".into(), ..Default::default() });
+        assert_eq!(l.search("0812-3456"), vec![9]);
+        assert_eq!(l.search("www.tokomaju.co.id"), vec![9]);
+        assert!(l.search("-- ?").is_empty());
         assert_eq!(l.search("Hari ini").len() + l.search("yesterday").len(), 1); // the newest is one day old
     }
     #[test]

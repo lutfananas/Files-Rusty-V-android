@@ -1245,8 +1245,11 @@ impl App {
                 self.save_frame(items[0].clone(), at, None);
             }
             Op::Play => {
+                let days = ids.iter().filter_map(|i| self.lib.get(*i)).map(|m| m.taken);
+                let sub = days.clone().min().zip(days.max()).filter(|_| ids.len() > 1).map(|d| util::span(d.0, d.1, self.lib.offset)).unwrap_or_default();
                 let all = if ids.len() == 1 { self.viewer.as_ref().map_or(ids.clone(), |v| v.rest()) } else { ids.clone() };
-                let m = Moment { title: tr("Slideshow", "Salindia").into(), sub: String::new(), cover: ids[0], ids: all };
+                let m = Moment { title: tr("Slideshow", "Salindia").into(), sub, cover: ids[0], ids: all };
+                self.sel = None;
                 self.show_act(ShowAct::Start(Box::new(m)));
             }
             Op::KeepAsCover(a) => {
