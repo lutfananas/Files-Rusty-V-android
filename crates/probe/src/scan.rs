@@ -126,6 +126,9 @@ pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<Str
     step(Step::Root, &c);
 
     step(Step::System, &c);
+    // First of all, before other apps push it out of the log: what Lumina Camera wrote.
+    let own = sh.text("logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200");
+    r.text("lumina-camera.txt", &own)?;
     let props = sh.text("getprop");
     r.text("system/props.txt", &props)?;
     for (name, cmd) in [
