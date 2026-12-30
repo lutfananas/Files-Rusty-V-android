@@ -33,10 +33,14 @@ pub struct Hold {
     since: f64,
     root: bool,
     refused: bool,
+    /// When the window was asked lately.
+    asked: [f64; 3],
+    /// The owner is known to give root.
+    pub trusted: bool,
 }
 impl Hold {
     pub fn new(kept: u8) -> Self {
-        Hold { way: 0, kept, tried: 0, count: 0, quick: false, state: (false, false), since: 0.0, root: false, refused: false }
+        Hold { way: 0, kept, tried: 0, count: 0, quick: false, state: (false, false), since: 0.0, root: false, refused: false, asked: [f64::MIN; 3], trusted: false }
     }
     /// To be asked with every picture drawn, at `t` seconds. `on` while the camera gives pictures.
     pub fn step(&mut self, t: f64, on: bool, fast: bool) -> Option<Do> {
@@ -53,7 +57,8 @@ impl Hold {
                 return None;
             }
             self.tried = 0;
-            if self.way != self.kept {
+            // 0: it was fast without asking, which says nothing about the ways.
+            if self.way != 0 && self.way != self.kept {
                 self.kept = self.way;
                 return Some(Do::Keep(self.way));
             }
@@ -75,6 +80,10 @@ impl Hold {
         // Where root was what helped before, the others are not tried at length.
         let ways: &[u8] = if self.kept == ROOT { &[1, 1, ROOT] } else { &[1, 1, 2, 3, ROOT] };
         let way = ways.get(self.tried as usize - 1).copied().filter(|w| *w != ROOT || !self.refused).unwrap_or(1);
+        // The system slows it over and over: asking helps each time, but each time is seen.
+        let often = self.trusted && !self.refused && t - self.asked[0] < 25.0;
+        self.asked = [self.asked[1], self.asked[2], t];
+        let way = if often { ROOT } else { way };
         self.way = way;
         if way == ROOT {
             self.root = true;
@@ -138,6 +147,17 @@ mod tests {
         let mut h = Hold::new(ROOT);
         run(&mut h, 0.0, 1.0, |_, _| true);
         assert_eq!(run(&mut h, 1.0, 1.6, |_, _| false), [Do::Ask(1, 1), Do::Ask(1, 2), Do::Root(false)]);
+    }
+    #[test]
+    fn slowed_over_and_over_root_holds_it() {
+        for trusted in [false, true] {
+            let mut h = Hold::new(1);
+            h.trusted = trusted;
+            // Slow for a moment every three seconds.
+            let all = run(&mut h, 0.0, 15.0, |t, _| !(2.7..3.0).contains(&(t % 3.0)));
+            assert_eq!(all[..3], [Do::Ask(1, 1), Do::Ask(1, 2), Do::Ask(1, 3)]);
+            assert_eq!(all[3], if trusted { Do::Root(true) } else { Do::Ask(1, 4) });
+        }
     }
     #[test]
     fn without_root_it_goes_on_asking_now_and_then() {

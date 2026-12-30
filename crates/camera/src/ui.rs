@@ -63,6 +63,11 @@ fn stop(depth: f32) -> f32 {
     (16.0f32).powf(1.0 - depth) * 1.4f32.powf(depth)
 }
 
+/// The strips of `v` that a picture drawn at `p`, turned a little, may leave bare.
+fn bare(v: Rect, p: Rect, turn: f32) -> impl Iterator<Item = Rect> {
+    let i = p.inset(1.0 + turn.abs() * p.w.max(p.h) / 2.0);
+    [rect(v.x, v.y, i.x - v.x, v.h), rect(i.right(), v.y, v.right() - i.right(), v.h), rect(v.x, v.y, v.w, i.y - v.y), rect(v.x, i.bottom(), v.w, v.bottom() - i.bottom())].into_iter().filter(|b| b.w > 0.0 && b.h > 0.0)
+}
 /// From the drawn picture to the one taken, for a view that turned since.
 fn turned(s: &Shown) -> [[f32; 3]; 3] {
     let (n, c) = s.moved.turn.sin_cos();
@@ -262,21 +267,29 @@ impl App {
                 if let Some(u) = &under {
                     let (up, uq) = (self.moved(u, pair), PhotoParams { h: turned(u), ..q });
                     let t = self.gpu.dev.with_src(&t, u.tex.clone());
-                    let in_ = p.inset(1.0 + s.moved.turn.abs() * p.w.max(p.h) / 2.0);
-                    for bare in [rect(v.x, v.y, in_.x - v.x, v.h), rect(in_.right(), v.y, v.right() - in_.right(), v.h), rect(v.x, v.y, v.w, in_.y - v.y), rect(v.x, in_.bottom(), v.w, v.bottom() - in_.bottom())] {
-                        if bare.w > 0.0 && bare.h > 0.0 {
-                            self.cv.save();
-                            self.cv.clip(bare, 0.0);
-                            self.cv.photo(&t, up, 0.0, &uq);
-                            self.cv.restore();
-                        }
+                    for bare in bare(v, p, s.moved.turn) {
+                        self.cv.save();
+                        self.cv.clip(bare, 0.0);
+                        self.cv.photo(&t, up, 0.0, &uq);
+                        self.cv.restore();
                     }
                 }
                 q.h = turned(&s);
                 self.cv.photo(&self.gpu.dev.with_src(&t, s.tex.clone()), p, 0.0, &q);
             } else {
-                for s in under.iter().chain([&s]) {
-                    self.cv.image(&s.tex, self.moved(s, pair), 0.0, [0.0, 0.0, 1.0, 1.0], W, s.moved.turn);
+                // Behind the edges the picture moved away from, there is the one before.
+                if let Some(u) = &under {
+                    let up = self.moved(u, pair);
+                    for bare in bare(v, p, s.moved.turn) {
+                        self.cv.save();
+                        self.cv.clip(bare, 0.0);
+                        self.cv.picture(&u.tex, up, u.moved.turn);
+                        self.cv.restore();
+                    }
+                }
+                self.cv.picture(&s.tex, p, s.moved.turn);
+                if radius > 0.0 {
+                    self.cv.corners(v, radius, K);
                 }
             }
             (self.cur, self.under) = (Some(s), under);

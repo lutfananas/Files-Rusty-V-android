@@ -279,6 +279,21 @@ fn main() {
             .collect();
         all.sort_by(f64::total_cmp);
         println!("processor for a frame: {:.2} ms, slowest {:.2} ms", all[all.len() / 2], all[all.len() - 2]);
+        // Only good for comparing: here the processor plays the graphics chip.
+        p.app.gpu.lean = true;
+        let t = p.app.gpu.dev.texture(1268, 2756, wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let v = t.create_view(&Default::default());
+        let mut all: Vec<f64> = (0..40)
+            .map(|_| {
+                p.t += 1.0 / 120.0;
+                p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, Some((&v, t.format())));
+                let from = std::time::Instant::now();
+                p.app.gpu.dev.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                from.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        all.sort_by(f64::total_cmp);
+        println!("graphics for a frame: {:.1} ms", all[all.len() / 2]);
         (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
     }
     if go("zoom") {

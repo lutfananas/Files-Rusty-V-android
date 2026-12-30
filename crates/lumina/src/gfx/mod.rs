@@ -299,6 +299,8 @@ enum Cmd {
     Quads { range: std::ops::Range<u32>, tex: Option<Arc<Tex>> },
     Glass(std::ops::Range<u32>),
     Photo(usize),
+    /// One quad and what it may cover, in pixels.
+    Plain(u32, Arc<Tex>, [f32; 4]),
     Backdrop,
 }
 
@@ -515,6 +517,31 @@ impl Canvas {
         self.push(q, Some(tex.clone()));
     }
 
+    /// A picture that hides all beneath it, much cheaper than [`Canvas::image`]. It is cut off at
+    /// the edges of the clip, but not at its round corners; see [`Canvas::corners`].
+    pub fn picture(&mut self, tex: &Arc<Tex>, r: Rect, rot: f32) {
+        let mut q = self.base(r, 0.0, 5.0, Color([1.0; 4]));
+        q.uv = [0.0, 0.0, 1.0, 1.0];
+        q.extra[0] = rot;
+        if q.clip[2] > 0.0 && q.clip[3] > 0.0 {
+            self.cmds.push(Cmd::Plain(self.quads.len() as u32, tex.clone(), q.clip));
+            self.quads.push(q);
+        }
+    }
+    /// Rounds the corners of what was drawn in `r`, by painting what lies outside of them.
+    pub fn corners(&mut self, r: Rect, radius: f32, c: Color) {
+        let out = rect(r.x - radius, r.y - radius, r.w + 2.0 * radius, r.h + 2.0 * radius);
+        for (x, y) in [(r.x, r.y), (r.right() - radius, r.y), (r.x, r.bottom() - radius), (r.right() - radius, r.bottom() - radius)] {
+            self.save();
+            self.clip(rect(x, y, radius, radius), 0.0);
+            let mut q = self.base(out, radius * 2.0, 0.0, c.a(0.0));
+            q.color2 = c.0;
+            q.extra[1] = radius * self.scale * self.st.s;
+            self.push(q, None);
+            self.restore();
+        }
+    }
+
     /// The shape of a cut-out in one colour: its shadow or outline.
     pub fn silhouette(&mut self, tex: &Arc<Tex>, r: Rect, c: Color) {
         let mut q = self.base(r, 0.0, 5.0, c);
@@ -525,6 +552,27 @@ impl Canvas {
     /// Freezes what is drawn so far as the backdrop for glass and edge blur.
     pub fn backdrop(&mut self) {
         self.cmds.push(Cmd::Backdrop);
+    }
+    /// From which line to which the glass looks at what is behind it, if it is blurred this much.
+    fn looked_at(&self, most: f32, h: f32) -> Vec<(f32, f32)> {
+        // Each step of the blur reaches twice as far as the one before.
+        let far = 10.0 * most.max(0.0).ceil().exp2();
+        let glass = self.glasses.iter().map(|g| {
+            let two = if g.b[2] > 0.0 { (g.b[1], g.b[1] + g.b[3]) } else { (f32::MAX, f32::MIN) };
+            let far = far + g.optic[1].abs() + 2.0;
+            (g.a[1].min(two.0) - far, (g.a[1] + g.a[3]).max(two.1) + far)
+        });
+        let edges = self.quads.iter().filter(|q| q.params[2] == 8.0).map(|q| (q.rect[1] - far, q.rect[1] + q.rect[3] + far));
+        let mut all: Vec<_> = glass.chain(edges).map(|(a, b)| (a.max(0.0), b.min(h))).filter(|(a, b)| a < b).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut v: Vec<(f32, f32)> = vec![];
+        for (a, b) in all {
+            match v.last_mut() {
+                Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                _ => v.push((a, b)),
+            }
+        }
+        v
     }
     pub fn glass(&mut self, g: Glass) {
         let k = self.scale * self.st.s;
@@ -700,6 +748,7 @@ const MIPS: u32 = 6;
 /// How everything is drawn onto one kind of target.
 struct Set {
     quad: wgpu::RenderPipeline,
+    plain: wgpu::RenderPipeline,
     glass: wgpu::RenderPipeline,
     down: wgpu::RenderPipeline,
     photo: wgpu::RenderPipeline,
@@ -708,6 +757,7 @@ impl Set {
     fn new(dev: &Device, main: &wgpu::BindGroupLayout, src: &wgpu::BindGroupLayout, ui: &wgpu::ShaderModule, blur: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> Self {
         let d = &dev.device;
         Set {
+            plain: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "plain_fs", format, blend: false, vec4s: 7, strip: true }),
             quad: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "quad_fs", format, blend: true, vec4s: 7, strip: true }),
             glass: pipeline(d, PipeDesc { layouts: &[Some(main)], shader: ui, vs: "glass_vs", fs: "glass_fs", format, blend: true, vec4s: 6, strip: true }),
             down: pipeline(d, PipeDesc { layouts: &[Some(src)], shader: blur, vs: "blit_vs", fs: "down_fs", format, blend: false, vec4s: 0, strip: false }),
@@ -1138,7 +1188,19 @@ impl Renderer {
         // takes the same pixels. It saves the chip from moving a whole screen in and out twice.
         let last = cv.cmds.iter().rposition(|c| matches!(c, Cmd::Backdrop)).map_or(0, |n| n + 1);
         let direct = out.filter(|o| !wide && o.1 == SCENE).map(|o| o.0);
-        let draw = |p: &mut wgpu::RenderPass, main: &wgpu::BindGroup, cmds: &[Cmd]| {
+        // `half`: into the picture for the blur, and there only from one line of the screen to another.
+        let draw = |p: &mut wgpu::RenderPass, main: &wgpu::BindGroup, cmds: &[Cmd], half: Option<(f32, f32)>| {
+            let all = [0.0, 0.0, w as f32, h as f32];
+            let within = |[x, y, bw, bh]: [f32; 4]| {
+                let (top, bottom) = half.unwrap_or((0.0, h as f32));
+                let (tw, th) = if half.is_some() { ((w / 2).max(64), (h / 2).max(64)) } else { (w, h) };
+                let (kx, ky) = (tw as f32 / w as f32, th as f32 / h as f32);
+                let edge = |v: f32, k: f32, most: u32| ((v * k).round().max(0.0) as u32).min(most);
+                let (l, r, t, b) = (edge(x, kx, tw), edge(x + bw, kx, tw), edge(y.max(top), ky, th), edge((y + bh).min(bottom), ky, th));
+                (l < r && t < b).then(|| (l, t, r - l, b - t))
+            };
+            let Some(full) = within(all) else { return };
+            p.set_scissor_rect(full.0, full.1, full.2, full.3);
             for c in cmds {
                 match c {
                     Cmd::Quads { range, tex } => {
@@ -1162,16 +1224,35 @@ impl Renderer {
                             p.draw(0..4, 0..1);
                         }
                     }
+                    Cmd::Plain(n, tex, clip) => {
+                        if let Some(s) = within(*clip) {
+                            p.set_scissor_rect(s.0, s.1, s.2, s.3);
+                            p.set_pipeline(&set.plain);
+                            p.set_bind_group(0, main, &[]);
+                            p.set_bind_group(1, &tex.bind, &[]);
+                            p.set_vertex_buffer(0, self.quad_buf.slice(..));
+                            p.draw(0..4, *n..*n + 1);
+                            p.set_scissor_rect(full.0, full.1, full.2, full.3);
+                        }
+                    }
                     Cmd::Backdrop => {}
                 }
             }
         };
-        let soften = |enc: &mut wgpu::CommandEncoder, levels: std::ops::Range<usize>| {
+        let soften = |enc: &mut wgpu::CommandEncoder, levels: std::ops::Range<usize>, bands: &[(f32, f32)]| {
             for m in levels {
+                let (mw, mh) = (((w / 2).max(64) >> m).max(1), ((h / 2).max(64) >> m).max(1));
                 let mut p = pass(enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK), None);
                 p.set_pipeline(&set.down);
                 p.set_bind_group(0, &t.down[m], &[]);
-                p.draw(0..3, 0..1);
+                for (top, bottom) in bands {
+                    let line = |v: f32| (v / h as f32 * mh as f32).clamp(0.0, mh as f32);
+                    let (a, b) = (line(*top).floor() as u32, line(*bottom).ceil() as u32);
+                    if a < b {
+                        p.set_scissor_rect(0, a, mw, b - a);
+                        p.draw(0..3, 0..1);
+                    }
+                }
             }
         };
         let behind = &cv.cmds[..last.saturating_sub(1)];
@@ -1179,10 +1260,16 @@ impl Renderer {
             // How blurred the glass wants it decides how small it has to get.
             let most = cv.glasses.iter().map(|g| g.optic[2]).chain(cv.quads.iter().filter(|q| q.params[2] == 8.0).map(|q| q.extra[3])).reduce(f32::max);
             if let Some(most) = most {
-                draw(&mut pass(&mut enc, &t.pyramid[0], load, stamp(true, false)), &t.early, behind);
-                soften(&mut enc, 1..(most.max(0.0).ceil() as usize + 1).min(MIPS as usize));
+                let bands = cv.looked_at(most, h as f32);
+                {
+                    let mut p = pass(&mut enc, &t.pyramid[0], load, stamp(true, false));
+                    for b in &bands {
+                        draw(&mut p, &t.early, behind, Some(*b));
+                    }
+                }
+                soften(&mut enc, 1..(most.max(0.0).ceil() as usize + 1).min(MIPS as usize), &bands);
             }
-            draw(&mut pass(&mut enc, v, load, stamp(most.is_none(), true)), &t.main, &cv.cmds);
+            draw(&mut pass(&mut enc, v, load, stamp(most.is_none(), true)), &t.main, &cv.cmds, None);
         } else {
             loop {
                 let end = cv.cmds[i..].iter().position(|c| matches!(c, Cmd::Backdrop)).map_or(cv.cmds.len(), |n| i + n);
@@ -1197,14 +1284,14 @@ impl Renderer {
                         p.set_bind_group(0, &t.blit, &[]);
                         p.draw(0..3, 0..1);
                     }
-                    draw(&mut p, &t.main, &cv.cmds[i..end]);
+                    draw(&mut p, &t.main, &cv.cmds[i..end], None);
                 }
                 if end == cv.cmds.len() {
                     break;
                 }
                 i = end + 1;
                 load = wgpu::LoadOp::Load;
-                soften(&mut enc, 0..MIPS as usize);
+                soften(&mut enc, 0..MIPS as usize, &[(0.0, h as f32)]);
             }
         }
         if let Some((view, _)) = out.filter(|_| direct.is_none()) {
@@ -1279,6 +1366,41 @@ mod tests {
             let (most, sum) = (all.clone().max().unwrap(), all.map(|d| d as f64).sum::<f64>() / a.px.len() as f64);
             println!("{blur:?}: at most {most}, {sum:.3} on average");
             assert!(if blur.is_none() { most <= 1 } else { most <= 20 && sum < 0.5 }, "{blur:?}: {most} {sum}");
+        }
+    }
+    #[test]
+    fn plain_pictures_look_the_same() {
+        let mut g = Renderer::new(&instance(), None).unwrap();
+        let mut cv = Canvas::new(&[]);
+        let t = g.dev.texture(320, 640, SCENE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let v = t.create_view(&Default::default());
+        let px = (0..80 * 60).flat_map(|i| [(i % 80 * 3) as u8, (i / 80 * 4) as u8, 90, 255]).collect();
+        let tex = g.dev.upload_soft(&Image { w: 80, h: 60, px });
+        for (rot, blur) in [(0.0, 0.7), (0.03, 0.7), (0.0, 3.0)] {
+            let mut draw = |plain: bool| {
+                g.lean = plain;
+                cv.begin(320, 640, 1.0);
+                let view = rect(0.0, 40.0, 320.0, 500.0);
+                cv.save();
+                cv.clip(view, 22.0);
+                let r = rect(-40.0, 30.0, 420.0, 530.0);
+                if plain { cv.picture(&tex, r, rot) } else { cv.image(&tex, r, 0.0, [0.0, 0.0, 1.0, 1.0], Color([1.0; 4]), rot) }
+                cv.restore();
+                if plain {
+                    cv.corners(view, 22.0, Color::BLACK);
+                }
+                cv.backdrop();
+                for y in [60.0, 480.0] {
+                    cv.glass(Glass { blur, ..Glass::new(rect(20.0, y, 100.0, 50.0), 25.0, Color([0.1, 0.1, 0.1, 0.3])) });
+                }
+                g.render(&mut cv, 320, 640, Color::BLACK, [0.0, -1.0, 1.0], Some((&v, SCENE)));
+                g.dev.read(&t).unwrap()
+            };
+            let (a, b) = (draw(false), draw(true));
+            let all = a.px.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b));
+            let (most, sum) = (all.clone().max().unwrap(), all.map(|d| d as f64).sum::<f64>() / a.px.len() as f64);
+            println!("turned {rot}, blur {blur}: at most {most}, {sum:.3} on average");
+            assert!(most <= 20 && sum < 0.4, "{rot} {blur}: {most} {sum}");
         }
     }
     #[test]

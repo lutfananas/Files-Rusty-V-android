@@ -93,7 +93,7 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 |---|---|
 | Modes | Time-lapse, slo-mo, video, photo, portrait, panorama; hold the shutter for a film, drag it for a burst |
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
-| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the name of the app the driver is told it works for, the maker's number for filming, without steadying), each on a freshly opened camera and measured for less than a second, and the first that really gives 60 is remembered for each size. Why the name: Xiaomi's driver has a list of apps whose frame rate it lets choose the sensor's mode (`misensormodesettings.json`), and its own setting for that, `com.xiaomi.sessionparams.clientName`, is open to every app. Whether this is enough on the phone it was made for is not confirmed yet. A recording waits until the session has proven itself. If none does, the app films at 30 and says so |
+| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the name of the app the driver is told it works for, the maker's number for filming, without steadying), each on a freshly opened camera and measured for less than a second, and the first that really gives 60 is remembered for each size. Why the name: Xiaomi's driver has a list of apps whose frame rate it lets choose the sensor's mode (`misensormodesettings.json`), and its own setting for that, `com.xiaomi.sessionparams.clientName`, is open to every app. On the phone it was made for this gives 60, in 4K and in HD. A recording waits until the session has proven itself. If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
 
@@ -110,9 +110,12 @@ speed between two refreshes went from 10 – 19 % to about 0.5 % (`shots … zoo
 
 Drawing at 120: a refresh leaves 8.3 ms. Pictures go to the graphics chip on the thread they come on, through memory
 that is kept. What lies behind the glass is drawn small for the blur and once onto the screen itself, never into a
-large picture of its own. The drawing thread stays on the fast cores; it and the graphics chip both report their times to Android's
+large picture of its own, and only where there is glass. The camera's picture has a shader that does nothing but
+look it up, and what it hides is not drawn. Together this took more than half of the graphics chip's work away in
+the lab (`shots … cost`). The drawing thread stays on the fast cores; it and the graphics chip both report their times to Android's
 performance service. If one refresh in twenty is still missed, the app asks for root once, to give its threads a
-least clock (`uclampset`; Android refuses this to plain apps).
+least clock (`uclampset`; Android refuses this to plain apps), and on MediaTek the graphics chip one as well, given
+back when the app leaves the foreground.
 `adb logcat -s LuminaCamera` tells every ten seconds where the time went.
 
 Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/camera/src/hold.rs`

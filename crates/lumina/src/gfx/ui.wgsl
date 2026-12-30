@@ -53,9 +53,14 @@ fn quad_vs(@builtin(vertex_index) vi: u32,
     if (params.z > 5.5 && params.z < 6.5) { grow = extra.y * 2.0 + 1.0; }
     if (params.z > 0.5 && params.z < 2.5) { grow = 0.0; }
     let half = rect.zw * 0.5;
-    let local = (c * 2.0 - 1.0) * (half + grow);
+    var local = (c * 2.0 - 1.0) * (half + grow);
     let cs = cos(extra.x); let sn = sin(extra.x);
-    let world = rect.xy + half + vec2f(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
+    var world = rect.xy + half + vec2f(local.x * cs - local.y * sn, local.x * sn + local.y * cs);
+    if (extra.x == 0.0) {
+        // Nothing is worked out for places that would be cut off anyway.
+        world = clamp(world, clip.xy - 1.0, clip.xy + clip.zw + 1.0);
+        local = world - rect.xy - half;
+    }
     o.pos = ndc(world);
     o.world = world;
     o.local = local;
@@ -102,7 +107,7 @@ fn blurred(uv: vec2f, lod: f32) -> vec3f {
 fn quad_fs(i: QOut) -> @location(0) vec4f {
     let kind = i32(i.params.z + 0.5);
     let clip = clip_cover(i.world, i.clip, i.params.y);
-    if (clip <= 0.0) { discard; }
+    if (clip <= 0.0) { return vec4f(0.0); }
     let d = sd_rr(i.local, i.half, i.params.x);
     let alpha = i.extra.z * clip;
     var c = i.color;
@@ -161,6 +166,13 @@ fn quad_fs(i: QOut) -> @location(0) vec4f {
             return col * (cover(d) * alpha);
         }
     }
+}
+
+// A picture without holes, edges or see-through parts: the least work there is. What it may cover
+// is up to the scissors.
+@fragment
+fn plain_fs(i: QOut) -> @location(0) vec4f {
+    return vec4f(textureSampleLevel(tex, smp, i.uv, 0.0).rgb, 1.0);
 }
 
 // ---------------------------------------------------------------- liquid glass

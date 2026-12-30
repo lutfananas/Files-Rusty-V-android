@@ -119,13 +119,16 @@ struct Keeper {
     root: Option<Held>,
     /// Whether the owner has let this app have root: `None` as long as nobody asked.
     trust: Option<bool>,
+    /// The graphics chip once was too slow for the screen: it needs a least clock.
+    slow: bool,
 }
 impl Keeper {
     fn new(env: Env) -> Self {
         let file = env.droid.internal_data_path().map(|d| d.join("screen"));
         let kept = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         let trust = env.droid.internal_data_path().and_then(|d| std::fs::read_to_string(d.join("root")).ok()).map(|s| s == "1").or((kept == camera::hold::ROOT).then_some(true));
-        Keeper { env, file, hold: Hold::new(kept), root: None, trust }
+        let slow = env.droid.internal_data_path().is_some_and(|d| d.join("slow").exists());
+        Keeper { env, file, hold: Hold::new(kept), root: None, trust, slow }
     }
     /// The answer came.
     fn trusted(&mut self, yes: bool) {
@@ -138,6 +141,15 @@ impl Keeper {
     }
     /// The screen is fast and the app does not keep up: root can keep the clocks from going down.
     fn hurry(&mut self) -> Option<&'static str> {
+        if !self.slow && self.trust != Some(false) {
+            self.slow = true;
+            if let Some(d) = self.env.droid.internal_data_path() {
+                let _ = std::fs::write(d.join("slow"), "");
+            }
+        }
+        if let Some(r) = &self.root {
+            r.fast_graphics();
+        }
         if self.root.is_some() || self.trust.is_some() {
             return None;
         }
@@ -151,12 +163,19 @@ impl Keeper {
             return None;
         }
         match self.root.as_ref().map(|r| (r.granted(), r.alive())) {
-            None if on && self.trust == Some(true) => self.root = Some(Held::new()),
+            None if on && self.trust == Some(true) => {
+                let r = Held::new();
+                if self.slow {
+                    r.fast_graphics();
+                }
+                self.root = Some(r);
+            }
             // While the owner makes up their mind there is nothing to do but wait.
             Some((false, true)) => return None,
             Some((yes, _)) => self.trusted(yes),
             None => {}
         }
+        self.hold.trusted = self.trust == Some(true);
         let d = self.hold.step(droid::shell::clock(), on, now > best * 0.9)?;
         droid::log::info!("screen: at {now:.0} of {best:.0}: {d:?}");
         match d {
