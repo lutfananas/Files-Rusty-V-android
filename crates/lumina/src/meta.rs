@@ -14,6 +14,8 @@ pub struct Meta {
     pub aperture: String,
     pub shutter: String,
     pub geo: Option<(f32, f32)>,
+    /// How many bytes before the end of the file the video of a Live Photo begins.
+    pub motion: Option<u64>,
 }
 
 /// Keeps whatever is readable: phones often write slightly broken thumbnail directories.
@@ -23,8 +25,46 @@ fn parse(head: &[u8]) -> Option<exif::Exif> {
     r.read_from_container(&mut Cursor::new(head)).or_else(|e| e.distill_partial_result(|_| ())).ok()
 }
 
+/// Live Photos of Android phones carry their video behind the picture, and say so in an XML note.
+pub fn motion(head: &[u8]) -> Option<u64> {
+    let find = |b: &[u8], n: &[u8]| b.windows(n.len()).position(|w| w == n);
+    let from = find(head, b"<x:xmpmeta")?;
+    let x = &head[from..];
+    let x = String::from_utf8_lossy(&x[..find(x, b"</x:xmpmeta").unwrap_or(x.len())]);
+    // A value stands in an attribute or in an element of its own.
+    fn value<'a>(x: &'a str, k: &str) -> Option<&'a str> {
+        x.match_indices(k).find_map(|(i, _)| {
+            let t = x[i + k.len()..].trim_start();
+            match t.as_bytes().first()? {
+                b'=' => t[1..].trim_start().get(1..)?.split(['"', '\'']).next(),
+                b'>' => t[1..].split('<').next(),
+                _ => None,
+            }
+        })
+    }
+    let yes = |k: &str| value(&x, k).is_some_and(|v| v.trim() == "1");
+    if yes(":MicroVideo") {
+        return value(&x, ":MicroVideoOffset")?.trim().parse().ok().filter(|v| *v > 0);
+    }
+    if !yes(":MotionPhoto") {
+        return None;
+    }
+    // The parts of the file in order. The video is one of them, usually the last.
+    let mut left = None;
+    for item in x.split("<rdf:li").skip(1) {
+        let long: u64 = value(item, ":Length").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        if value(item, ":Semantic") == Some("MotionPhoto") {
+            left = Some(long);
+        } else if let Some(l) = &mut left {
+            *l += long;
+        }
+    }
+    left.filter(|v| *v > 0)
+}
+
 pub fn read(head: &[u8]) -> Meta {
-    let Some(e) = parse(head) else { return Meta::default() };
+    let motion = motion(head);
+    let Some(e) = parse(head) else { return Meta { motion, ..Default::default() } };
     let text = |t: Tag| match e.get_field(t, In::PRIMARY).map(|f| &f.value) {
         Some(Value::Ascii(v)) => v.first().map(|b| String::from_utf8_lossy(b).trim_matches(['\0', ' ']).to_owned()).unwrap_or_default(),
         _ => String::new(),
@@ -51,6 +91,7 @@ pub fn read(head: &[u8]) -> Meta {
         _ => None,
     };
     Meta {
+        motion,
         taken,
         camera,
         lens: text(Tag::LensModel),
@@ -103,6 +144,10 @@ pub fn jpeg(img: &crate::gfx::Image, quality: u8, exif: Option<&[u8]>) -> anyhow
     Ok(out)
 }
 
+pub fn unjpeg(d: &[u8]) -> anyhow::Result<crate::gfx::Image> {
+    let i = image::load_from_memory(d)?.to_rgba8();
+    Ok(crate::gfx::Image { w: i.width(), h: i.height(), px: i.into_raw() })
+}
 pub fn png(img: &crate::gfx::Image) -> anyhow::Result<Vec<u8>> {
     let mut p = tiny_skia::Pixmap::new(img.w, img.h).ok_or_else(|| anyhow::anyhow!("empty image"))?;
     for (d, s) in p.pixels_mut().iter_mut().zip(img.px.chunks_exact(4)) {
@@ -157,5 +202,16 @@ mod tests {
     fn junk_is_not_metadata() {
         assert_eq!(read(b"not a picture"), Meta::default());
         assert!(exif_for_copy(&[]).is_none());
+    }
+    #[test]
+    fn live_photos_are_recognised() {
+        let x = |b: &str| motion(format!("\u{0}junk<x:xmpmeta xmlns:x='adobe:ns:meta/'>{b}</x:xmpmeta> more").as_bytes());
+        let li = |s: &str, l: u32| format!("<rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"x\" Item:Semantic=\"{s}\" Item:Length=\"{l}\"/></rdf:li>");
+        assert_eq!(x("<rdf:Description GCamera:MicroVideo=\"1\" GCamera:MicroVideoVersion=\"1\" GCamera:MicroVideoOffset=\"4711\"/>"), Some(4711));
+        assert_eq!(x(&format!("<rdf:Description Camera:MotionPhotoVersion=\"1\" Camera:MotionPhoto=\"1\">{}{}</rdf:Description>", li("Primary", 0), li("MotionPhoto", 900))), Some(900));
+        assert_eq!(x(&format!("<a Camera:MotionPhoto=\"1\"/>{}{}{}", li("Primary", 5), li("MotionPhoto", 900), li("Other", 30))), Some(930));
+        assert_eq!(x(&format!("<a Camera:MotionPhoto=\"0\"/>{}", li("MotionPhoto", 900))), None);
+        assert_eq!(x("<Camera:MicroVideo>1</Camera:MicroVideo><Camera:MicroVideoOffset>77</Camera:MicroVideoOffset>"), Some(77));
+        assert_eq!((motion(b""), motion(b"<x:xmpmeta"), x("<a Camera:MotionPhoto=")), (None, None, None));
     }
 }

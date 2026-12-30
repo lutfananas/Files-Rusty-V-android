@@ -29,6 +29,10 @@ pub struct Viewer {
     strip: f32,      // position in photos, follows `i`
     scrubbing: bool,
     muted: bool,
+    /// The photo as it lies on screen.
+    shown: Rect,
+    text: Option<live::Reading>,
+    motion: Option<live::Motion>,
 }
 struct Player {
     id: u64,
@@ -87,6 +91,9 @@ impl Viewer {
             lift_x: Spring::new(0.0, 0.42, 0.62),
             scrubbing: false,
             muted: false,
+            shown: Rect::default(),
+            text: None,
+            motion: None,
         }
     }
     pub fn id(&self) -> Option<u64> {
@@ -117,6 +124,23 @@ impl Viewer {
             p.playing = false;
             p.v.play(false);
         }
+    }
+    /// A Live Photo plays differently from now on.
+    pub fn still_again(&mut self) {
+        self.motion.iter_mut().for_each(|m| m.stop());
+    }
+    pub fn moved(&mut self, plat: &Arc<dyn Platform>, id: u64, f: &std::path::Path, ms: u32) {
+        if let Some(m) = self.motion.as_mut().filter(|m| m.id == id) {
+            m.ready(plat, f, ms);
+        }
+    }
+    /// Closes what lies over the photo. False if there was nothing.
+    pub fn back(&mut self) -> bool {
+        match self.text.as_mut().filter(|t| t.x.to > 0.0) {
+            Some(t) => t.x.to = 0.0,
+            None => return false,
+        }
+        true
     }
     /// Where the video stands, in milliseconds.
     pub fn time(&self) -> u32 {
@@ -229,6 +253,12 @@ impl Viewer {
     pub fn drag(&mut self, a: &mut App, id: u32, d: Dr) {
         let s = a.ui.cv.screen();
         match id {
+            D_TEXT => {
+                if let Some(t) = &mut self.text {
+                    t.drag(self.shown, d);
+                }
+                return;
+            }
             D_STRIP => {
                 match d.ph {
                     Ph::Begin => self.scrubbing = true,
@@ -347,6 +377,9 @@ impl Viewer {
         match act {
             Act::ViewTap => {
                 let (x, y) = a.ui.finger;
+                if let Some(t) = self.text.as_mut().filter(|t| t.x.to > 0.0) {
+                    return t.tap(self.shown, x, y);
+                }
                 if !matches!(self.lift, Lift::None) {
                     self.lift = Lift::None;
                     self.lift_x.to = 0.0;
@@ -357,8 +390,33 @@ impl Viewer {
                     _ => self.pending_tap = Some((now, x, y)),
                 }
             }
+            Act::Text(t) => match self.text.take() {
+                Some(mut r) => {
+                    a.text_act(&mut r, t);
+                    self.text = Some(r);
+                }
+                None => {
+                    let Some(id) = self.id() else { return };
+                    let Some(lines) = a.reading(id).filter(|l| !l.is_empty()) else { return };
+                    a.ui.haptic(Haptic::Tap);
+                    let mut x = Spring::new(0.0, 0.30, 1.0);
+                    x.to = 1.0;
+                    self.pending_tap = None;
+                    self.info.to = 0.0;
+                    self.text = Some(live::Reading { id, lines, sel: None, x });
+                }
+            },
             Act::ViewHold => {
                 let Some(id) = self.id() else { return };
+                if self.text.is_some() {
+                    return;
+                }
+                if a.meta(id).is_some_and(|m| m.motion.is_some()) {
+                    a.ui.haptic(Haptic::Tap);
+                    self.pending_tap = None;
+                    self.motion = a.motion(id, false);
+                    return;
+                }
                 let Some(m) = a.lib.get(id).filter(|m| !m.video).cloned() else { return };
                 if self.info.to > 0.0 {
                     return;
@@ -583,8 +641,35 @@ impl Viewer {
         let dim = if lx > 0.0 { Color::WHITE.mix(Color::hex(0x7a7a7a), lx.min(1.0)) } else { Color::WHITE };
         self.still(a, &m, r, radius, self.zoom.x > 1.6, dim);
         self.draw_scene(a, id, r, closing);
+        self.shown = r;
         if m.video {
             self.draw_video(a, &m, r, radius);
+        }
+        // A Live Photo moves while the finger rests on it, or all the time if it is set to loop.
+        let calm = !closing && o > 0.98 && self.x.x.abs() < 0.5 && !self.scrubbing;
+        if self.motion.as_ref().is_some_and(|v| v.id != id) || !calm {
+            self.motion = None;
+        }
+        if calm && self.motion.is_none() && a.lib.user.loops.contains(&id) && a.editor.is_none() {
+            self.motion = a.motion(id, true);
+        }
+        if let Some(v) = &mut self.motion {
+            let held = a.ui.press.is_some();
+            if !v.draw(&mut a.ui, r, held) {
+                self.motion = None;
+            }
+        }
+        if let Some(t) = &mut self.text {
+            a.ui.run(&mut t.x);
+            if t.id != id || !calm {
+                t.x.to = 0.0;
+            }
+            if t.id == id {
+                t.draw(&mut a.ui.cv, r, a.ui.th.blue);
+            }
+            if t.x.to == 0.0 && t.x.x < 0.01 {
+                self.text = None;
+            }
         }
         if finding {
             let t0 = if let Lift::Finding(_, t0) = &self.lift { *t0 } else { 0.0 };
@@ -616,6 +701,9 @@ impl Viewer {
             a.ui.hit(s, What::Block);
             a.ui.hit(s, What::Drag(D_VIEW, Axis::Any));
             a.ui.hit(s, What::Hold(Act::ViewTap, Act::ViewHold));
+            if self.text.as_ref().is_some_and(|t| t.x.to > 0.0) {
+                a.ui.hit(s, What::Drag(D_TEXT, Axis::Any));
+            }
         }
         if let Some((t0, on)) = &mut self.heart {
             if *t0 < 0.0 {
@@ -747,6 +835,13 @@ impl Viewer {
             let on = self.scene.as_ref().is_some_and(|s| s.x.to > 0.5);
             a.ui.round_icon(s.w - 38.0, top + 82.0, 40.0, "cube", 20.0, if on { a.ui.th.blue } else { l }, Act::Scene);
         }
+        if a.meta(m.id).is_some_and(|x| x.motion.is_some()) {
+            let r = rect(16.0, top + 64.0, 82.0, 32.0);
+            a.ui.glass_button(r, Act::Menu(M::Live));
+            a.ui.cv.icon(if a.lib.user.loops.contains(&m.id) { "repeat" } else { "smallcircle_circle" }, r.x + 18.0, r.cy(), 17.0, l);
+            a.ui.cv.label("LIVE", r.x + 32.0, r.cy(), 12.5, 700, l, Align::Left);
+            a.ui.cv.icon("chevron_down", r.right() - 13.0, r.cy(), 9.0, l);
+        }
         // Date over place, or date over time.
         let when = util::friendly(m.taken, a.lib.now, a.lib.offset);
         let (hh, mm) = util::clock(m.taken, a.lib.offset);
@@ -811,7 +906,16 @@ impl Viewer {
         }
         if info < 0.6 {
             a.ui.cv.fade(1.0 - info * 1.6);
-            a.talk_pill(m.id, bottom - 26.0 - if m.video { 120.0 } else { 112.0 });
+            let y = bottom - 26.0 - if m.video { 120.0 } else { 112.0 };
+            // Writing in the photo can be selected.
+            if !m.video && self.x.x == 0.0 && a.reading(m.id).is_some_and(|l| !l.is_empty()) {
+                let on = self.text.as_ref().is_some_and(|t| t.x.to > 0.0);
+                a.ui.round_icon(s.w - 38.0, y, 40.0, "doc_text_viewfinder", 21.0, if on { a.ui.th.blue } else { l }, Act::Text(live::Tx::Toggle));
+            }
+            match self.text.as_ref().filter(|t| t.x.to > 0.0) {
+                Some(t) => a.text_menu(t, y - 52.0),
+                None => a.talk_pill(m.id, y),
+            }
             if m.video && self.video.is_some() {
                 self.draw_timeline(a, bottom - 26.0 - 62.0);
             } else if self.ids.len() > 1 {
@@ -891,12 +995,13 @@ impl Viewer {
         y += ch + 14.0;
         // Rating
         let stars = a.lib.user.rating.get(&m.id).copied().unwrap_or(0);
-        for n in 1..=5u8 {
+        let rate = a.lib.user.stars || stars > 0;
+        for n in 1..=if rate { 5u8 } else { 0 } {
             let cx = x + 11.0 + (n - 1) as f32 * 32.0;
             a.ui.cv.icon(if n <= stars { "star_fill" } else { "star" }, cx, y + 10.0, 21.0, if n <= stars { Color::hex(0xFFB800) } else { th.faint });
             a.ui.tap(rect(cx - 16.0, y - 8.0, 32.0, 38.0), Act::Rate(n));
         }
-        y += 38.0;
+        y += if rate { 38.0 } else { 0.0 };
         a.ui.cv.fill(rect(x, y, w, 0.7), th.sep);
         y += 14.0;
         // Date

@@ -91,6 +91,8 @@ impl Platform for Lab {
         Ok(0)
     }
     fn share(&self, items: &[Media]) { println!("share {}", items.len()) }
+    fn copy(&self, t: &str) { println!("copied {t:?}") }
+    fn open_url(&self, u: &str) { println!("open {u}") }
     fn send_text(&self, t: &str) { println!("text {t}") }
     fn trash(&self, items: &[Media], on: bool) {
         let (mut a, mut b) = (self.all.lock().unwrap(), self.trash.lock().unwrap());
@@ -118,11 +120,12 @@ impl Platform for Lab {
         }
         Some(Box::new(Clip { img: self.decode(m, 900)?, at: 0, on: false }))
     }
+    fn clip(&self, f: &Path, _: u32) -> Option<Box<dyn Video>> { film::Player::open(f).ok().map(|p| Box::new(p) as Box<dyn Video>) }
     fn still(&self, m: &Media, ms: u32, max: u32, _: bool) -> Option<Image> {
         if film(m) { film::still(file(m), ms, max) } else { self.decode(m, max) }
     }
-    fn frames(&self, m: &Media, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
-        Ok(Box::new(film::frames(file(m), ms, max)?))
+    fn frames(&self, t: &Track, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
+        Ok(Box::new(film::frames(&self.track(t).context("gone")?, ms, max)?))
     }
     fn sound(&self, t: &Track, ms: u32) -> Result<Option<Box<dyn Sound>>> {
         film::sound(&self.track(t).context("gone")?, ms)
@@ -319,6 +322,12 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
             "openshared" => app.act(lumina::ui::Act::Go(Box::new(lumina::ui::Go::Grid(lumina::library::Source::Shared(1, Default::default()))))),
             // real SECONDS: lets time pass with few frames, for what happens outside the app.
             "real" => for _ in 0..(f(1) * 10.0) as usize { step(&mut app, &mut t, w, h, k); std::thread::sleep(std::time::Duration::from_millis(100)); },
+            "live" => app.act(lumina::ui::Act::Live(match a[1] {
+                "long" => lumina::ui::Lv::Long,
+                "bounce" => lumina::ui::Lv::Bounce,
+                "video" => lumina::ui::Lv::Video,
+                v => lumina::ui::Lv::Loop(v == "loop"),
+            })),
             // share TITLE ID…: a new shared album and its invitation.
             "share" => {
                 let ids = a[2..].iter().filter_map(|v| v.parse().ok()).collect();

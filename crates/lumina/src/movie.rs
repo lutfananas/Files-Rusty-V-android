@@ -214,7 +214,7 @@ fn edit_at(plat: &Arc<dyn Platform>, dev: &Device, m: &Media, r: &Recipe, name: 
     let speed = r.clip.speed.clamp(0.1, 10.0);
     // Depth and healed pixels belong to single photos.
     let r = &Recipe { blur: 0.0, ops: vec![], ..r.clone() };
-    let mut frames = plat.frames(m, start, most)?;
+    let mut frames = plat.frames(&Track::Video(m.id), start, most)?;
     let (from, to) = (start as i64 * 1000, end as i64 * 1000);
     // Pictures are decoded ahead, developed here and handed to the encoder.
     let first = frames.next()?.context("no pictures in this video")?;
@@ -293,11 +293,10 @@ fn edit_at(plat: &Arc<dyn Platform>, dev: &Device, m: &Media, r: &Recipe, name: 
     movie.finish()
 }
 
-/// Writes the date a video was taken into a finished MP4 file. False if it has no place for it.
-pub fn set_date(f: &mut (impl Read + Write + Seek), ms: i64) -> Result<bool> {
+/// Goes to what follows the size and name of `moov`/`mvhd`. False if there is none.
+fn to_header(f: &mut (impl Read + Seek)) -> Result<bool> {
     let len = f.seek(SeekFrom::End(0))?;
     let (mut at, mut end) = (0u64, len);
-    // Into `moov`, then to its `mvhd`.
     while at + 8 <= end {
         f.seek(SeekFrom::Start(at))?;
         let mut h = [0u8; 16];
@@ -315,20 +314,182 @@ pub fn set_date(f: &mut (impl Read + Write + Seek), ms: i64) -> Result<bool> {
             b"moov" => {
                 end = at + size;
                 at += head;
-                continue;
             }
-            b"mvhd" => {
-                let mut v = [0u8; 4];
-                f.read_exact(&mut v)?;
-                // Seconds since 1904.
-                let t = (ms / 1000 + 2_082_844_800).max(0) as u64;
-                if v[0] == 1 { f.write_all(&[t.to_be_bytes(), t.to_be_bytes()].concat())? } else { f.write_all(&[(t as u32).to_be_bytes(), (t as u32).to_be_bytes()].concat())? }
-                return Ok(true);
-            }
+            b"mvhd" => return Ok(true),
             _ => at += size,
         }
     }
     Ok(false)
+}
+/// Writes the date a video was taken into a finished MP4 file. False if it has no place for it.
+pub fn set_date(f: &mut (impl Read + Write + Seek), ms: i64) -> Result<bool> {
+    if !to_header(f)? {
+        return Ok(false);
+    }
+    let mut v = [0u8; 4];
+    f.read_exact(&mut v)?;
+    // Seconds since 1904.
+    let t = (ms / 1000 + 2_082_844_800).max(0) as u64;
+    if v[0] == 1 { f.write_all(&[t.to_be_bytes(), t.to_be_bytes()].concat())? } else { f.write_all(&[(t as u32).to_be_bytes(), (t as u32).to_be_bytes()].concat())? }
+    Ok(true)
+}
+/// How long an MP4 file plays, in milliseconds.
+pub fn length(f: &mut (impl Read + Seek)) -> Result<u32> {
+    ensure!(to_header(f)?, "not a video");
+    let mut b = [0u8; 32];
+    f.read_exact(&mut b)?;
+    let n = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as u64;
+    let (scale, long) = if b[0] == 1 { (n(20), n(24) << 32 | n(28)) } else { (n(12), n(16)) };
+    ensure!(scale > 0, "no time scale");
+    Ok((long as u128 * 1000 / scale as u128).min(u32::MAX as u128) as u32)
+}
+
+/// Copies the video of a Live Photo into a file of its own and returns its length.
+pub fn take_out(plat: &Arc<dyn Platform>, m: &Media, to: &std::path::Path) -> Result<u32> {
+    if let Ok(mut f) = std::fs::File::open(to) {
+        if let Ok(ms) = length(&mut f) {
+            return Ok(ms);
+        }
+    }
+    let back = plat.head(m, 256 << 10).and_then(|h| crate::meta::motion(&h)).context("not a Live Photo")?;
+    let mut f = plat.file(m)?;
+    let len = f.seek(SeekFrom::End(0))?;
+    ensure!(back <= len, "the video is missing");
+    f.seek(SeekFrom::Start(len - back))?;
+    let mut h = [0u8; 8];
+    f.read_exact(&mut h)?;
+    ensure!(&h[4..] == b"ftyp", "the video is not where it should be");
+    // Only what is played now is kept.
+    if let Some(d) = to.parent() {
+        for e in std::fs::read_dir(d)?.flatten() {
+            let n = e.file_name();
+            if n.to_string_lossy().starts_with("live_") && n.to_string_lossy().ends_with(".mp4") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let part = to.with_extension("part");
+    let mut o = std::fs::File::create(&part)?;
+    o.write_all(&h)?;
+    std::io::copy(&mut f, &mut o)?;
+    drop(o);
+    std::fs::rename(&part, to)?;
+    length(&mut std::fs::File::open(to)?)
+}
+
+/// Forth and back, twice, as an endless clip likes it.
+pub fn bounce(plat: &Arc<dyn Platform>, f: &std::path::Path, name: &str, taken: i64, p: &Progress) -> Result<u64> {
+    let mut frames = plat.frames(&Track::File(f.to_owned()), 0, 1280)?;
+    let fps = frames.rate().clamp(10.0, 60.0);
+    // Packed, or three seconds would fill the memory.
+    let mut all: Vec<Vec<u8>> = vec![];
+    let mut size = (0, 0);
+    while let Some((_, f)) = frames.next()? {
+        p.check()?;
+        size = even(f.w, f.h, 1280);
+        let i = Image { w: f.w, h: f.h, px: f.px };
+        all.push(crate::meta::jpeg(&if (i.w, i.h) == size { i } else { i.crop(0, 0, size.0, size.1) }, 93, None)?);
+        if all.len() >= (fps * 6.0) as usize {
+            break;
+        }
+    }
+    drop(frames);
+    let n = all.len();
+    ensure!(n > 2, "too short");
+    let order: Vec<usize> = (0..n).chain((1..n - 1).rev()).collect();
+    let order = [order.clone(), order].concat();
+    let mut movie = plat.movie(&MovieSpec { w: size.0, h: size.1, fps, sound: None, name: name.to_owned(), taken, geo: None })?;
+    for (k, i) in order.iter().enumerate() {
+        p.check()?;
+        p.set(k as f32 / order.len() as f32);
+        let i = crate::meta::unjpeg(&all[*i])?;
+        movie.picture((k as f64 * 1e6 / fps as f64) as i64, &i)?;
+    }
+    movie.finish()
+}
+
+/// All moments of a clip in one picture: water turns to silk, lights draw lines.
+pub fn long_exposure(plat: &Arc<dyn Platform>, f: &std::path::Path) -> Result<Image> {
+    let mut frames = plat.frames(&Track::File(f.to_owned()), 0, 1920)?;
+    let mut sum: Vec<u32> = vec![];
+    let (mut w, mut h, mut n) = (0, 0, 0u32);
+    let mut first = None;
+    let mut rim = 0i32;
+    while let Some((_, f)) = frames.next()? {
+        let i = Image { w: f.w, h: f.h, px: f.px };
+        if n == 0 {
+            (w, h) = (i.w as i32, i.h as i32);
+            sum = vec![0; (w * h * 3) as usize];
+        }
+        if (i.w as i32, i.h as i32) != (w, h) {
+            continue;
+        }
+        // Hands shake: lay every frame over the first.
+        let s = small(&i);
+        let (dx, dy) = first.as_ref().map_or((0.0, 0.0), |a| shift(a, &s));
+        first.get_or_insert(s);
+        let k = w.max(h) as f32 / SMALL as f32;
+        let (dx, dy) = ((dx * k).round() as i32, (dy * k).round() as i32);
+        rim = rim.max(dx.abs()).max(dy.abs());
+        for y in 0..h {
+            let sy = (y + dy).clamp(0, h - 1);
+            for x in 0..w {
+                let s = ((sy * w + (x + dx).clamp(0, w - 1)) * 4) as usize;
+                let d = ((y * w + x) * 3) as usize;
+                // Light adds up as energy, so bright trails stay bright.
+                (0..3).for_each(|c| sum[d + c] += (i.px[s + c] as u32).pow(2));
+            }
+        }
+        n += 1;
+        // 65025 per frame has to fit.
+        if n == 600 {
+            break;
+        }
+    }
+    ensure!(n > 2, "too short");
+    let px = sum.chunks_exact(3).flat_map(|c| [(c[0] as f32 / n as f32).sqrt() as u8, (c[1] as f32 / n as f32).sqrt() as u8, (c[2] as f32 / n as f32).sqrt() as u8, 255]).collect();
+    let i = Image { w: w as u32, h: h as u32, px };
+    let r = rim.min(w.min(h) / 8) as u32;
+    Ok(i.crop(r, r, w as u32 - 2 * r, h as u32 - 2 * r))
+}
+const SMALL: usize = 160;
+struct Small {
+    w: i32,
+    h: i32,
+    v: Vec<f32>,
+}
+fn small(i: &Image) -> Small {
+    let k = SMALL as f32 / i.w.max(i.h) as f32;
+    let s = i.resized((i.w as f32 * k).round() as u32, (i.h as f32 * k).round() as u32);
+    Small { w: s.w as i32, h: s.h as i32, v: s.px.chunks_exact(4).map(|p| p[0] as f32 * 0.3 + p[1] as f32 * 0.59 + p[2] as f32 * 0.11).collect() }
+}
+/// How far `b` has moved against `a`, in pixels of the small pictures.
+fn shift(a: &Small, b: &Small) -> (f32, f32) {
+    const R: i32 = 10;
+    let cost = |dx: i32, dy: i32| {
+        let (mut s, mut n) = (0.0, 0.0);
+        for y in (R..a.h - R).step_by(2) {
+            for x in (R..a.w - R).step_by(2) {
+                // Moving things count no more than so much.
+                s += (a.v[(y * a.w + x) as usize] - b.v[((y + dy) * b.w + x + dx) as usize]).abs().min(40.0);
+                n += 1.0;
+            }
+        }
+        s / f32::max(n, 1.0) + (dx * dx + dy * dy) as f32 * 1e-3
+    };
+    let mut best = (f32::MAX, 0, 0);
+    for dy in -R + 1..R {
+        for dx in -R + 1..R {
+            let c = cost(dx, dy);
+            if c < best.0 {
+                best = (c, dx, dy);
+            }
+        }
+    }
+    let (c, x, y) = best;
+    // The bottom of the valley usually lies between two pixels.
+    let fine = |l: f32, r: f32| if l + r - 2.0 * c > 1e-4 { ((l - r) / (2.0 * (l + r - 2.0 * c))).clamp(-0.5, 0.5) } else { 0.0 };
+    (x as f32 + fine(cost(x - 1, y), cost(x + 1, y)), y as f32 + fine(cost(x, y - 1), cost(x, y + 1)))
 }
 
 #[cfg(test)]
@@ -385,5 +546,18 @@ mod tests {
         assert_eq!(even(1081, 1919, 3840), (1080, 1918));
         assert_eq!(even(8000, 4000, 1920), (1920, 960));
         assert_eq!(even(3, 3, 100), (16, 16));
+    }
+    #[test]
+    fn length_and_shift_are_measured() {
+        let b = |k: &[u8], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], k, body].concat();
+        let mut v = vec![0u8; 100];
+        v[12..16].copy_from_slice(&600u32.to_be_bytes());
+        v[16..20].copy_from_slice(&1500u32.to_be_bytes());
+        let f = [b(b"ftyp", b"isom"), b(b"moov", &b(b"mvhd", &v))].concat();
+        assert_eq!(length(&mut std::io::Cursor::new(f)).unwrap(), 2500);
+        assert!(length(&mut std::io::Cursor::new(b"nothing here".to_vec())).is_err());
+        let pic = |ox: i32| Image { w: 160, h: 120, px: (0..160 * 120).flat_map(|i| { let (x, y) = (i % 160 + ox, i / 160); let v = (((x as f32 * 0.21).sin() * (y as f32 * 0.17).cos() + 1.0) * 120.0) as u8; [v, v, v, 255] }).collect() };
+        let (dx, dy) = shift(&small(&pic(0)), &small(&pic(-3)));
+        assert!((dx - 3.0).abs() < 0.3 && dy.abs() < 0.3, "{dx} {dy}");
     }
 }

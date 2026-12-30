@@ -218,8 +218,10 @@ fn glass_fs(i: GOut) -> @location(0) vec4f {
     if (d > 1.0) { return vec4f(0.0, 0.0, 0.0, shadow * op); }
 
     let e = 0.75;
-    let n = normalize(vec2f(glass_d(i.world + vec2f(e, 0.0), i) - glass_d(i.world - vec2f(e, 0.0), i),
-                            glass_d(i.world + vec2f(0.0, e), i) - glass_d(i.world - vec2f(0.0, e), i)) + 1e-6);
+    // Flat along the spine, where both differences vanish: no direction there.
+    let grad = vec2f(glass_d(i.world + vec2f(e, 0.0), i) - glass_d(i.world - vec2f(e, 0.0), i),
+                     glass_d(i.world + vec2f(0.0, e), i) - glass_d(i.world - vec2f(0.0, e), i));
+    let n = grad / max(length(grad), 1e-3);
     // Height profile of a convex squircle bezel, then Snell refraction through it.
     let bezel = max(i.optic.x, 1.0);
     let t = clamp(-d / bezel, 0.0, 1.0);

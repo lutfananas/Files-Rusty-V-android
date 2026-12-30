@@ -39,6 +39,8 @@ pub struct User {
     pub pinned: Vec<String>,
     pub no_index: bool,
     pub show: crate::ui::Choice,
+    pub stars: bool, // ratings are shown
+    pub loops: BTreeSet<u64>, // Live Photos that play over and over
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Edit {
@@ -64,6 +66,17 @@ pub struct Facts {
     pub geo: Option<(f32, f32)>,
     pub place: String,
     pub doc: bool,
+    /// What is written in it.
+    pub text: String,
+    /// A passport, an identity card, a driving licence.
+    pub ident: bool,
+    /// A Live Photo.
+    pub live: bool,
+    /// Which edition of the recognition made this.
+    pub v: u8,
+}
+impl Facts {
+    pub const NOW: u8 = 1;
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Face {
@@ -105,6 +118,8 @@ pub enum Source {
     Portraits,
     LongVideos,
     Animated,
+    Live,
+    Identity,
     Raw,
     Recent,
     CapturedByMe,
@@ -268,6 +283,8 @@ impl Library {
             Source::Animated => m.mime == "image/gif" || m.mime == "image/webp",
             Source::Raw => m.mime.contains("dng") || m.mime.contains("raw"),
             Source::CapturedByMe => Self::camera(m),
+            Source::Live => facts().is_some_and(|f| f.live),
+            Source::Identity => facts().is_some_and(|f| f.ident),
             Source::Documents => facts().is_some_and(|f| f.doc),
             Source::Edited => self.user.edits.contains_key(&m.id),
             Source::Rated(n) => self.user.rating.get(&m.id).is_some_and(|r| r >= n),
@@ -329,6 +346,8 @@ impl Library {
             Source::Raw => "RAW".into(),
             Source::Recent => tr("Recently Saved", "Baru Disimpan").into(),
             Source::CapturedByMe => tr("Captured by Me", "Diambil oleh Saya").into(),
+            Source::Live => tr("Live Photos", "Live Photo").into(),
+            Source::Identity => tr("Identity Documents", "Dokumen Identitas").into(),
             Source::Documents => tr("Documents", "Dokumen").into(),
             Source::Edited => tr("Recently Edited", "Baru Diedit").into(),
             Source::Hidden => tr("Hidden", "Tersembunyi").into(),
@@ -593,6 +612,9 @@ impl Library {
         if let Some(a) = albums { push(a) }
         if let Some(f) = self.index.seen.get(&m.id) {
             push(&f.place);
+            push(&f.text);
+            if f.ident { push("identity identitas id card ktp sim passport paspor") }
+            if f.live { push("live photo") }
             f.labels.iter().for_each(|l| push(crate::ml::label_words(*l)));
             f.faces.iter().filter_map(|x| self.user.people.get(&x.person)).for_each(|n| push(n));
         }

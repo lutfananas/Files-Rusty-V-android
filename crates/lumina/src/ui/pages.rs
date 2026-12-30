@@ -222,7 +222,9 @@ impl App {
         let square = !self.lib.user.aspect;
         y = self.setting(y, tr("Square Photo Grid", "Kisi Foto Persegi"), "", square, Act::Square(!square));
         let on = !self.lib.user.no_index;
-        let note = if on && self.indexer.left() > 0 { self.index_text() } else { tr("Finds people, places, things and duplicates. Runs on this phone only.", "Mengenali orang, tempat, benda, dan duplikat. Hanya berjalan di ponsel ini.").to_owned() };
+        let note = if on && self.indexer.left() > 0 { self.index_text() } else { tr("Finds people, places, things, text and duplicates. Runs on this phone only.", "Mengenali orang, tempat, benda, teks, dan duplikat. Hanya berjalan di ponsel ini.").to_owned() };
+        let stars = self.lib.user.stars;
+        y = self.setting(y, tr("Star Ratings", "Rating Bintang"), tr("Rate photos from one to five in their details, and filter by rating.", "Beri nilai satu sampai lima di detail foto, lalu saring menurut nilai."), stars, Act::Stars(!stars));
         y = self.setting(y, tr("Photo Recognition", "Pengenalan Foto"), &note, on, Act::Indexing(!on));
         if self.access == Access::Partial {
             y += self.row_card(y, "photo_on_rectangle", tr("Allow All Photos", "Izinkan Semua Foto"), "", Act::Access) + 10.0;
@@ -234,10 +236,10 @@ impl App {
         self.ui.cv.label(&format!("{}  •  {}", count_text(self.cache.total.0, self.cache.total.1), util::bytes(size)), r.x + 18.0, y + 43.0, 13.0, 400, d, Align::Left);
         y += 84.0;
         let about = tr(
-            "Lumina Photos is written entirely in Rust and has no internet permission.\n\nInter typeface (OFL). Framework7 Icons (MIT). Models: YuNet (MIT), SFace, MobileNetV2 and U²-Net (Apache 2.0). Place names © GeoNames, CC BY 4.0.",
-            "Lumina Photos ditulis sepenuhnya dengan Rust dan tidak punya izin internet.\n\nHuruf Inter (OFL). Framework7 Icons (MIT). Model: YuNet (MIT), SFace, MobileNetV2, dan U²-Net (Apache 2.0). Nama tempat © GeoNames, CC BY 4.0.",
+            "Lumina Photos is written entirely in Rust. Everything happens on this phone. It uses the network only while you share an album, to answer guests on your Wi-Fi.\n\nInter typeface (OFL). Framework7 Icons (MIT). Models: YuNet (MIT), SFace, MobileNetV2, U²-Net, LaMa, Depth Anything V2 and PP-OCRv3 (Apache 2.0). Place names © GeoNames, CC BY 4.0.",
+            "Lumina Photos ditulis sepenuhnya dengan Rust. Semuanya berjalan di ponsel ini. Jaringan hanya dipakai saat Anda membagikan album, untuk melayani tamu di Wi-Fi Anda.\n\nHuruf Inter (OFL). Framework7 Icons (MIT). Model: YuNet (MIT), SFace, MobileNetV2, U²-Net, LaMa, Depth Anything V2, dan PP-OCRv3 (Apache 2.0). Nama tempat © GeoNames, CC BY 4.0.",
         );
-        y + self.ui.cv.paragraph(about, rect(34.0, y, w - 68.0, 300.0), 13.0, 400, d, Align::Left, 14)
+        y + self.ui.cv.paragraph(about, rect(34.0, y, w - 68.0, 340.0), 13.0, 400, d, Align::Left, 18)
     }
     fn customize_page(&mut self, y0: f32) -> f32 {
         let (w, l, d, card) = (self.ui.cv.w, self.ui.th.label, self.ui.th.dim, self.ui.th.card);

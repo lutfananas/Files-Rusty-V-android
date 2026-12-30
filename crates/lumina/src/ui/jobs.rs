@@ -29,6 +29,9 @@ pub enum Done {
     Source(u64, Option<editor::Loaded>),
     Healed(u64, Image, crate::edit::PixelOp),
     Lift(u64, Option<Arc<Tex>>),
+    Read(u64, Vec<ml::text::Line>),
+    /// The video of a Live Photo and its length.
+    Motion(u64, Option<(std::path::PathBuf, u32)>),
     Scene(u64, Option<(Arc<PhotoTex>, f32)>),
     /// How close things are in a photo with these changes to its pixels.
     Near(u64, Vec<edit::PixelOp>, Option<ml::depth::Near>),
@@ -98,7 +101,7 @@ impl App {
                 Done::Facts(id, f) => {
                     self.indexer.running -= 1;
                     if let Some(mut f) = f {
-                        f.faces.iter_mut().for_each(|x| self.indexer.people.assign(x));
+                        f.faces.iter_mut().filter(|x| x.person == 0).for_each(|x| self.indexer.people.assign(x));
                         self.lib.index.seen.insert(id, f);
                         self.indexer.since_save += 1;
                         self.indexer.fresh = true;
@@ -219,6 +222,20 @@ impl App {
                         self.editor = Some(e);
                     }
                 }
+                Done::Read(id, v) => {
+                    self.reads.insert(id, Some(std::rc::Rc::new(v)));
+                }
+                Done::Motion(id, f) => {
+                    let plat = self.ui.plat.clone();
+                    match (f, &mut self.viewer) {
+                        (Some((f, ms)), Some(v)) => v.moved(&plat, id, &f, ms),
+                        (None, _) => {
+                            self.end_film();
+                            self.say(tr("The video of this Live Photo cannot be read", "Video Live Photo ini tidak bisa dibaca"));
+                        }
+                        _ => {}
+                    }
+                }
                 Done::Lift(id, t) => {
                     if let Some(mut v) = self.viewer.take() {
                         v.lifted(self, id, t);
@@ -252,7 +269,7 @@ impl App {
             self.find_dates();
             let seen = &self.lib.index.seen;
             // Newest first: those are the ones people look for.
-            self.indexer.queue = self.lib.all.iter().filter(|m| !m.video && !seen.contains_key(&m.id)).map(|m| m.id).collect();
+            self.indexer.queue = self.lib.all.iter().filter(|m| !m.video && seen.get(&m.id).is_none_or(|f| f.v < Facts::NOW)).map(|m| m.id).collect();
             if let Some(v) = &mut self.viewer {
                 v.prune(&self.lib);
             }
@@ -292,11 +309,20 @@ impl App {
             let Some(id) = self.indexer.queue.pop() else { return };
             let Some(m) = self.lib.get(id).cloned() else { continue };
             self.indexer.running += 1;
+            let old = self.lib.index.seen.get(&id).cloned();
             let plat = self.ui.plat.clone();
             self.job(false, move || {
-                let Some(img) = plat.decode(&m, 800) else { return Done::Facts(id, Some(Facts::default())) };
-                let mut f = ml::analyse(&img);
-                if let Some(g) = plat.head(&m, EXIF_BYTES).and_then(|h| meta::read(&h).geo) {
+                let Some(img) = plat.decode(&m, 1600) else { return Done::Facts(id, Some(Facts { v: Facts::NOW, ..Default::default() })) };
+                let mut f = match old {
+                    Some(mut f) => {
+                        ml::reread(&mut f, &img);
+                        f
+                    }
+                    None => ml::analyse(&img),
+                };
+                let read = plat.head(&m, EXIF_BYTES).map(|h| meta::read(&h)).unwrap_or_default();
+                f.live = read.motion.is_some();
+                if let Some(g) = read.geo {
                     f.geo = Some(g);
                     f.place = ml::place(g.0, g.1).unwrap_or_default();
                 }

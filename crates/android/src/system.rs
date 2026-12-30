@@ -700,6 +700,23 @@ impl Platform for System {
         });
         r.map_err(|e| log::warn!("emoji: {e:#}")).ok()
     }
+    fn copy(&self, text: &str) {
+        self.jvm.quiet("clipboard", |env, act| {
+            let c = service(env, act, "clipboard")?;
+            let (n, t) = (str(env, "Lumina")?, str(env, text)?);
+            let d = sobj(env, "android/content/ClipData", "newPlainText", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;", &[(&n).into(), (&t).into()])?;
+            call(env, &c, "setPrimaryClip", "(Landroid/content/ClipData;)V", &[(&d).into()])?;
+            Ok(())
+        });
+    }
+    fn open_url(&self, url: &str) {
+        self.jvm.quiet("link", |env, act| {
+            let i = intent(env, "android.intent.action.VIEW")?;
+            let u = parse(env, url)?;
+            call(env, &i, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[(&u).into()])?;
+            start(env, act, &i, None)
+        });
+    }
     fn send_text(&self, text: &str) {
         self.jvm.quiet("share", |env, act| {
             let i = intent(env, "android.intent.action.SEND")?;
@@ -826,13 +843,21 @@ impl Platform for System {
     fn video(&self, m: &Media) -> Option<Box<dyn Video>> {
         Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), Track::Video(m.id), m.dur)))
     }
+    fn clip(&self, f: &std::path::Path, dur: u32) -> Option<Box<dyn Video>> {
+        Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), Track::File(f.to_owned()), dur)))
+    }
     fn still(&self, m: &Media, ms: u32, max: u32, exact: bool) -> Option<Image> {
         // Asking for more than there is would only blow the picture up.
         let px = Some(max).filter(|p| *p < m.w.max(m.h) || m.w == 0);
-        self.frame_at(m, ms as i64 * 1000, if exact { 3 } else { 2 }, px).inspect_err(|e| log::warn!("frame of {}: {e}", m.id)).ok()
+        let get = || self.frame_at(m, ms as i64 * 1000, if exact { 3 } else { 2 }, px);
+        // Phones have few decoders, and the one needed may just be busy.
+        get().or_else(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            get()
+        }).inspect_err(|e| log::warn!("frame of {}: {e}", m.id)).ok()
     }
-    fn frames(&self, m: &Media, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
-        Ok(Box::new(film::frames(film::open_track(&self.jvm, &Track::Video(m.id))?, ms, max)?))
+    fn frames(&self, t: &Track, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
+        Ok(Box::new(film::frames(film::open_track(&self.jvm, t)?, ms, max)?))
     }
     fn video_place(&self, m: &Media) -> Option<(f32, f32)> {
         self.jvm.with(|env, act| {

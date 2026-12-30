@@ -41,7 +41,7 @@ impl App {
         c.dups = l.duplicates();
         for (k, s) in [
             ("fav", Source::Favorites), ("videos", Source::Videos), ("selfies", Source::Selfies), ("portrait", Source::Portraits), ("pano", Source::Panoramas),
-            ("long", Source::LongVideos), ("shots", Source::Screenshots), ("anim", Source::Animated), ("raw", Source::Raw), ("imports", Source::Imports),
+            ("long", Source::LongVideos), ("shots", Source::Screenshots), ("anim", Source::Animated), ("live", Source::Live), ("ident", Source::Identity), ("raw", Source::Raw), ("imports", Source::Imports),
             ("me", Source::CapturedByMe), ("docs", Source::Documents), ("edited", Source::Edited), ("hidden", Source::Hidden), ("trash", Source::Trash), ("recent", Source::Recent),
         ] {
             c.counts.insert(k, l.list(&s, &f).len());
@@ -680,7 +680,7 @@ impl App {
             return 58.0;
         }
         let rows: Vec<(&'static str, Source, &str)> = [
-            ("videocam", Source::Videos, "videos"), ("person_crop_rectangle", Source::Selfies, "selfies"), ("cube", Source::Portraits, "portrait"), ("rectangle_stack", Source::Panoramas, "pano"),
+            ("videocam", Source::Videos, "videos"), ("person_crop_rectangle", Source::Selfies, "selfies"), ("smallcircle_circle", Source::Live, "live"), ("cube", Source::Portraits, "portrait"), ("rectangle_stack", Source::Panoramas, "pano"),
             ("timelapse", Source::LongVideos, "long"), ("viewfinder", Source::Screenshots, "shots"), ("square_stack_3d_up", Source::Animated, "anim"), ("camera_filters", Source::Raw, "raw"),
         ].into_iter().filter(|r| self.cache.counts.get(r.2).is_some_and(|n| *n > 0)).collect();
         58.0 + self.list(y + 40.0, &rows) + 16.0
@@ -690,9 +690,11 @@ impl App {
             return 58.0;
         }
         let rows = [
-            ("arrow_down_circle", Source::Recent, "recent"), ("slider_horizontal_3", Source::Edited, "edited"), ("doc_text", Source::Documents, "docs"), ("square_arrow_down", Source::Imports, "imports"),
+            ("arrow_down_circle", Source::Recent, "recent"), ("slider_horizontal_3", Source::Edited, "edited"), ("doc_text", Source::Documents, "docs"), ("creditcard", Source::Identity, "ident"), ("square_arrow_down", Source::Imports, "imports"),
             ("eye_slash", Source::Hidden, "hidden"), ("trash", Source::Trash, "trash"),
         ];
+        // Shown once there is one.
+        let rows: Vec<_> = rows.into_iter().filter(|r| r.2 != "ident" || self.cache.counts.get("ident").is_some_and(|n| *n > 0)).collect();
         let mut h = self.list(y + 40.0, &rows) + 10.0;
         let n: usize = self.cache.dups.len();
         h += self.row_card(y + 40.0 + h, "square_on_square", tr("Duplicates", "Duplikat"), &util::count(n), Act::Go(Box::new(Go::Duplicates)));

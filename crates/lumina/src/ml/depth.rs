@@ -229,12 +229,18 @@ mod tests {
         assert!((400..2000).contains(&holes), "{holes}");
     }
     #[test]
-    fn no_move_changes_nothing() {
+    fn a_flat_scene_moves_as_a_whole() {
         let (img, n) = scene();
-        let (out, mask) = shift(&img, &Near { v: vec![0.4; n.v.len()], ..n }, [0.1, 0.05, 0.2]);
-        // One flat layer off the pivot moves as a whole: the rim it leaves is all that is missing.
-        assert!(mask.iter().any(|m| *m > 0));
+        let flat = Near { v: vec![0.4; n.v.len()], ..n };
+        // 0.3 off the pivot: 6 px to the right and 2.4 px down. Only the rim it leaves is missing.
+        let (out, mask) = shift(&img, &flat, [0.1, 0.05, 0.0]);
         assert_eq!((out.w, out.h), (200, 160));
-        assert!(mask[80 * 200 + 100] == 0);
+        let gone = |x: usize, y: usize| mask[y * 200 + x] > 0;
+        assert!(gone(3, 80) && gone(100, 0));
+        assert!(!gone(9, 80) && !gone(100, 5) && !gone(199, 159));
+        assert_eq!(out.px[(80 * 200 + 134) * 4], 200, "the square went along");
+        // Moving in by 6% covers the same rim.
+        let (_, mask) = shift(&img, &flat, [0.1, 0.05, 0.2]);
+        assert!(mask.iter().all(|m| *m == 0));
     }
 }

@@ -459,7 +459,7 @@ impl Offscreen<'_> {
         let k = k % self.items.len();
         if !self.have.iter().any(|s| s.k == k) {
             let m = &self.items[k];
-            let film = if m.video { self.plat.frames(m, 0, 1920).inspect_err(|e| log::warn!("video {}: {e:#}", m.id)).ok() } else { None };
+            let film = if m.video { self.plat.frames(&Track::Video(m.id), 0, 1920).inspect_err(|e| log::warn!("video {}: {e:#}", m.id)).ok() } else { None };
             let img = if film.is_none() { self.plat.decode(m, 2160) } else { None };
             if self.have.len() > 1 {
                 self.have.remove(0);

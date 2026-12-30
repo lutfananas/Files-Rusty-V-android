@@ -354,8 +354,24 @@ fn paper(img: &Image) -> bool {
     white > 5500 && edges > 900
 }
 
+/// What earlier editions did not look for.
+pub fn reread(f: &mut Facts, img: &Image) {
+    match text::read(img) {
+        Ok(v) => {
+            let t = text::plain(&v);
+            f.ident = text::identity(&t);
+            f.text = t.chars().take(3000).collect();
+        }
+        Err(e) => log::warn!("text: {e:?}"),
+    }
+    f.v = Facts::NOW;
+}
+/// Everything there is to know. `img` is large enough to read small print.
 pub fn analyse(img: &Image) -> Facts {
-    let mut f = Facts { hash: hash(img), sharp: sharpness(img), doc: paper(img), ..Default::default() };
+    let mut f = Facts::default();
+    reread(&mut f, img);
+    let img = &img.fit_within(800);
+    f = Facts { hash: hash(img), sharp: sharpness(img), doc: paper(img), ..f };
     match labels(img) {
         Ok(l) => f.labels = l,
         Err(e) => log::warn!("labels: {e:?}"),

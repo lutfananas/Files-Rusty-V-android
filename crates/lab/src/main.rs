@@ -88,6 +88,16 @@ fn main() -> Result<()> {
                 println!("{} {:?} faces {:?} doc {} sharp {:.2} {:?}", p.rsplit('/').next().unwrap(), l, f.faces.iter().map(|x| x.person).collect::<Vec<_>>(), f.doc, f.sharp, t.elapsed());
             }
         }
+        // read <photo>...: the writing in photos
+        "read" => {
+            for p in &args[1..] {
+                let img = open(p)?.fit_within(2400);
+                let t = std::time::Instant::now();
+                let v = lumina::ml::text::read(&img)?;
+                println!("== {} {:.0?}\n{}", p.rsplit('/').next().unwrap(), t.elapsed(), lumina::ml::text::plain(&v));
+                println!("   {:?} id {}", lumina::ml::text::finds(&lumina::ml::text::plain(&v)), lumina::ml::text::identity(&lumina::ml::text::plain(&v)));
+            }
+        }
         "cut" => {
             let t = std::time::Instant::now();
             let mut c = lumina::ml::cut_out(&open(arg(1))?.fit_within(800))?;

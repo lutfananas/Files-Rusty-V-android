@@ -147,6 +147,10 @@ pub trait Platform: Send + Sync {
         false
     }
     fn send_text(&self, text: &str);
+    /// Puts text on the clipboard.
+    fn copy(&self, text: &str);
+    /// Opens a web address, or `mailto:` and `tel:`, in the app for it.
+    fn open_url(&self, url: &str);
     fn trash(&self, items: &[Media], on: bool);
     fn delete(&self, items: &[Media]);
     fn set_wallpaper(&self, m: &Media);
@@ -160,10 +164,12 @@ pub trait Platform: Send + Sync {
     fn unlock(&self);
     fn unlocked(&self) -> bool;
     fn video(&self, m: &Media) -> Option<Box<dyn Video>>;
+    /// Plays a video file of our own.
+    fn clip(&self, file: &std::path::Path, dur: u32) -> Option<Box<dyn Video>>;
     /// One picture of a video. `exact` is slower but hits the very frame.
     fn still(&self, m: &Media, ms: u32, max: u32, exact: bool) -> Option<Image>;
     /// All pictures from `ms` on, at most `max` pixels on the long side.
-    fn frames(&self, m: &Media, ms: u32, max: u32) -> anyhow::Result<Box<dyn Frames>>;
+    fn frames(&self, t: &Track, ms: u32, max: u32) -> anyhow::Result<Box<dyn Frames>>;
     /// Where a video was taken, if the file knows.
     fn video_place(&self, _: &Media) -> Option<(f32, f32)> {
         None

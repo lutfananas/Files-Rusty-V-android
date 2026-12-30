@@ -118,6 +118,15 @@ impl App {
                     v.push(item("rectangle_stack", a.name.clone(), Act::Op(Op::AddTo(a.id))));
                 }
             }
+            M::Live => {
+                title = tr("Live Photo", "Live Photo").into();
+                let on = self.viewer.as_ref().and_then(|v| v.id()).is_some_and(|i| self.lib.user.loops.contains(&i));
+                v.push(item("smallcircle_circle", tr("Hold to Play", "Tahan untuk Memutar"), Act::Live(live::Lv::Loop(false))).on(!on));
+                v.push(item("repeat", tr("Loop", "Berulang"), Act::Live(live::Lv::Loop(true))).on(on));
+                v.push(item("arrow_left_right", tr("Save Bounce Video", "Simpan Bolak-balik"), Act::Live(live::Lv::Bounce)).gap());
+                v.push(item("timelapse", tr("Save Long Exposure", "Eksposur Panjang"), Act::Live(live::Lv::Long)));
+                v.push(item("film", tr("Save as Video", "Simpan sebagai Video"), Act::Live(live::Lv::Video)));
+            }
             M::AddShared => {
                 title = tr("Shared Albums", "Album Bersama").into();
                 v.push(item("plus", tr("New Shared Album…", "Album Bersama Baru…"), Act::Ask(Ask::NewShared)));

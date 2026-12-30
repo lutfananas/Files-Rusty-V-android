@@ -5,7 +5,9 @@ mod film;
 mod grid;
 mod home;
 mod jobs;
+mod live;
 pub use jobs::render;
+pub use live::Lv;
 pub use show::{Choice, Music, film_items};
 mod overlay;
 mod pages;
@@ -84,6 +86,9 @@ pub enum Act {
     MergeAll,
     Dismiss,
     Sh(Sh),
+    Text(live::Tx),
+    Live(live::Lv),
+    Stars(bool),
     /// Which photos of the shared album on screen.
     Part(Part),
     /// Hands text to another app.
@@ -148,6 +153,7 @@ pub enum M {
     Level(u32, Option<u32>),
     Relink(u32),
     DropShared(u32),
+    Live,
     By(u32, Part),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -240,6 +246,8 @@ pub enum ShowAct {
 
 // Drag targets.
 pub const D_VIEW: u32 = 1;
+/// Across the text of a photo.
+pub const D_TEXT: u32 = 40;
 pub const D_STRIP: u32 = 2;
 pub const D_TABS: u32 = 3;
 pub const D_SCRUB: u32 = 4;
@@ -355,6 +363,8 @@ pub struct App {
     saving: usize,
     film: Option<(Arc<Progress>, Spring)>,
     metas: HashMap<u64, crate::meta::Meta>,
+    /// Writing found in photos looked at; `None` while it is being read.
+    reads: HashMap<u64, Option<std::rc::Rc<Vec<crate::ml::text::Line>>>>,
     unlocked: bool,        // the private pages are open
     want: Option<Source>, // private page waiting for the device lock
     find: Spring, // search field open
@@ -426,6 +436,7 @@ impl App {
             saving: 0,
             film: None,
             metas: HashMap::new(),
+            reads: HashMap::new(),
             unlocked: false,
             want: None,
             find: Spring::new(0.0, 0.40, 0.86),
@@ -779,7 +790,7 @@ impl App {
     }
     fn drag(&mut self, id: u32, d: Dr) {
         match id {
-            D_VIEW | D_STRIP | D_INFO | D_VIDEO => {
+            D_TEXT | D_VIEW | D_STRIP | D_INFO | D_VIDEO => {
                 if let Some(mut v) = self.viewer.take() {
                     v.drag(self, id, d);
                     self.viewer = Some(v);
@@ -806,6 +817,8 @@ impl App {
             self.act(Act::CloseMenu);
         } else if self.talk.as_ref().is_some_and(|t| t.x.to > 0.0) {
             self.act(Act::Sh(Sh::Hush));
+        } else if self.viewer.as_mut().is_some_and(|v| self.show.is_none() && self.editor.is_none() && v.back()) {
+            // The text of the photo was open.
         } else if self.show.is_some() {
             self.act(Act::Show(ShowAct::Close));
         } else if self.editor.is_some() {
@@ -978,7 +991,7 @@ impl App {
                     self.reveal(id);
                 }
             }
-            Act::ViewTap | Act::ViewHold | Act::Info | Act::Play | Act::Mute | Act::Scene | Act::Rate(_) | Act::Map | Act::DropWord(_) | Act::Dismiss => {
+            Act::ViewTap | Act::ViewHold | Act::Info | Act::Play | Act::Mute | Act::Scene | Act::Rate(_) | Act::Map | Act::DropWord(_) | Act::Dismiss | Act::Text(_) => {
                 if let Some(mut v) = self.viewer.take() {
                     v.act(self, a);
                     self.viewer = Some(v);
@@ -1005,6 +1018,11 @@ impl App {
             }
             Act::Show(s) => self.show_act(s),
             Act::Sh(s) => self.share_act(s),
+            Act::Live(l) => self.live_act(l),
+            Act::Stars(on) => {
+                self.lib.user.stars = on;
+                self.dirty_user = Some(self.ui.time);
+            }
             Act::Part(p) => {
                 if let Some(Nav { page: Page::Grid(g), .. }) = self.stacks[self.tab].iter_mut().rev().find(|n| n.x.to == 1.0) {
                     if let Source::Shared(_, x) = &mut g.src {
