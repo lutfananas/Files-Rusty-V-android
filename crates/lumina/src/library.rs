@@ -38,6 +38,7 @@ pub struct User {
     pub off: BTreeSet<String>,
     pub pinned: Vec<String>,
     pub no_index: bool,
+    pub show: crate::ui::Choice,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Edit {

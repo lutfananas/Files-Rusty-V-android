@@ -5,6 +5,7 @@ pub mod library;
 pub mod meta;
 pub mod ml;
 pub mod movie;
+pub mod music;
 pub mod platform;
 pub mod ui;
 pub mod util;

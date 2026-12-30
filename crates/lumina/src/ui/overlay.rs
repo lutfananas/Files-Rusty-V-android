@@ -145,13 +145,34 @@ impl App {
                 v.push(item("trash", tr("Discard Changes", "Buang Perubahan"), Act::Ed(Ed::Discard)).danger());
             }
             M::Show => {
-                let (st, pace) = self.show.as_ref().map_or((0, 1), |s| (s.style, s.pace));
-                for (i, n) in show::STYLES.iter().enumerate() {
-                    v.push(item("", tr(n.0, n.1), Act::Show(ShowAct::Style(i as u8))).on(i as u8 == st));
+                title = tr("How long each photo stays", "Lama tiap foto tampil").into();
+                let now = self.show.as_ref().map_or(2, |s| s.choice().1);
+                for (i, n) in show::PACES.iter().enumerate() {
+                    v.push(item("timer", tr(n.0, n.1), Act::Show(ShowAct::Pace(i as u8))).on(i as u8 == now));
                 }
-                for (i, n) in [("Fast", "Cepat"), ("Medium", "Sedang"), ("Slow", "Lambat")].iter().enumerate() {
-                    let it = item("clock", tr(n.0, n.1), Act::Show(ShowAct::Pace(i as u8))).on(i as u8 == pace);
-                    v.push(if i == 0 { it.gap() } else { it });
+            }
+            M::ShowStyle => {
+                title = tr("Transition", "Transisi").into();
+                let now = self.show.as_ref().map_or(0, |s| s.choice().0);
+                for (i, n) in show::STYLES.iter().enumerate() {
+                    v.push(item("", tr(n.0, n.1), Act::Show(ShowAct::Style(i as u8))).on(i as u8 == now));
+                }
+            }
+            M::Music => {
+                title = tr("Music", "Musik").into();
+                let now = self.show.as_ref().map(|s| s.music.clone());
+                for (i, n) in crate::music::MOODS.iter().enumerate() {
+                    let m = Music::Mood(i);
+                    v.push(item("music_note_2", tr(n.0, n.1), Act::Show(ShowAct::Music(m.clone()))).on(now == Some(m)));
+                }
+                v.push(item("music_note_list", tr("Choose a Song…", "Pilih Lagu…"), Act::Show(ShowAct::Songs)).on(matches!(now, Some(Music::Song(..)))).gap());
+                v.push(item("speaker_slash_fill", tr("No Music", "Tanpa Musik"), Act::Show(ShowAct::Music(Music::None))).on(now == Some(Music::None)));
+            }
+            M::Songs => {
+                title = tr("Songs on this phone", "Lagu di ponsel ini").into();
+                for s in self.songs.iter().take(1000) {
+                    let name = if s.artist.is_empty() { s.title.clone() } else { format!("{} – {}", s.title, s.artist) };
+                    v.push(item("music_note_2", name, Act::Show(ShowAct::Music(Music::Song(s.id, s.title.clone())))));
                 }
             }
         }
@@ -388,7 +409,9 @@ impl App {
         self.ui.run(&mut x);
         let t = x.x.max(0.0);
         let f = p.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
-        let r = rect(self.ui.cv.w / 2.0 - 135.0, self.ui.inset.top + 8.0 - (1.0 - t) * 90.0, 270.0, 52.0);
+        // Below the buttons of a slideshow.
+        let low = if self.show.is_some() { 60.0 } else { 0.0 };
+        let r = rect(self.ui.cv.w / 2.0 - 135.0, self.ui.inset.top + 8.0 + low - (1.0 - t) * (90.0 + low), 270.0, 52.0);
         self.ui.cv.backdrop();
         let mut g = self.ui.pane(r, 26.0);
         g.alpha = t.min(1.0);

@@ -141,6 +141,8 @@ pub struct Tex {
     pub tex: wgpu::Texture,
     pub view: wgpu::TextureView,
     bind: wgpu::BindGroup,
+    /// A small, very soft copy to put behind the picture.
+    pub soft: Option<Arc<Tex>>,
 }
 
 impl Device {
@@ -171,19 +173,60 @@ impl Device {
         );
     }
     pub fn wrap(&self, tex: wgpu::Texture) -> Arc<Tex> {
+        self.wrap_with(tex, None)
+    }
+    fn wrap_with(&self, tex: wgpu::Texture, soft: Option<Arc<Tex>>) -> Arc<Tex> {
         let view = tex.create_view(&Default::default());
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.tex_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
         });
-        Arc::new(Tex { w: tex.width(), h: tex.height(), tex, view, bind })
+        Arc::new(Tex { w: tex.width(), h: tex.height(), tex, view, bind, soft })
     }
     /// Uploads with one extra half-size mip so fitted photos do not shimmer.
     pub fn upload(&self, img: &Image) -> Arc<Tex> {
         self.upload_mips(img, 2)
     }
+    /// The colours of a picture without its shapes.
+    pub fn soften(&self, w: u32, h: u32, px: &[u8]) -> Arc<Tex> {
+        const N: usize = 40;
+        let (w, h) = (w as usize, h as usize);
+        let mut v = vec![[0f32; 3]; N * N];
+        for (i, c) in v.iter_mut().enumerate() {
+            // Sixteen points of each cell are plenty.
+            for k in 0..16 {
+                let x = ((i % N * 4 + k % 4) * 2 + 1) * w / (N * 8);
+                let y = ((i / N * 4 + k / 4) * 2 + 1) * h / (N * 8);
+                let p = (y.min(h - 1) * w + x.min(w - 1)) * 4;
+                (0..3).for_each(|j| c[j] += px[p + j] as f32 / 16.0);
+            }
+        }
+        for _ in 0..3 {
+            for step in [1, N] {
+                let old = v.clone();
+                for (i, c) in v.iter_mut().enumerate() {
+                    let at = (i / step % N) as isize;
+                    *c = [0.0; 3];
+                    for d in -3..=3isize {
+                        let o = &old[(i as isize + ((at + d).clamp(0, N as isize - 1) - at) * step as isize) as usize];
+                        (0..3).for_each(|j| c[j] += o[j] / 7.0);
+                    }
+                }
+            }
+        }
+        let px = v.iter().flat_map(|c| [c[0] as u8, c[1] as u8, c[2] as u8, 255]).collect();
+        self.upload_mips(&Image { w: N as u32, h: N as u32, px }, 1)
+    }
+    /// A picture together with its soft copy.
+    pub fn upload_soft(&self, img: &Image) -> Arc<Tex> {
+        let soft = (img.w > 0 && img.h > 0).then(|| self.soften(img.w, img.h, &img.px));
+        self.wrap_with(self.fill_mips(img, 2), soft)
+    }
     pub fn upload_mips(&self, img: &Image, most: u32) -> Arc<Tex> {
+        self.wrap(self.fill_mips(img, most))
+    }
+    fn fill_mips(&self, img: &Image, most: u32) -> wgpu::Texture {
         let img = &img.fit_within(self.max_dim);
         let mips = (img.w.min(img.h) / 32).max(1).ilog2().clamp(0, most - 1) + 1;
         let tex = self.texture(img.w, img.h, wgpu::TextureFormat::Rgba8Unorm, mips, wgpu::TextureUsages::empty());
@@ -194,7 +237,7 @@ impl Device {
             self.write(&tex, m, (0, 0, 0), half.w, half.h, 4, &half.px);
             last = Some(half);
         }
-        self.wrap(tex)
+        tex
     }
     /// Replaces the contents of a texture that changes often: video frames and ink.
     pub fn refill(&self, w: u32, h: u32, px: &[u8], into: &mut Option<Arc<Tex>>) {
@@ -768,6 +811,19 @@ impl Renderer {
         }))?;
         use wgpu::TextureViewDimension as D;
         let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0, D::D2)] });
+        let photo = Arc::new(PhotoPipe::new(&device, SCENE));
+        let dev = Device { device, queue, tex_layout: Arc::new(tex_layout), photo, max_dim: limits.max_texture_dimension_2d.min(8192) };
+        Ok(Self::on(dev, adapter, CAP_S.min(limits.max_texture_array_layers)))
+    }
+    /// A second renderer on the same GPU, for drawing films in the background. It shares
+    /// textures with the first, except for thumbnails.
+    pub fn beside(&self) -> impl FnOnce() -> Renderer + Send + 'static {
+        let (dev, adapter) = (self.dev.clone(), self.adapter.clone());
+        move || Self::on(dev, adapter, 2)
+    }
+    fn on(dev: Device, adapter: wgpu::Adapter, layers: u32) -> Self {
+        use wgpu::TextureViewDimension as D;
+        let (device, tex_layout) = (dev.device.clone(), dev.tex_layout.clone());
         let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -791,8 +847,6 @@ impl Renderer {
         let quad = pipeline(&device, PipeDesc { layouts: &[Some(&main_layout), Some(&tex_layout)], shader: &ui, vs: "quad_vs", fs: "quad_fs", format: SCENE, blend: true, vec4s: 7, strip: true });
         let glass = pipeline(&device, PipeDesc { layouts: &[Some(&main_layout)], shader: &ui, vs: "glass_vs", fs: "glass_fs", format: SCENE, blend: true, vec4s: 6, strip: true });
         let down = pipeline(&device, PipeDesc { layouts: &[Some(&src_layout)], shader: &blur, vs: "blit_vs", fs: "down_fs", format: SCENE, blend: false, vec4s: 0, strip: false });
-        let photo = Arc::new(PhotoPipe::new(&device, SCENE));
-        let dev = Device { device, queue, tex_layout: Arc::new(tex_layout), photo, max_dim: limits.max_texture_dimension_2d.min(8192) };
         let sampler = dev.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -804,9 +858,8 @@ impl Renderer {
         let color_atlas = dev.texture(COLOR_ATLAS, COLOR_ATLAS, wgpu::TextureFormat::Rgba8Unorm, 1, e);
         let globals = dev.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let dummy = dev.upload(&Image { w: 1, h: 1, px: vec![255; 4] });
-        let cap_s = CAP_S.min(limits.max_texture_array_layers);
-        Ok(Renderer {
-            tiers: [Tier::new(&dev.device, THUMB_S, cap_s), Tier::new(&dev.device, THUMB_L, CAP_L)],
+        Renderer {
+            tiers: [Tier::new(&dev.device, THUMB_S, layers), Tier::new(&dev.device, THUMB_L, layers.min(CAP_L))],
             quad_buf: vbuf(&dev.device, 112 * 4096),
             glass_buf: vbuf(&dev.device, 96 * 64),
             atlas,
@@ -825,7 +878,7 @@ impl Renderer {
             frame: 1,
             dev,
             adapter,
-        })
+        }
     }
 
     // -- thumbnails -----------------------------------------------------------

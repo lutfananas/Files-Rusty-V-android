@@ -295,6 +295,7 @@ pub struct Ui {
     wanted: HashMap<u64, u64>,
     failed: HashMap<u64, f64>,
     born: HashMap<u64, f64>,
+    pub fonts: Vec<&'static str>,
     pics: Pictures,
     pic_in: Inbox<(u64, bool, Option<Arc<Tex>>)>,
 }
@@ -313,8 +314,9 @@ pub fn uv_crop(a: f32, r: &Rect) -> [f32; 4] {
 }
 
 impl Ui {
-    pub fn new(gpu: Renderer, plat: Arc<dyn Platform>, wake: Waker, font_dirs: &[&str]) -> Self {
+    pub fn new(gpu: Renderer, plat: Arc<dyn Platform>, wake: Waker, font_dirs: &[&'static str]) -> Self {
         Ui {
+            fonts: font_dirs.to_vec(),
             cv: Canvas::new(font_dirs),
             gpu,
             plat,
@@ -513,7 +515,7 @@ impl Ui {
         let max = if full { self.gpu.dev.max_dim } else { (self.cv.w.max(self.cv.h) * self.cv.scale * 0.75) as u32 };
         let (m, plat, tx, wake, dev) = (m.clone(), self.plat.clone(), self.pic_in.sender(), self.wake.clone(), self.gpu.dev.clone());
         self.pool.urgent(u64::MAX, move || {
-            let t = plat.decode(&m, max).map(|i| dev.upload(&i));
+            let t = plat.decode(&m, max).map(|i| if full { dev.upload(&i) } else { dev.upload_soft(&i) });
             let _ = tx.send((m.id, full, t));
             wake();
         });

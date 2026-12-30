@@ -16,6 +16,10 @@ pub enum Done {
     /// The same for a video.
     Film(Result<(u64, Edit), String>),
     Say(String),
+    Tune(u32, Option<crate::platform::Track>),
+    Songs(Option<Vec<crate::platform::Song>>),
+    /// A slideshow was written to a file.
+    Filmed(Result<(), String>),
     /// Something new is in the library.
     Made(String),
     /// One of the small pictures under a video in the editor.
@@ -153,6 +157,23 @@ impl App {
                     }
                 }
                 Done::Say(s) => self.say(s),
+                Done::Tune(n, t) => self.tuned(n, t),
+                Done::Songs(s) => self.found_songs(s),
+                Done::Filmed(r) => {
+                    let stopped = self.end_film();
+                    match r {
+                        Ok(()) => {
+                            self.reload();
+                            self.say(tr("Slideshow saved as a video", "Salindia disimpan sebagai video"));
+                            self.ui.haptic(Haptic::Success);
+                        }
+                        Err(_) if stopped => {}
+                        Err(e) => {
+                            log::error!("slideshow: {e}");
+                            self.say(format!("{}: {e}", tr("Could not save", "Gagal menyimpan")));
+                        }
+                    }
+                }
                 Done::Made(s) => {
                     self.reload();
                     self.say(s);

@@ -153,6 +153,22 @@ impl Video for Clip {
     }
 }
 
+/// Writes a slideshow of these files without the app around it.
+pub fn show(gpu: Renderer, out: &str, style: u8, pace: u8, files: &[String]) -> Result<()> {
+    let mut all = vec![];
+    for (k, f) in files.iter().enumerate() {
+        let video = f.ends_with(".mp4");
+        let (w, h, dur) = if video { film::probe(Path::new(f)).map(|i| (i.w, i.h, i.ms))? } else { image::image_dimensions(f).map(|d| (d.0, d.1, 0))? };
+        all.push(Media { id: k as u64 + 1, video, w, h, dur, path: format!("|{f}"), ..Default::default() });
+    }
+    let lab: Arc<dyn Platform> = Arc::new(Lab { all: Arc::new(Mutex::new(all.clone())), trash: Mutex::default(), dir: out.into(), text: Mutex::default(), next: Arc::new(AtomicU64::new(1)), dark: AtomicBool::new(false) });
+    let t = std::time::Instant::now();
+    let c = lumina::ui::Choice { style, pace, music: Some(lumina::ui::Music::Mood(style as usize % 6)), once: true };
+    lumina::ui::film_items(&lab, gpu, "Our Summer", all, &c, &Default::default(), 360)?;
+    println!("{:.1} s", t.elapsed().as_secs_f32());
+    Ok(())
+}
+
 /// Edits one video without the app around it, for speed and accuracy.
 pub fn edit(gpu: &Renderer, video: &str, out: &str, recipe: &lumina::edit::Recipe) -> Result<()> {
     let i = film::probe(Path::new(video))?;
@@ -284,6 +300,11 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
                 full.set(true);
             }
             "open" => app.act(lumina::ui::Act::Open(f(1) as u64)),
+            // show TITLE ID…: a slideshow of these
+            "show" => {
+                let ids: Vec<u64> = a[2..].iter().filter_map(|v| v.parse().ok()).collect();
+                app.act(lumina::ui::Act::Show(lumina::ui::ShowAct::Start(Box::new(lumina::library::Moment { title: a[1].replace('_', " "), sub: "2026".into(), cover: ids[0], ids }))))
+            }
             "noindex" => app.lib.user.no_index = true,
             "shot" => {
                 step(&mut app, &mut t, w, h, k);

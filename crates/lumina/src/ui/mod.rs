@@ -6,6 +6,7 @@ mod grid;
 mod home;
 mod jobs;
 pub use jobs::render;
+pub use show::{Choice, Music, film_items};
 mod overlay;
 mod pages;
 mod show;
@@ -110,6 +111,9 @@ pub enum M {
     Extend,
     Discard,
     Show,
+    ShowStyle,
+    Music,
+    Songs,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
@@ -185,6 +189,12 @@ pub enum ShowAct {
     Pause,
     Style(u8),
     Pace(u8),
+    Loop,
+    Music(Music),
+    /// Pick from the songs on the phone.
+    Songs,
+    /// Write it to a video file.
+    Save,
     Close,
 }
 
@@ -310,12 +320,15 @@ pub struct App {
     find: Spring, // search field open
     kb: Spring,
     heights: HashMap<u32, f32>,
+    songs: Vec<crate::platform::Song>,
+    want_songs: bool,
+    asked_songs: bool,
     last_tab: usize,
     last_pos: f32,
 }
 
 impl App {
-    pub fn new(gpu: Renderer, plat: Arc<dyn Platform>, wake: Waker, font_dirs: &[&str]) -> Self {
+    pub fn new(gpu: Renderer, plat: Arc<dyn Platform>, wake: Waker, font_dirs: &[&'static str]) -> Self {
         let dir = plat.data_dir();
         let mut lib = Library::default();
         lib.user = library::load(&dir, "user.json");
@@ -372,6 +385,9 @@ impl App {
             find: Spring::new(0.0, 0.40, 0.86),
             kb: Spring::new(0.0, 0.32, 1.0),
             heights: HashMap::new(),
+            songs: vec![],
+            want_songs: false,
+            asked_songs: false,
             last_tab: 0,
             last_pos: 0.0,
         };
@@ -398,6 +414,9 @@ impl App {
             self.access = a;
         }
         self.reload();
+        if self.want_songs {
+            self.find_songs();
+        }
         if let Some(s) = self.want.take() {
             if self.ui.plat.unlocked() {
                 self.unlocked = true;
@@ -423,7 +442,7 @@ impl App {
             v.pause();
         }
         if let Some(s) = &mut self.show {
-            s.paused = true;
+            s.pause(true);
         }
         if let Some(e) = &mut self.editor {
             e.pause_film();

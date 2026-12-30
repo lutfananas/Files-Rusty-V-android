@@ -135,6 +135,17 @@ fn main() -> Result<()> {
             let r = Recipe { blur: arg(3).parse()?, ..Default::default() };
             save(arg(2), &lumina::ui::render(&dev, open(arg(1))?, &r)?)?;
         }
+        // music <out dir>
+        "music" => std::thread::scope(|s| {
+            for k in 0..lumina::music::MOODS.len() {
+                s.spawn(move || {
+                    let t = std::time::Instant::now();
+                    println!("{:?} {:.1} s", lumina::music::file(arg(1).as_ref(), k), t.elapsed().as_secs_f32());
+                });
+            }
+        }),
+        // show <out dir> <style> <pace> <file>…
+        "show" => phone::show(r, arg(1), arg(2).parse()?, arg(3).parse()?, &std::env::args().skip(5).collect::<Vec<_>>())?,
         // film <video> <out dir> <recipe json>
         "film" => phone::edit(&r, arg(1), arg(2), &serde_json::from_str(arg(3))?)?,
         // app <photo dir> <script>: the whole app on a pretend phone
