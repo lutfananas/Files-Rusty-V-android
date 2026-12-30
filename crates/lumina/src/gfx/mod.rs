@@ -677,11 +677,33 @@ impl ThumbData {
 }
 
 const SCENE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The same with room above white, for screens that can show it.
+pub const WIDE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const MIPS: u32 = 6;
+
+/// How everything is drawn onto one kind of target.
+struct Set {
+    quad: wgpu::RenderPipeline,
+    glass: wgpu::RenderPipeline,
+    down: wgpu::RenderPipeline,
+    photo: wgpu::RenderPipeline,
+}
+impl Set {
+    fn new(dev: &Device, main: &wgpu::BindGroupLayout, src: &wgpu::BindGroupLayout, ui: &wgpu::ShaderModule, blur: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> Self {
+        let d = &dev.device;
+        Set {
+            quad: pipeline(d, PipeDesc { layouts: &[Some(main), Some(&dev.tex_layout)], shader: ui, vs: "quad_vs", fs: "quad_fs", format, blend: true, vec4s: 7, strip: true }),
+            glass: pipeline(d, PipeDesc { layouts: &[Some(main)], shader: ui, vs: "glass_vs", fs: "glass_fs", format, blend: true, vec4s: 6, strip: true }),
+            down: pipeline(d, PipeDesc { layouts: &[Some(src)], shader: blur, vs: "blit_vs", fs: "down_fs", format, blend: false, vec4s: 0, strip: false }),
+            photo: if format == SCENE { dev.photo.screen.clone() } else { dev.photo.also(d, format) },
+        }
+    }
+}
 
 struct Targets {
     w: u32,
     h: u32,
+    wide: bool,
     scene: wgpu::TextureView,
     scene_tex: wgpu::Texture,
     pyramid: Vec<wgpu::TextureView>,
@@ -700,9 +722,11 @@ pub struct Renderer {
     globals: wgpu::Buffer,
     main_layout: wgpu::BindGroupLayout,
     src_layout: wgpu::BindGroupLayout,
-    quad: wgpu::RenderPipeline,
-    glass: wgpu::RenderPipeline,
-    down: wgpu::RenderPipeline,
+    set: Arc<Set>,
+    /// For light above white; made when it is first wanted, away from the drawing thread.
+    wide: Arc<std::sync::OnceLock<Set>>,
+    asked: bool,
+    ui_shader: wgpu::ShaderModule,
     blit: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     blur_shader: wgpu::ShaderModule,
     dummy: Arc<Tex>,
@@ -823,7 +847,7 @@ impl Renderer {
     }
     fn on(dev: Device, adapter: wgpu::Adapter, layers: u32) -> Self {
         use wgpu::TextureViewDimension as D;
-        let (device, tex_layout) = (dev.device.clone(), dev.tex_layout.clone());
+        let device = dev.device.clone();
         let main_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[
@@ -844,9 +868,7 @@ impl Renderer {
         let src_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[tex_entry(0, D::D2), smp_entry(1)] });
         let ui = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ui"), source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()) });
         let blur = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blur"), source: wgpu::ShaderSource::Wgsl(include_str!("blur.wgsl").into()) });
-        let quad = pipeline(&device, PipeDesc { layouts: &[Some(&main_layout), Some(&tex_layout)], shader: &ui, vs: "quad_vs", fs: "quad_fs", format: SCENE, blend: true, vec4s: 7, strip: true });
-        let glass = pipeline(&device, PipeDesc { layouts: &[Some(&main_layout)], shader: &ui, vs: "glass_vs", fs: "glass_fs", format: SCENE, blend: true, vec4s: 6, strip: true });
-        let down = pipeline(&device, PipeDesc { layouts: &[Some(&src_layout)], shader: &blur, vs: "blit_vs", fs: "down_fs", format: SCENE, blend: false, vec4s: 0, strip: false });
+        let set = Arc::new(Set::new(&dev, &main_layout, &src_layout, &ui, &blur, SCENE));
         let sampler = dev.device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
@@ -868,9 +890,10 @@ impl Renderer {
             globals,
             main_layout,
             src_layout,
-            quad,
-            glass,
-            down,
+            set,
+            wide: Default::default(),
+            asked: false,
+            ui_shader: ui,
             blit: None,
             blur_shader: blur,
             dummy,
@@ -927,14 +950,26 @@ impl Renderer {
         }
     }
 
-    fn resize(&mut self, w: u32, h: u32) {
-        if self.targets.as_ref().is_some_and(|t| t.w == w && t.h == h) {
+    /// Gets ready to draw above white. True once it can.
+    pub fn widen(&mut self) -> bool {
+        if !std::mem::replace(&mut self.asked, true) {
+            let (cell, dev) = (self.wide.clone(), self.dev.clone());
+            let (main, src, ui, blur) = (self.main_layout.clone(), self.src_layout.clone(), self.ui_shader.clone(), self.blur_shader.clone());
+            std::thread::spawn(move || {
+                cell.get_or_init(|| Set::new(&dev, &main, &src, &ui, &blur, WIDE));
+            });
+        }
+        self.wide.get().is_some()
+    }
+    fn resize(&mut self, w: u32, h: u32, wide: bool) {
+        if self.targets.as_ref().is_some_and(|t| t.w == w && t.h == h && t.wide == wide) {
             return;
         }
+        let scene_format = if wide { WIDE } else { SCENE };
         let d = &self.dev.device;
-        let scene_tex = self.dev.texture(w, h, SCENE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let scene_tex = self.dev.texture(w, h, scene_format, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
         let scene = scene_tex.create_view(&Default::default());
-        let pyr = self.dev.texture((w / 2).max(64), (h / 2).max(64), SCENE, MIPS, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let pyr = self.dev.texture((w / 2).max(64), (h / 2).max(64), scene_format, MIPS, wgpu::TextureUsages::RENDER_ATTACHMENT);
         let pyramid: Vec<_> = (0..MIPS)
             .map(|m| pyr.create_view(&wgpu::TextureViewDescriptor { base_mip_level: m, mip_level_count: Some(1), ..Default::default() }))
             .collect();
@@ -966,13 +1001,15 @@ impl Renderer {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 2, resource: wgpu::BindingResource::TextureView(v) });
         }
         let main = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.main_layout, entries: &entries });
-        self.targets = Some(Targets { w, h, scene, scene_tex, pyramid, down, blit, main });
+        self.targets = Some(Targets { w, h, wide, scene, scene_tex, pyramid, down, blit, main });
     }
 
-    /// Runs the draw list and copies the result to `out` (if any).
+    /// Runs the draw list and copies the result to `out` (if any). An `out` in `WIDE` gets
+    /// light above white too, once `widen` said so.
     pub fn render(&mut self, cv: &mut Canvas, w: u32, h: u32, clear: Color, light: [f32; 3], out: Option<(&wgpu::TextureView, wgpu::TextureFormat)>) {
         self.frame += 1;
-        self.resize(w, h);
+        let wide = out.is_some_and(|o| o.1 == WIDE) && self.wide.get().is_some();
+        self.resize(w, h, wide);
         let q = &self.dev.queue;
         for u in cv.text.uploads.drain(..) {
             let (t, b) = if u.color { (&self.color_atlas, 4) } else { (&self.atlas, 1) };
@@ -995,6 +1032,7 @@ impl Renderer {
         let photo_bind = self.dev.photo.prepare(&self.dev, cv.photos.iter().map(|p| &p.1));
 
         let t = self.targets.as_ref().unwrap();
+        let set = if wide { self.wide.get().unwrap() } else { &*self.set };
         let mut enc = self.dev.device.create_command_encoder(&Default::default());
         fn pass<'a>(enc: &'a mut wgpu::CommandEncoder, v: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'a> {
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1011,21 +1049,21 @@ impl Renderer {
                 while i < cv.cmds.len() {
                     match &cv.cmds[i] {
                         Cmd::Quads { range, tex } => {
-                            p.set_pipeline(&self.quad);
+                            p.set_pipeline(&set.quad);
                             p.set_bind_group(0, &t.main, &[]);
                             p.set_bind_group(1, &tex.as_ref().unwrap_or(&self.dummy).bind, &[]);
                             p.set_vertex_buffer(0, self.quad_buf.slice(..));
                             p.draw(0..4, range.clone());
                         }
                         Cmd::Glass(range) => {
-                            p.set_pipeline(&self.glass);
+                            p.set_pipeline(&set.glass);
                             p.set_bind_group(0, &t.main, &[]);
                             p.set_vertex_buffer(0, self.glass_buf.slice(..));
                             p.draw(0..4, range.clone());
                         }
                         Cmd::Photo(n) => {
                             if let Some(b) = &photo_bind {
-                                p.set_pipeline(&self.dev.photo.screen);
+                                p.set_pipeline(&set.photo);
                                 p.set_bind_group(0, b, &[PhotoPipe::offset(*n)]);
                                 p.set_bind_group(1, &cv.photos[*n].0.bind, &[]);
                                 p.draw(0..4, 0..1);
@@ -1043,7 +1081,7 @@ impl Renderer {
             load = wgpu::LoadOp::Load;
             for m in 0..MIPS as usize {
                 let mut p = pass(&mut enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK));
-                p.set_pipeline(&self.down);
+                p.set_pipeline(&set.down);
                 p.set_bind_group(0, &t.down[m], &[]);
                 p.draw(0..3, 0..1);
             }

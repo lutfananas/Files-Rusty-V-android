@@ -82,14 +82,14 @@ impl Pool {
 /// Android starts an app's threads as eager as the one that draws.
 /// Everything else has to stand behind it, or scrolling stutters.
 #[cfg(unix)]
-fn nice(n: i32) {
+pub(crate) fn nice(n: i32) {
     // SAFETY: plain system call; 0 is the calling thread.
     if unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, n) } != 0 {
         log::debug!("priority {n}: {}", std::io::Error::last_os_error());
     }
 }
 #[cfg(not(unix))]
-fn nice(_: i32) {}
+pub(crate) fn nice(_: i32) {}
 
 thread_local!(static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
 /// Runs work nobody waits for, on time nobody else wants.

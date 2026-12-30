@@ -228,6 +228,7 @@ impl Library {
         set(&mut u.hidden, from, to);
         set(&mut u.fav, from, to);
         set(&mut u.unfav, from, to);
+        set(&mut u.loops, from, to);
         map(&mut u.caption, from, to);
         map(&mut u.rating, from, to);
         map(&mut u.keywords, from, to);
@@ -281,7 +282,7 @@ impl Library {
             Source::Portraits => m.name.to_lowercase().contains("portrait") || (Self::camera(m) && facts().is_some_and(|f| f.faces.len() == 1 && f.faces[0].r[3] > 0.3)),
             Source::LongVideos => m.video && m.dur >= 60_000,
             Source::Animated => m.mime == "image/gif" || m.mime == "image/webp",
-            Source::Raw => m.mime.contains("dng") || m.mime.contains("raw"),
+            Source::Raw => crate::raw::known(&m.mime, &m.name),
             Source::CapturedByMe => Self::camera(m),
             Source::Live => facts().is_some_and(|f| f.live),
             Source::Identity => facts().is_some_and(|f| f.ident),

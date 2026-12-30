@@ -1,6 +1,8 @@
 //! Background work: loading the library, recognising photos, saving edits.
 use super::*;
 use crate::edit;
+use crate::hdr::Map;
+use crate::photo::Photo;
 use crate::library::{Edit, Facts, Library};
 use crate::meta::{self, Meta};
 use crate::ml;
@@ -12,7 +14,8 @@ pub enum Done {
     Facts(u64, Option<Facts>),
     Dates(Vec<(u64, i64)>),
     Meta(u64, Meta),
-    Saved(Result<(u64, Edit), String>),
+    /// The last: a Live Photo that no longer moves.
+    Saved(Result<(u64, Edit, bool), String>),
     /// The same for a video.
     Film(Result<(u64, Edit), String>),
     Say(String),
@@ -27,7 +30,7 @@ pub enum Done {
     /// Copies made, as (source, copy), and what went wrong if it did.
     Copied(Vec<(u64, u64)>, Option<String>),
     Source(u64, Option<editor::Loaded>),
-    Healed(u64, Image, crate::edit::PixelOp),
+    Healed(u64, Photo, crate::edit::PixelOp),
     Lift(u64, Option<Arc<Tex>>),
     Read(u64, Vec<ml::text::Line>),
     /// The video of a Live Photo and its length.
@@ -124,7 +127,7 @@ impl App {
                 }
                 Done::Saved(_) | Done::Film(_) => {
                     let (r, stopped) = match d {
-                        Done::Film(r) => (r, self.end_film()),
+                        Done::Film(r) => (r.map(|r| (r.0, r.1, false)), self.end_film()),
                         Done::Saved(r) => {
                             self.saving = self.saving.saturating_sub(1);
                             (r, false)
@@ -132,7 +135,7 @@ impl App {
                         _ => unreachable!(),
                     };
                     match r {
-                        Ok((id, e)) => {
+                        Ok((id, e, lost)) => {
                             // Hiding, favourites, captions, ratings and albums follow the edited copy.
                             let from = e.original;
                             let old: Vec<Media> = self.lib.user.edits.iter().filter(|(k, x)| x.original == from && **k != id).filter_map(|(k, _)| self.lib.by_id.get(k).map(|&i| self.lib.all[i].clone())).collect();
@@ -150,7 +153,7 @@ impl App {
                             self.changed();
                             self.save_user();
                             self.reload();
-                            self.say(tr("Saved", "Tersimpan"));
+                            self.say(if lost { tr("Saved without motion", "Tersimpan tanpa gerak") } else { tr("Saved", "Tersimpan") });
                             self.ui.haptic(Haptic::Success);
                         }
                         Err(_) if stopped => {}
@@ -357,15 +360,23 @@ impl App {
         self.say(tr("Saving…", "Menyimpan…"));
         let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
         self.job(true, move || {
-            let run = || -> anyhow::Result<(u64, Edit)> {
+            let run = || -> anyhow::Result<(u64, Edit, bool)> {
                 use anyhow::Context;
-                let img = plat.decode(&src, dev.max_dim).context(tr("cannot read the photo", "foto tidak bisa dibaca"))?;
-                let out = render(&dev, img, &recipe)?;
-                let exif = plat.head(&src, EXIF_BYTES).and_then(|h| meta::exif_for_copy(&h));
-                let data = meta::jpeg(&out, 95, exif.as_deref())?;
+                let img = crate::photo::open(&plat, &src, dev.max_dim).context(tr("cannot read the photo", "foto tidak bisa dibaca"))?;
+                let size = (img.w, img.h);
+                let (out, map) = render(&dev, img, &recipe)?;
+                let head = plat.head(&src, EXIF_BYTES).unwrap_or_default();
+                let exif = meta::exif_for_copy(&head);
+                // A Live Photo keeps moving, if its video can show the same changes.
+                let film = match meta::motion(&head) {
+                    Some(_) if recipe.ops.is_empty() => moving(&plat, &dev, &src, size, &recipe).inspect_err(|e| log::error!("live photo: {e:#}")).ok(),
+                    _ => None,
+                };
+                let lost = meta::motion(&head).is_some() && film.is_none();
+                let data = crate::hdr::file(&out, exif.as_deref(), map.as_ref(), film.as_deref().map(|f| (f, meta::moment(&head))))?;
                 let stem = src.name.rsplit_once('.').map_or(src.name.as_str(), |s| s.0).trim_end_matches("_edit");
                 let id = plat.save_jpeg(&data, &format!("{stem}_edit.jpg"), src.taken)?;
-                Ok((id, Edit { original: src.id, recipe }))
+                Ok((id, Edit { original: src.id, recipe }, lost))
             };
             Done::Saved(run().map_err(|e| format!("{e:#}")))
         });
@@ -409,7 +420,7 @@ impl App {
                 use anyhow::Context;
                 let mut img = plat.still(&m, ms, dev.max_dim, true).context(tr("cannot read the video", "video tidak bisa dibaca"))?;
                 if let Some(r) = recipe {
-                    img = render(&dev, img, &Recipe { blur: 0.0, ops: vec![], ..r })?;
+                    img = render(&dev, img.into(), &Recipe { blur: 0.0, ops: vec![], ..r })?.0;
                 }
                 let stem = m.name.rsplit_once('.').map_or(m.name.as_str(), |s| s.0);
                 plat.save_jpeg(&meta::jpeg(&img, 95, None)?, &format!("{stem}_frame.jpg"), m.taken + ms as i64)?;
@@ -441,27 +452,152 @@ impl App {
 }
 
 /// The whole recipe applied to a full-size picture.
-pub fn render(dev: &Device, img: Image, recipe: &Recipe) -> anyhow::Result<Image> {
-    let img = recipe.run_ops(img).fit_within(dev.max_dim);
+pub fn render(dev: &Device, photo: Photo, recipe: &Recipe) -> anyhow::Result<(Image, Option<Map>)> {
+    let photo = photo.run_ops(&recipe.ops).fit_within(dev.max_dim);
     let lut = dev.lut(&recipe.look().bake(recipe.tone, recipe.color));
-    let (sw, sh) = (img.w as f32, img.h as f32);
-    let (w, h) = recipe.output(img.w, img.h);
-    let mut t = dev.photo_tex(&img, &lut);
+    let (sw, sh) = (photo.w as f32, photo.h as f32);
+    let (w, h) = recipe.output(photo.w, photo.h);
+    let mut t = dev.photo_full(&photo, &lut);
     let mut p = recipe.params(sw, sh);
     if recipe.blur > 0.0 {
-        let n = ml::depth::near(&img)?;
+        let n = ml::depth::near(&photo.plain())?;
         t = dev.with_near(&t, n.w, n.h, &n.v);
         if p.lens[1] < 0.0 {
             p.lens[1] = n.pivot;
         }
+    } else {
+        drop(photo);
     }
-    drop(img);
     let mut out = dev.develop(&t, &p, w, h)?;
+    let mut map = None;
+    if t.has_light() {
+        let k = if w.max(h) > 4096 { 4 } else { 2 };
+        let img = dev.develop(&t, &PhotoParams { map: 1.0, grain: 0.0, ..p }, w.div_ceil(k), h.div_ceil(k))?;
+        // Not worth a map when nothing is left above white.
+        if img.px.chunks_exact(4).any(|p| p[0] > 8) {
+            map = Some(Map { img, stops: t.stops() });
+        }
+    }
     if !recipe.marks.is_empty() {
+        let before = map.as_ref().map(|m| out.resized(m.img.w, m.img.h));
         let inv = edit::invert(&recipe.crop.matrix(sw, sh));
         let (tw, _) = recipe.crop.turned(sw, sh);
         let crop_w = recipe.crop.w * tw / sw;
         edit::draw_marks(&mut out, &recipe.marks, crop_w, |x, y| edit::apply(&inv, x, y));
+        if let (Some(m), Some(b)) = (&mut map, before) {
+            // Ink does not glow.
+            let after = out.resized(m.img.w, m.img.h);
+            for ((p, a), b) in m.img.px.chunks_exact_mut(4).zip(after.px.chunks_exact(4)).zip(b.px.chunks_exact(4)) {
+                if a != b {
+                    p[..3].fill(0);
+                }
+            }
+        }
     }
-    Ok(out)
+    Ok((out, map))
+}
+/// The video of a Live Photo with the changes made to its picture.
+fn moving(plat: &Arc<dyn Platform>, dev: &Device, src: &Media, size: (u32, u32), recipe: &Recipe) -> anyhow::Result<Vec<u8>> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // Not the names of the videos being played, which come and go.
+    let (from, to) = (plat.data_dir().join(format!("motion_{n}.mp4")), plat.data_dir().join(format!("motion_{n}_edit.mp4")));
+    let run = || {
+        let dur = crate::movie::copy_out(plat, src, &from)?;
+        crate::movie::edit_motion(plat, dev, &from, dur, &to, size, recipe, src.taken)?;
+        Ok(std::fs::read(&to)?)
+    };
+    let r = run();
+    for f in [&from, &to] {
+        let _ = std::fs::remove_file(f);
+    }
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::edit::{Adj, Stroke};
+    use crate::gfx::{self, Renderer, half, unhalf};
+    use crate::hdr::Gain;
+
+    /// Left half dim grey, right half white that is four times as bright in truth.
+    fn sunny(deep: bool) -> Photo {
+        let (w, h) = (256u32, 128u32);
+        let px = (0..w * h).flat_map(|i| { let v = if i % w < w / 2 { 100 } else { 250 }; [v, v, v, if deep { 0 } else { 255 }] }).collect();
+        let gain = Gain { w: 64, h: 32, px: (0..64 * 32).map(|i| [if i % 64 < 32 { 0 } else { half(2.0) }; 4]).collect(), off: [1.0 / 64.0; 2], cap: [0.0, 2.0] };
+        Photo { img: Image { w, h, px }, deep, gain: Some(gain) }
+    }
+    fn at(i: &Image, x: f32, y: f32) -> i32 {
+        i.px[(((y * i.h as f32) as u32 * i.w + (x * i.w as f32) as u32) * 4) as usize] as i32
+    }
+    fn lin(v: f32) -> f32 {
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+    #[test]
+    fn edits_keep_the_light_above_white() {
+        let Ok(gpu) = Renderer::new(&gfx::instance(), None) else { return eprintln!("no GPU here") };
+        let dev = &gpu.dev;
+        for deep in [false, true] {
+            let (out, map) = render(dev, sunny(deep), &Recipe::default()).unwrap();
+            let map = map.expect("the light is gone");
+            assert!((at(&out, 0.25, 0.5) - 100).abs() < 3 && (at(&out, 0.75, 0.5) - 250).abs() < 3);
+            assert_eq!((map.img.w, map.img.h, map.stops), (128, 64, 2.0));
+            assert!(at(&map.img, 0.25, 0.5) < 4 && at(&map.img, 0.75, 0.5) > 245, "{} {}", at(&map.img, 0.25, 0.5), at(&map.img, 0.75, 0.5));
+        }
+        // Darker: what the picture could not hold comes back, and the truth stays the truth.
+        let mut r = Recipe::default();
+        r.adj[Adj::Exposure as usize] = -1.0;
+        let (out, map) = render(dev, sunny(false), &r).unwrap();
+        let map = map.unwrap();
+        let mut dull = sunny(false);
+        dull.gain = None;
+        let (plain, none) = render(dev, dull, &r).unwrap();
+        assert!(none.is_none());
+        assert!(at(&out, 0.75, 0.5) > at(&plain, 0.75, 0.5) + 25, "nothing came back");
+        assert!((at(&out, 0.25, 0.5) - at(&plain, 0.25, 0.5)).abs() < 3);
+        let seen = (lin(at(&out, 0.75, 0.5) as f32 / 255.0) + 1.0 / 64.0) * (at(&map.img, 0.75, 0.5) as f32 / 255.0 * 2.0).exp2();
+        let truth = lin(250.0 / 255.0) * 4.0 * (-1.6f32).exp2();
+        assert!((seen / truth - 1.0).abs() < 0.08, "{seen} instead of {truth}");
+        // The map follows the frame, and ink does not glow.
+        let mut r = Recipe::default();
+        (r.crop.cx, r.crop.w, r.crop.h) = (0.75, 0.5, 0.5);
+        r.marks = vec![Stroke { tool: 0, color: [1.0, 0.0, 0.0, 1.0], width: 0.05, pts: vec![[0.75, 0.0], [0.75, 1.0]] }];
+        let (_, map) = render(dev, sunny(false), &r).unwrap();
+        let map = map.unwrap();
+        assert!(at(&map.img, 0.1, 0.5) > 245 && at(&map.img, 0.9, 0.5) > 245);
+        assert_eq!(at(&map.img, 0.5, 0.5), 0);
+    }
+    #[test]
+    fn wide_screens_get_more_than_white() {
+        let Ok(mut gpu) = Renderer::new(&gfx::instance(), None) else { return eprintln!("no GPU here") };
+        let t0 = std::time::Instant::now();
+        while !gpu.widen() {
+            assert!(t0.elapsed().as_secs() < 60);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let dev = gpu.dev.clone();
+        let p = sunny(false);
+        let lit = dev.lit(dev.upload(&p.img), p.gain.as_ref().unwrap());
+        let out = dev.texture(256, 128, gfx::WIDE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let view = out.create_view(&Default::default());
+        let mut cv = Canvas::new(&[]);
+        let mut draw = |room: f32| {
+            cv.begin(256, 128, 1.0);
+            cv.photo(&lit, rect(0.0, 0.0, 256.0, 128.0), 0.0, &PhotoParams { room, ..Default::default() });
+            // White of the interface stays white.
+            cv.fill(rect(192.0, 0.0, 64.0, 128.0), Color::WHITE);
+            gpu.render(&mut cv, 256, 128, Color::BLACK, [0.0, 0.0, 1.0], Some((&view, gfx::WIDE)));
+            let b = dev.read_raw(&out, 8).unwrap();
+            let v = |x: usize| unhalf(u16::from_le_bytes([b[(64 * 256 + x) * 8], b[(64 * 256 + x) * 8 + 1]]));
+            (v(60), v(160), v(220))
+        };
+        let (dim, sun, ui) = draw(4.0);
+        assert!((dim - 100.0 / 255.0).abs() < 0.01 && (ui - 1.0).abs() < 0.01, "{dim} {ui}");
+        assert!((lin(sun) / (lin(250.0 / 255.0) * 4.0) - 1.0).abs() < 0.05, "{} times white", lin(sun));
+        // Half the room, half the way; no room, the ordinary picture.
+        let half_way = lin(draw(2.0).1);
+        assert!(half_way > 1.7 && half_way < 2.2, "{half_way}");
+        assert!((draw(1.0).1 - 250.0 / 255.0).abs() < 0.01);
+    }
 }

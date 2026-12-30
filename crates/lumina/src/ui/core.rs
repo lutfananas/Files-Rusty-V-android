@@ -264,12 +264,30 @@ pub struct Insets {
     pub keyboard: f32,
 }
 
+/// Light above white on the screen.
+pub struct Hdr {
+    /// Whether this screen can do it at all.
+    pub can: bool,
+    /// How much brighter than white it can be right now. The system decides.
+    pub room: f32,
+    /// What the pictures of this frame ask for; 1 without any.
+    pub want: f32,
+    now: Spring,
+}
+impl Default for Hdr {
+    fn default() -> Self {
+        Hdr { can: false, room: 1.0, want: 1.0, now: Spring::new(1.0, 0.45, 1.0) }
+    }
+}
+
 /// Full pictures for the viewer: a screen-sized version, then the original when zoomed.
 #[derive(Default)]
 struct Pictures {
     have: HashMap<(u64, bool), (Arc<Tex>, u64)>,
     wait: HashMap<(u64, bool), ()>,
     failed: HashMap<u64, ()>,
+    /// The same with their light above white; `None` for those without, or not known yet.
+    lit: HashMap<u64, (Option<Arc<PhotoTex>>, u64)>,
 }
 
 pub struct Ui {
@@ -298,6 +316,8 @@ pub struct Ui {
     pub fonts: Vec<&'static str>,
     pics: Pictures,
     pic_in: Inbox<(u64, bool, Option<Arc<Tex>>)>,
+    lit_in: Inbox<(u64, Option<Arc<PhotoTex>>)>,
+    pub hdr: Hdr,
 }
 
 pub fn uv_crop(a: f32, r: &Rect) -> [f32; 4] {
@@ -348,6 +368,8 @@ impl Ui {
             born: HashMap::new(),
             pics: Pictures::default(),
             pic_in: Inbox::default(),
+            lit_in: Inbox::default(),
+            hdr: Hdr::default(),
         }
     }
 
@@ -361,6 +383,10 @@ impl Ui {
             self.busy |= s.moving() && !s.drag;
         }
         self.busy |= self.press_amt.step(dt);
+        let h = &mut self.hdr;
+        h.now.to = if h.want > 1.0 { h.room.max(1.0) } else { 1.0 };
+        h.want = 1.0;
+        self.busy |= h.now.step(dt);
         // Bounded uploads per frame keep a fast fling free of hitches.
         for _ in 0..8 {
             let Some((id, large, d)) = self.thumbs.next() else { break };
@@ -377,6 +403,15 @@ impl Ui {
                 }
             }
             self.busy = true;
+        }
+        while let Some((id, p)) = self.lit_in.next() {
+            if let Some(l) = self.pics.lit.get_mut(&id) {
+                l.0 = p;
+            }
+        }
+        while self.pics.lit.values().filter(|l| l.0.is_some()).count() > 4 {
+            let Some(old) = self.pics.lit.iter().filter(|l| l.1.0.is_some()).min_by_key(|l| l.1.1).map(|l| *l.0) else { break };
+            self.pics.lit.remove(&old);
         }
         while let Some((id, full, t)) = self.pic_in.next() {
             self.pics.wait.remove(&(id, full));
@@ -523,12 +558,53 @@ impl Ui {
         let max = if full { self.gpu.dev.max_dim } else { (self.cv.w.max(self.cv.h) * self.cv.scale * 0.75) as u32 };
         let (m, plat, tx, wake, dev) = (m.clone(), self.plat.clone(), self.pic_in.sender(), self.wake.clone(), self.gpu.dev.clone());
         self.pool.urgent(u64::MAX, move || {
-            let t = plat.decode(&m, max).map(|i| if full { dev.upload(&i) } else { dev.upload_soft(&i) });
+            let mut img = plat.decode(&m, max);
+            // The system often knows only the small preview inside a raw file.
+            if full && crate::raw::known(&m.mime, &m.name) && img.as_ref().is_none_or(|i| i.w.max(i.h) < max.min(m.w.max(m.h)) * 9 / 10) {
+                match plat.file(&m).and_then(|f| crate::raw::open(f, max)) {
+                    Ok(p) => img = Some(p.plain().img),
+                    Err(e) => log::warn!("{}: {e:#}", m.id),
+                }
+            }
+            let t = img.map(|i| if full { dev.upload(&i) } else { dev.upload_soft(&i) });
             let _ = tx.send((m.id, full, t));
             wake();
         });
     }
+    /// The picture `t` with its light above white, once that is known.
+    pub fn lit(&mut self, m: &Media, t: &Arc<Tex>) -> Option<Arc<PhotoTex>> {
+        if !self.hdr.can || m.video {
+            return None;
+        }
+        if let Some(l) = self.pics.lit.get_mut(&m.id) {
+            l.1 = self.frame;
+            let p = l.0.as_mut()?;
+            if !Arc::ptr_eq(&p.src, t) {
+                *p = self.gpu.dev.with_src(p, t.clone());
+            }
+            return Some(p.clone());
+        }
+        self.pics.lit.insert(m.id, (None, self.frame));
+        let (m, t, plat, tx, wake, dev) = (m.clone(), t.clone(), self.plat.clone(), self.lit_in.sender(), self.wake.clone(), self.gpu.dev.clone());
+        self.pool.urgent(u64::MAX, move || {
+            let fits = |g: &crate::hdr::Gain| ((g.w as f32 / g.h as f32) / (t.w as f32 / t.h as f32) - 1.0).abs() < 0.05;
+            if let Some(g) = crate::photo::light(&plat, &m).filter(fits) {
+                let _ = tx.send((m.id, Some(dev.lit(t, &g))));
+                wake();
+            }
+        });
+        None
+    }
+    /// How bright `t` may be drawn now, as a multiple of white; also asks for that light.
+    pub fn bright(&mut self, t: &PhotoTex) -> f32 {
+        if !self.hdr.can || !t.has_light() {
+            return 1.0;
+        }
+        self.hdr.want = self.hdr.want.max(t.stops().exp2());
+        self.hdr.now.x.max(1.0)
+    }
     pub fn forget(&mut self, id: u64) {
+        self.pics.lit.remove(&id);
         self.gpu.forget_thumb(id);
         self.pics.have.retain(|k, _| k.0 != id);
         self.failed.remove(&id);
@@ -537,6 +613,7 @@ impl Ui {
     /// Memory is short: big pictures go, they load again in a moment.
     pub fn trim(&mut self) {
         self.pics.have.clear();
+        self.pics.lit.clear();
     }
 
     // -- widgets --------------------------------------------------------------

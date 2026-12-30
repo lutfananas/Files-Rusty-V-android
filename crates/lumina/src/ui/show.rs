@@ -578,7 +578,7 @@ fn film(plat: &Arc<dyn Platform>, mut gpu: Renderer, fonts: &[&'static str], pla
     let total = plan.total();
     let mut band = track.map(|t| Band::new(plat, t, total)).transpose()?;
     let name: String = plan.title.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).take(40).collect();
-    let mut movie = plat.movie(&MovieSpec { w, h, fps: FPS, sound: band.as_ref().map(|_| SOUND), name: format!("{name}.mp4"), taken: now, geo: None })?;
+    let mut movie = plat.movie(&MovieSpec { w, h, fps: FPS, sound: band.as_ref().map(|_| SOUND), name: format!("{name}.mp4"), taken: now, geo: None, to: None })?;
     let mut st = Offscreen { plat, dev: gpu.dev.clone(), cv: canvas(fonts, plat), items: &plan.items, have: vec![] };
     let scale = w.min(h) as f32 / 402.0;
     let (mut i, mut from) = (0, 0.0);

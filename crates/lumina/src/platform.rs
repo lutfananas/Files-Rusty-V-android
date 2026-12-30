@@ -100,6 +100,8 @@ pub struct MovieSpec {
     pub name: String,
     pub taken: i64,
     pub geo: Option<(f32, f32)>,
+    /// Into this file of our own instead of the library; `finish` then returns 0.
+    pub to: Option<std::path::PathBuf>,
 }
 /// A video being written. Dropped before `finish`, it leaves nothing behind.
 pub trait Movie: Send {
@@ -121,6 +123,10 @@ pub trait Platform: Send + Sync {
     fn media(&self, trashed: bool) -> Vec<Media>;
     /// The whole picture, upright, at most `max` pixels on the long side.
     fn decode(&self, m: &Media, max: u32) -> Option<Image>;
+    /// The light beyond white of a file only the system can open (HEIC, AVIF), upright.
+    fn gain(&self, _m: &Media) -> Option<crate::hdr::Gain> {
+        None
+    }
     fn thumbnail(&self, m: &Media, px: u32) -> Option<Image>;
     /// The start of the original file, enough for metadata.
     fn head(&self, m: &Media, bytes: usize) -> Option<Vec<u8>>;

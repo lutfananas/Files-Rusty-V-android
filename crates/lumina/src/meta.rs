@@ -25,23 +25,30 @@ fn parse(head: &[u8]) -> Option<exif::Exif> {
     r.read_from_container(&mut Cursor::new(head)).or_else(|e| e.distill_partial_result(|_| ())).ok()
 }
 
+/// The XML note of a picture.
+fn note(head: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    let find = |b: &[u8], n: &[u8]| b.windows(n.len()).position(|w| w == n);
+    let x = &head[find(head, b"<x:xmpmeta")?..];
+    Some(String::from_utf8_lossy(&x[..find(x, b"</x:xmpmeta").unwrap_or(x.len())]))
+}
+/// A value stands in an attribute or in an element of its own.
+fn value<'a>(x: &'a str, k: &str) -> Option<&'a str> {
+    x.match_indices(k).find_map(|(i, _)| {
+        let t = x[i + k.len()..].trim_start();
+        match t.as_bytes().first()? {
+            b'=' => t[1..].trim_start().get(1..)?.split(['"', '\'']).next(),
+            b'>' => t[1..].split('<').next(),
+            _ => None,
+        }
+    })
+}
+/// The moment of its video a Live Photo was taken at, in microseconds; -1 if nobody knows.
+pub fn moment(head: &[u8]) -> i64 {
+    note(head).and_then(|x| value(&x, "PresentationTimestampUs")?.trim().parse().ok()).unwrap_or(-1)
+}
 /// Live Photos of Android phones carry their video behind the picture, and say so in an XML note.
 pub fn motion(head: &[u8]) -> Option<u64> {
-    let find = |b: &[u8], n: &[u8]| b.windows(n.len()).position(|w| w == n);
-    let from = find(head, b"<x:xmpmeta")?;
-    let x = &head[from..];
-    let x = String::from_utf8_lossy(&x[..find(x, b"</x:xmpmeta").unwrap_or(x.len())]);
-    // A value stands in an attribute or in an element of its own.
-    fn value<'a>(x: &'a str, k: &str) -> Option<&'a str> {
-        x.match_indices(k).find_map(|(i, _)| {
-            let t = x[i + k.len()..].trim_start();
-            match t.as_bytes().first()? {
-                b'=' => t[1..].trim_start().get(1..)?.split(['"', '\'']).next(),
-                b'>' => t[1..].split('<').next(),
-                _ => None,
-            }
-        })
-    }
+    let x = note(head)?;
     let yes = |k: &str| value(&x, k).is_some_and(|v| v.trim() == "1");
     if yes(":MicroVideo") {
         return value(&x, ":MicroVideoOffset")?.trim().parse().ok().filter(|v| *v > 0);
@@ -103,6 +110,12 @@ pub fn read(head: &[u8]) -> Meta {
         // Some cameras write 0, 0 when they have no fix.
         geo: place.filter(|g| g.0.abs() <= 90.0 && g.1.abs() <= 180.0 && *g != (0.0, 0.0)),
     }
+}
+
+/// How the camera was held: 1 is upright.
+pub fn orientation(head: &[u8]) -> u8 {
+    // The note stands at the start; no need to hand the whole file over.
+    parse(&head[..head.len().min(256 << 10)]).and_then(|e| e.get_field(Tag::Orientation, In::PRIMARY)?.value.get_uint(0)).filter(|o| (1..=8).contains(o)).unwrap_or(1) as u8
 }
 
 /// The original's EXIF block, made to fit an upright, edited copy: orientation reset, old thumbnail dropped.

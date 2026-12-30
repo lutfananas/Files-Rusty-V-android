@@ -1,5 +1,6 @@
 //! Photo textures and the develop pass (live preview, filter previews, full-size export).
 use super::{Device, Image, PipeDesc, Rect, Tex, pipeline, smp_entry, tex_entry};
+use crate::{hdr::Gain, photo::Photo};
 use bytemuck::{Pod, Zeroable};
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +18,7 @@ pub struct PhotoUniform {
     dim: [f32; 4],
     cam: [f32; 4],
     lens: [f32; 4],
+    hdr: [f32; 4],
 }
 
 /// Everything the shader needs besides where to draw.
@@ -47,6 +49,10 @@ pub struct PhotoParams {
     pub cam: [f32; 4],
     /// Largest blur disc as a part of the short side, and the nearness in focus.
     pub lens: [f32; 2],
+    /// How much brighter than white the screen can be: 1 (or less) for an ordinary one.
+    pub room: f32,
+    /// Above 0: instead of the picture, its light beyond white, as a map for a file.
+    pub map: f32,
 }
 pub const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 impl Default for PhotoParams {
@@ -57,6 +63,13 @@ impl Default for PhotoParams {
     }
 }
 impl PhotoTex {
+    pub fn has_light(&self) -> bool {
+        self.gain.is_some()
+    }
+    /// How many stops full white stands for in its map of light beyond white.
+    pub fn stops(&self) -> f32 {
+        self.gain.as_ref().map_or(0.0, |g| g.cap[1])
+    }
     pub fn has_near(&self) -> bool {
         self.near.is_some()
     }
@@ -66,6 +79,7 @@ impl PhotoParams {
         let (w, h) = (t.w, t.h);
         // Without a depth map there is nothing to move or blur by.
         let deep = t.near.is_some() as u8 as f32;
+        let (hdr, top) = t.gain.as_ref().map_or(([0.0; 4], 0.0), |g| ([if self.map > 0.0 { 1.0 } else { g.weight(self.room) }, g.off[0], g.off[1], if self.map > 0.0 { 2.0 } else { 1.0 }], g.cap[1]));
         let r = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         PhotoUniform {
             h: [r(self.h[0]), r(self.h[1]), r(self.h[2])],
@@ -78,7 +92,8 @@ impl PhotoParams {
             fx: [self.grain, self.halation, self.bloom, 3.7],
             dim: [w as f32, h as f32, 0.0, 1.0],
             cam: [self.cam[0] * deep, self.cam[1] * deep, self.cam[2] * deep, self.cam[3]],
-            lens: [self.lens[0] * deep, self.lens[1], 0.0, 0.0],
+            lens: [self.lens[0] * deep, self.lens[1], top, 0.0],
+            hdr,
             ..Default::default()
         }
     }
@@ -93,22 +108,43 @@ pub struct PhotoTex {
     glow: wgpu::TextureView,
     look: wgpu::TextureView,
     near: Option<wgpu::TextureView>,
+    gain: Option<Light>,
     pub(super) bind: wgpu::BindGroup,
+}
+
+/// A gain map on the graphics chip.
+#[derive(Clone)]
+struct Light {
+    view: wgpu::TextureView,
+    off: [f32; 2],
+    cap: [f32; 2],
+}
+impl Light {
+    fn weight(&self, room: f32) -> f32 {
+        crate::hdr::weight(self.cap, room)
+    }
 }
 
 pub struct PhotoPipe {
     pub(super) screen: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
     l0: wgpu::BindGroupLayout,
     l1: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     ubuf: Mutex<Option<(wgpu::Buffer, wgpu::BindGroup)>>,
 }
 
-fn half(v: f32) -> u16 {
+pub fn half(v: f32) -> u16 {
     let b = v.to_bits();
     let e = ((b >> 23) & 255) as i32 - 112;
     let s = ((b >> 16) & 0x8000) as u16;
     if e <= 0 { s } else { s | ((e.min(30) as u16) << 10) | ((b >> 13) & 0x3ff) as u16 }
+}
+
+pub fn unhalf(v: u16) -> f32 {
+    let e = (v >> 10 & 31) as u32;
+    let s = (v as u32 & 0x8000) << 16;
+    f32::from_bits(if e == 0 { s } else { s | (e + 112) << 23 | (v as u32 & 0x3ff) << 13 })
 }
 
 /// Separable box blur with edge clamping, O(1) per pixel.
@@ -197,12 +233,19 @@ impl PhotoPipe {
         });
         let l1 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[tex_entry(0, D::D2), tex_entry(1, D::D2), tex_entry(2, D::D2), tex_entry(3, D::D3), smp_entry(4), tex_entry(5, D::D2)],
+            entries: &[tex_entry(0, D::D2), tex_entry(1, D::D2), tex_entry(2, D::D2), tex_entry(3, D::D3), smp_entry(4), tex_entry(5, D::D2), tex_entry(6, D::D2)],
         });
         let sh = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("photo"), source: wgpu::ShaderSource::Wgsl(include_str!("photo.wgsl").into()) });
-        let screen = pipeline(d, PipeDesc { layouts: &[Some(&l0), Some(&l1)], shader: &sh, vs: "vs", fs: "fs", format: fmt, blend: true, vec4s: 0, strip: true });
+        let screen = Self::on(d, &l0, &l1, &sh, fmt);
         let sampler = d.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() });
-        PhotoPipe { screen, l0, l1, sampler, ubuf: Mutex::new(None) }
+        PhotoPipe { screen, shader: sh, l0, l1, sampler, ubuf: Mutex::new(None) }
+    }
+    fn on(d: &wgpu::Device, l0: &wgpu::BindGroupLayout, l1: &wgpu::BindGroupLayout, shader: &wgpu::ShaderModule, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        pipeline(d, PipeDesc { layouts: &[Some(l0), Some(l1)], shader, vs: "vs", fs: "fs", format, blend: true, vec4s: 0, strip: true })
+    }
+    /// The same for another kind of target.
+    pub(super) fn also(&self, d: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+        Self::on(d, &self.l0, &self.l1, &self.shader, format)
     }
     pub(super) fn offset(i: usize) -> u32 {
         i as u32 * 256
@@ -263,7 +306,7 @@ impl Device {
         tex.create_view(&Default::default())
     }
 
-    fn photo_bind(&self, src: Arc<Tex>, guide: wgpu::TextureView, glow: wgpu::TextureView, look: wgpu::TextureView, near: Option<wgpu::TextureView>) -> Arc<PhotoTex> {
+    fn photo_bind(&self, src: Arc<Tex>, guide: wgpu::TextureView, glow: wgpu::TextureView, look: wgpu::TextureView, near: Option<wgpu::TextureView>, gain: Option<Light>) -> Arc<PhotoTex> {
         let e = |b, v| wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) };
         let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
@@ -275,14 +318,57 @@ impl Device {
                 e(3, &look),
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.photo.sampler) },
                 e(5, near.as_ref().unwrap_or(&glow)),
+                e(6, gain.as_ref().map_or(&glow, |g| &g.view)),
             ],
         });
-        Arc::new(PhotoTex { w: src.w, h: src.h, src, guide, glow, look, near, bind })
+        Arc::new(PhotoTex { w: src.w, h: src.h, src, guide, glow, look, near, gain, bind })
     }
 
     /// Builds the develop inputs. Safe to call from a worker.
     pub fn photo_tex(&self, img: &Image, look: &wgpu::TextureView) -> Arc<PhotoTex> {
-        let src = self.upload_mips(img, 6);
+        self.photo_on(self.upload_mips(img, 6), img, look, None)
+    }
+    /// The same with everything the file knows.
+    pub fn photo_full(&self, p: &Photo, look: &wgpu::TextureView) -> Arc<PhotoTex> {
+        let src = if p.deep { self.wrap(self.fill_deep(p)) } else { self.upload_mips(p, 6) };
+        self.photo_on(src, p, look, p.gain.as_ref().map(|g| self.light(g)))
+    }
+    fn light(&self, g: &Gain) -> Light {
+        let t = self.texture(g.w, g.h, wgpu::TextureFormat::Rgba16Float, 1, wgpu::TextureUsages::empty());
+        self.write(&t, 0, (0, 0, 0), g.w, g.h, 8, bytemuck::cast_slice(&g.px));
+        Light { view: t.create_view(&Default::default()), off: g.off, cap: g.cap }
+    }
+    /// A picture that is already there, now with its light beyond white. For looking only.
+    pub fn lit(&self, src: Arc<Tex>, g: &Gain) -> Arc<PhotoTex> {
+        let none = self.upload_mips(&Image { w: 1, h: 1, px: vec![0; 4] }, 1).view.clone();
+        let look = self.lut(&vec![[0; 4]; (LUT_N * LUT_N * LUT_N) as usize]);
+        self.photo_bind(src, none.clone(), none, look, None, Some(self.light(g)))
+    }
+    /// The same light over a sharper copy of the picture.
+    pub fn with_src(&self, p: &PhotoTex, src: Arc<Tex>) -> Arc<PhotoTex> {
+        self.photo_bind(src, p.guide.clone(), p.glow.clone(), p.look.clone(), p.near.clone(), p.gain.clone())
+    }
+    /// Ten bits for each colour, with smaller copies.
+    fn fill_deep(&self, p: &Photo) -> wgpu::Texture {
+        let (mut w, mut h) = (p.w, p.h);
+        let mips = (w.min(h) / 32).max(1).ilog2().clamp(0, 5) + 1;
+        let t = self.texture(w, h, wgpu::TextureFormat::Rgb10a2Unorm, mips, wgpu::TextureUsages::empty());
+        let one = |q: [u32; 3]| q[0] | q[1] << 10 | q[2] << 20 | 3 << 30;
+        let mut px: Vec<u32> = p.px.chunks_exact(4).map(|p| one(crate::photo::ten(p))).collect();
+        self.write(&t, 0, (0, 0, 0), w, h, 4, bytemuck::cast_slice(&px));
+        for m in 1..mips {
+            let (nw, nh) = (w / 2, h / 2);
+            px = (0..nw * nh).map(|i| {
+                let o = ((i / nw * 2) * w + i % nw * 2) as usize;
+                let q = [px[o], px[o + 1], px[o + w as usize], px[o + w as usize + 1]];
+                one(std::array::from_fn(|c| (q.iter().map(|v| v >> (c * 10) & 1023).sum::<u32>() + 2) / 4))
+            }).collect();
+            (w, h) = (nw, nh);
+            self.write(&t, m, (0, 0, 0), w, h, 4, bytemuck::cast_slice(&px));
+        }
+        t
+    }
+    fn photo_on(&self, src: Arc<Tex>, img: &Image, look: &wgpu::TextureView, gain: Option<Light>) -> Arc<PhotoTex> {
         let small = img.fit_within(512);
         let (a, b, wide) = guide(&small);
         let mut px: Vec<u16> = Vec::with_capacity(a.len() * 4);
@@ -296,10 +382,10 @@ impl Device {
         let gl = self.texture(tiny.w, tiny.h, wgpu::TextureFormat::Rgba8Unorm, 1, e);
         self.write(&gl, 0, (0, 0, 0), tiny.w, tiny.h, 4, &glow(&tiny));
         let (guide, glow) = (g.create_view(&Default::default()), gl.create_view(&Default::default()));
-        self.photo_bind(src, guide, glow, look.clone(), None)
+        self.photo_bind(src, guide, glow, look.clone(), None, gain)
     }
     pub fn with_look(&self, p: &PhotoTex, look: &wgpu::TextureView) -> Arc<PhotoTex> {
-        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), look.clone(), p.near.clone())
+        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), look.clone(), p.near.clone(), p.gain.clone())
     }
     /// The next picture of a video. Its tone guide costs more than the picture, so it is only
     /// made anew when `fresh`.
@@ -316,7 +402,7 @@ impl Device {
                 let Some(look) = look.cloned().or_else(|| into.as_ref().map(|t| t.look.clone())) else { return };
                 let small = img.fit_within(384);
                 let t = self.photo_tex(&small, &look);
-                *into = Some(self.photo_bind(src, t.guide.clone(), t.glow.clone(), look, None));
+                *into = Some(self.photo_bind(src, t.guide.clone(), t.glow.clone(), look, None, None));
             }
         }
     }
@@ -325,7 +411,7 @@ impl Device {
         let px: Vec<u16> = v.iter().map(|v| half(*v)).collect();
         let t = self.texture(w, h, wgpu::TextureFormat::R16Float, 1, wgpu::TextureUsages::empty());
         self.write(&t, 0, (0, 0, 0), w, h, 2, bytemuck::cast_slice(&px));
-        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), p.look.clone(), Some(t.create_view(&Default::default())))
+        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), p.look.clone(), Some(t.create_view(&Default::default())), p.gain.clone())
     }
 
     /// Renders at any size, strip by strip, so a 50 MP export needs little GPU memory.
@@ -370,8 +456,12 @@ impl Device {
     }
 
     pub fn read(&self, t: &wgpu::Texture) -> anyhow::Result<Image> {
+        Ok(Image { w: t.width(), h: t.height(), px: self.read_raw(t, 4)? })
+    }
+    /// The bytes of a texture with `bpp` of them for each pixel.
+    pub fn read_raw(&self, t: &wgpu::Texture, bpp: u32) -> anyhow::Result<Vec<u8>> {
         let (w, h) = (t.width(), t.height());
-        let stride = (w * 4).next_multiple_of(256);
+        let stride = (w * bpp).next_multiple_of(256);
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: (stride * h) as u64,
@@ -392,12 +482,12 @@ impl Device {
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
         rx.recv()??;
         let map = buf.slice(..).get_mapped_range()?;
-        let mut px = Vec::with_capacity((w * h * 4) as usize);
+        let mut px = Vec::with_capacity((w * h * bpp) as usize);
         for y in 0..h {
             let o = (y * stride) as usize;
-            px.extend_from_slice(&map[o..o + (w * 4) as usize]);
+            px.extend_from_slice(&map[o..o + (w * bpp) as usize]);
         }
-        Ok(Image { w, h, px })
+        Ok(px)
     }
 }
 

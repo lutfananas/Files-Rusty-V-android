@@ -19,7 +19,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 strip = true
-panic = "abort"
 
 # Image work is unusable without optimisation, even in debug builds.
 [profile.dev]

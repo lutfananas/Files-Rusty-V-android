@@ -122,7 +122,13 @@ impl Beat {
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
     let _ = log::set_logger(&Log).map(|()| log::set_max_level(if std::path::Path::new("/data/local/tmp/lumina-debug").exists() { log::LevelFilter::Debug } else { log::LevelFilter::Info }));
-    std::panic::set_hook(Box::new(|p| log::error!("{p}")));
+    std::panic::set_hook(Box::new(|p| {
+        log::error!("{p}");
+        // Only the raw decoders are allowed to give up; anything else would leave the app hanging.
+        if !lumina::raw::guarded() {
+            std::process::abort();
+        }
+    }));
     if let Err(e) = run(app) {
         log::error!("stopped: {e:?}");
     }

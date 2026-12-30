@@ -563,7 +563,14 @@ impl Viewer {
         let uv = uv_crop(m.aspect(), &r);
         let sharp = if self.open.x > 0.75 || self.open.to == 0.0 { a.ui.picture(m, full) } else { None };
         match sharp {
-            Some(t) => a.ui.cv.image(&t, r, radius, uv, c, 0.0),
+            Some(t) => match a.ui.lit(m, &t).filter(|_| c == Color::WHITE) {
+                Some(p) => {
+                    let room = a.ui.bright(&p);
+                    let h = [[uv[2] - uv[0], 0.0, uv[0]], [0.0, uv[3] - uv[1], uv[1]], [0.0, 0.0, 1.0]];
+                    a.ui.cv.photo(&p, r, radius, &PhotoParams { h, room, ..Default::default() });
+                }
+                None => a.ui.cv.image(&t, r, radius, uv, c, 0.0),
+            },
             None => {
                 a.ui.load_picture(m, false);
                 a.ui.thumb_uv(m, r, radius, uv, c);

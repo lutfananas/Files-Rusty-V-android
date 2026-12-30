@@ -1,4 +1,5 @@
 //! Runs the real app and renderer without a phone: contact sheets, scripted screenshots, timings.
+mod dng;
 mod film;
 mod phone;
 use anyhow::{Context, Result};

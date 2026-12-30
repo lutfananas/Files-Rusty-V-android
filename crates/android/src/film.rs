@@ -325,8 +325,8 @@ pub struct Writer {
     audio: Option<Enc>,
     info: GlobalRef,
     muxer: GlobalRef,
-    pfd: GlobalRef,
-    uri: GlobalRef,
+    /// The item in the library and its open file; `None` when it goes into a file of our own.
+    row: Option<(GlobalRef, GlobalRef)>,
     running: bool,
     /// Encoded before the file could start: all tracks have to be known first.
     waiting: Vec<Sample>,
@@ -400,6 +400,12 @@ impl Writer {
             Ok((env.new_global_ref(v)?, a.map(|a| env.new_global_ref(a)).transpose()?))
         })?;
         let rest = jvm.with(|env, act| {
+            if let Some(to) = &spec.to {
+                let p = str(env, to.to_str().context("odd path")?)?;
+                let m = new(env, "android/media/MediaMuxer", "(Ljava/lang/String;I)V", &[(&p).into(), JValue::Int(0)])?;
+                let i = new(env, "android/media/MediaCodec$BufferInfo", "()V", &[])?;
+                return Ok((env.new_global_ref(m)?, env.new_global_ref(i)?, None));
+            }
             let u = insert_row(env, act, true, &spec.name, "video/mp4", spec.taken)?;
             let made = (|| -> Result<(GlobalRef, GlobalRef, GlobalRef)> {
                 let r = resolver(env, act)?;
@@ -418,9 +424,9 @@ impl Writer {
                 discard(env, act, &u);
             }
             let (m, p, i) = made?;
-            Ok((m, p, i, env.new_global_ref(&u)?))
+            Ok((m, i, Some((env.new_global_ref(&u)?, p))))
         });
-        let (muxer, pfd, info, uri) = match rest {
+        let (muxer, info, row) = match rest {
             Ok(r) => r,
             Err(e) => {
                 j.quiet("encoders", |env, _| {
@@ -432,7 +438,7 @@ impl Writer {
             }
         };
         let enc = |codec| Enc { codec, track: -1, ended: false };
-        Ok(Writer { jvm: j, spec: spec.clone(), video: enc(video), audio: audio.map(enc), info, muxer, pfd, uri, running: false, waiting: vec![], pcm: vec![], given: 0, last: 0, done: false })
+        Ok(Writer { jvm: j, spec: spec.clone(), video: enc(video), audio: audio.map(enc), info, muxer, row, running: false, waiting: vec![], pcm: vec![], given: 0, last: 0, done: false })
     }
     fn write(&self, env: &mut Env, mut s: Sample) -> Result<()> {
         let track = if s.video { self.video.track } else { self.audio.as_ref().map_or(-1, |a| a.track) };
@@ -584,14 +590,19 @@ impl Movie for Writer {
         let id = jvm.with(|env, act| {
             call(env, self.muxer.as_obj(), "stop", "()V", &[])?;
             // The file remembers when the original was taken.
-            match open_fd(env, act, self.uri.as_obj(), "rw").and_then(|mut f| lumina::movie::set_date(&mut f, self.spec.taken)) {
+            let file = match (&self.row, &self.spec.to) {
+                (Some(r), _) => open_fd(env, act, r.0.as_obj(), "rw"),
+                (_, Some(p)) => std::fs::File::options().read(true).write(true).open(p).map_err(Into::into),
+                _ => Err(anyhow!("nowhere")),
+            };
+            match file.and_then(|mut f| lumina::movie::set_date(&mut f, self.spec.taken)) {
                 Ok(true) => {}
                 r => {
                     clear(env);
                     log::warn!("date of the new video: {r:?}");
                 }
             }
-            publish(env, act, self.uri.as_obj())
+            self.row.as_ref().map_or(Ok(0), |r| publish(env, act, r.0.as_obj()))
         })?;
         self.done = true;
         Ok(id)
@@ -603,10 +614,14 @@ impl Drop for Writer {
             for o in [Some(&self.video.codec), self.audio.as_ref().map(|a| &a.codec), Some(&self.muxer)].into_iter().flatten() {
                 release(env, o.as_obj());
             }
-            let _ = call(env, self.pfd.as_obj(), "close", "()V", &[]);
-            clear(env);
-            if !self.done {
-                discard(env, act, self.uri.as_obj());
+            if let Some((uri, pfd)) = &self.row {
+                let _ = call(env, pfd.as_obj(), "close", "()V", &[]);
+                clear(env);
+                if !self.done {
+                    discard(env, act, uri.as_obj());
+                }
+            } else if let Some(p) = self.spec.to.as_ref().filter(|_| !self.done) {
+                let _ = std::fs::remove_file(p);
             }
             Ok(())
         });

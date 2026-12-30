@@ -2,13 +2,14 @@
 use super::*;
 use crate::ml::depth::Near;
 use crate::edit::{self, Adj, Crop, PixelOp, Stroke, auto, look};
+use crate::photo::Photo;
 use crate::platform::Media;
 use super::film::{Film, THUMBS};
 use std::rc::Rc;
 
 pub struct Loaded {
-    base: Image,
-    work: Image,
+    base: Photo,
+    work: Photo,
     tex: Arc<PhotoTex>,
     small: Arc<PhotoTex>,
     auto: [f32; Adj::COUNT],
@@ -47,8 +48,8 @@ pub struct Editor {
     redo: Vec<Recipe>,
     pub(super) tex: Option<Arc<PhotoTex>>,
     lut_key: (String, f32, f32),
-    work: Option<Rc<Image>>,
-    works: Vec<(Vec<PixelOp>, Rc<Image>)>,
+    work: Option<Rc<Photo>>,
+    works: Vec<(Vec<PixelOp>, Rc<Photo>)>,
     looks: Vec<Arc<PhotoTex>>,
     tab: usize,
     tab_x: Spring,
@@ -143,13 +144,13 @@ impl App {
         let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
         self.job(true, move || {
             let start = recipe.clip.start;
-            let base = if src.video { plat.still(&src, start, 1080, false).or_else(|| plat.thumbnail(&src, 1080)) } else { plat.decode(&src, PREVIEW) };
+            let base = if src.video { plat.still(&src, start, 1080, false).or_else(|| plat.thumbnail(&src, 1080)).map(Photo::from) } else { crate::photo::open(&plat, &src, PREVIEW) };
             let Some(base) = base else { return Done::Source(id, None) };
-            let work = recipe.run_ops(base.clone());
+            let work = base.clone().run_ops(&recipe.ops);
             let lut = dev.lut(&look::NEUTRAL.bake(0.0, 0.0));
-            let a = auto::enhance(&work.fit_within(512));
-            let tex = dev.photo_tex(&work, &lut);
-            let small = dev.photo_tex(&work.fit_within(260), &lut);
+            let a = auto::enhance(&work.img.fit_within(512));
+            let tex = dev.photo_full(&work, &lut);
+            let small = dev.photo_tex(&work.img.fit_within(260), &lut);
             Done::Source(id, Some(Loaded { base, work, tex, small, auto: a }))
         });
     }
@@ -220,7 +221,7 @@ impl Editor {
             self.open.to = 0.0;
             return;
         };
-        let work = Rc::new(std::mem::replace(&mut l.work, Image { w: 0, h: 0, px: vec![] }));
+        let work = Rc::new(std::mem::replace(&mut l.work, Image { w: 0, h: 0, px: vec![] }.into()));
         self.works.push((self.recipe.ops.clone(), work.clone()));
         self.work = Some(work);
         self.tex = Some(l.tex.clone());
@@ -268,16 +269,16 @@ impl Editor {
         self.healing = Some(a.ui.time);
         a.job(true, move || {
             let op = r.ops.last().cloned().unwrap_or(PixelOp::Extend([0.0; 4]));
-            Done::Healed(id, r.run_ops(base), op)
+            Done::Healed(id, base.run_ops(&r.ops), op)
         });
     }
-    fn set_work(&mut self, a: &mut App, w: Rc<Image>) {
+    fn set_work(&mut self, a: &mut App, w: Rc<Photo>) {
         if let Some(l) = &self.ready {
             // Same look, new pixels.
             let _ = l;
             self.cam.iter_mut().for_each(|c| c.snap(0.0));
             let lut = a.ui.gpu.dev.lut(&self.recipe.look().bake(self.recipe.tone, self.recipe.color));
-            self.tex = Some(a.ui.gpu.dev.photo_tex(&w, &lut));
+            self.tex = Some(a.ui.gpu.dev.photo_full(&w, &lut));
         }
         self.work = Some(w);
         self.layer = None;
@@ -312,7 +313,7 @@ impl Editor {
         let known = self.near.as_ref().is_some_and(|n| n.0 == self.recipe.ops);
         let Some(w) = self.work.clone().filter(|_| wanted && !known && !self.measuring && self.healing.is_none()) else { return };
         self.measuring = true;
-        let (id, ops, img) = (self.m.id, self.recipe.ops.clone(), (*w).clone());
+        let (id, ops, img) = (self.m.id, self.recipe.ops.clone(), (*w).clone().plain());
         a.job(true, move || Done::Near(id, ops, crate::ml::depth::near(&img).inspect_err(|e| log::error!("depth: {e:#}")).ok()));
     }
     fn deep(&self) -> bool {
@@ -326,7 +327,7 @@ impl Editor {
         let c = self.cam.map(|c| c.to);
         (self.moved() && self.deep()).then_some(PixelOp::Reframe(c))
     }
-    pub fn healed(&mut self, a: &mut App, id: u64, img: Image, _op: PixelOp) {
+    pub fn healed(&mut self, a: &mut App, id: u64, img: Photo, _op: PixelOp) {
         if id != self.m.id {
             return;
         }
@@ -348,7 +349,7 @@ impl Editor {
         self.recipe.ops.push(op.clone());
         let (img, id) = ((*w).clone(), self.m.id);
         self.healing = Some(a.ui.time);
-        a.job(true, move || Done::Healed(id, edit::run_op(img, &op), op));
+        a.job(true, move || Done::Healed(id, img.run_op(&op), op));
     }
 
     // -------------------------------------------------------------------- actions
@@ -1021,6 +1022,7 @@ impl Editor {
         match &self.tex {
             Some(tex) if t > 0.4 || self.open.to == 0.0 => {
                 let mut p = if compare { Recipe { crop, ..Default::default() }.params(w, h) } else { self.recipe.params(w, h) };
+                p.room = a.ui.bright(tex);
                 if let Some((_, n)) = &self.near {
                     p.cam = [self.cam[0].x, self.cam[1].x, self.cam[2].x, n.pivot];
                     if p.lens[1] < 0.0 {

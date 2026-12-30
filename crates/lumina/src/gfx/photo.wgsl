@@ -12,7 +12,8 @@ struct Photo {
     fx: vec4f, // grain, halation, bloom, seed
     dim: vec4f, // source w, h, background alpha, output aspect
     cam: vec4f, // camera shift x, y, towards the scene, nearness that stays in place
-    lens: vec4f, // blur radius as a part of the short side, nearness in focus
+    lens: vec4f, // blur radius as a part of the short side, nearness in focus, most stops above white
+    hdr: vec4f, // how much of the light above white counts, offsets below and above, mode: 0 none, 1 show, 2 write its map
 };
 @group(0) @binding(0) var<uniform> p: Photo;
 @group(1) @binding(0) var src: texture_2d<f32>;
@@ -21,6 +22,7 @@ struct Photo {
 @group(1) @binding(3) var look: texture_3d<f32>;
 @group(1) @binding(4) var smp: sampler;
 @group(1) @binding(5) var near: texture_2d<f32>; // 0 far .. 1 close
+@group(1) @binding(6) var gain: texture_2d<f32>; // stops above the picture, for each colour
 
 struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) world: vec2f };
 
@@ -83,6 +85,9 @@ fn expose(x: vec3f, ev: f32) -> vec3f {
     }
     return to_srgb(l);
 }
+
+// Of `have` stops of light above white, how many come back when a place gets darker by `ev`.
+fn regain(have: vec3f, ev: f32) -> vec3f { let g = max(have, vec3f(0.0)); return g * ev / (g + ev + 1e-4); }
 
 fn tone_base(b_in: f32) -> f32 {
     let bri = p.a0.y; let hi = p.a0.z; let sh = p.a0.w;
@@ -179,6 +184,26 @@ fn develop(s: vec2f, out_uv: vec2f, lod: f32) -> vec3f {
     let raw_l = luma(c);
     var base = clamp(gf.x * raw_l + gf.y, 0.0, 1.0);
 
+    let lit = p.hdr.w > 0.0;
+    var up = vec3f(0.0);
+    if (lit) {
+        up = textureSampleLevel(gain, smp, s, 0.0).rgb;
+        // Darker: what was too bright for the picture comes back into it.
+        let dark = max(-p.a0.x * 1.6, 0.0) + max(-p.a0.z, 0.0) * 0.9 * smoothstep(0.5, 0.95, base);
+        if (dark > 0.0) {
+            let back = regain(up, dark);
+            let calm = max(-p.a0.z, 0.0) * 0.9 * smoothstep(0.5, 0.95, base);
+            c = to_srgb(to_lin(c) * exp2(back - calm));
+            up -= back;
+        }
+        // Brighter: what the shoulder holds back moves above white instead.
+        if (p.a0.x > 0.0) {
+            let l = to_lin(c) * exp2(p.a0.x * 1.6);
+            up = min(up + max(log2((l + 0.01) / (to_lin(expose(c, p.a0.x * 1.6)) + 0.01)), vec3f(0.0)), vec3f(max(p.lens.z, 0.0)));
+        }
+        // A look decides about colour, also up there.
+        up = mix(up, vec3f(luma(up)), max(p.a3.w, clamp(-p.a1.w, 0.0, 1.0)));
+    }
     if (p.a0.x != 0.0) {
         c = expose(c, p.a0.x * 1.6);
         base = expose(vec3f(base), p.a0.x * 1.6).x;
@@ -249,7 +274,14 @@ fn develop(s: vec2f, out_uv: vec2f, lod: f32) -> vec3f {
         let ly = luma(c);
         c += nse * p.fx.x * 0.26 * (0.35 + 0.65 * (1.0 - pow(abs(2.0 * ly - 1.0), 2.0)));
     }
-    return clamp(c, vec3f(0.0), vec3f(1.0));
+    c = clamp(c, vec3f(0.0), vec3f(1.0));
+    if (lit && (p.hdr.x > 0.0)) {
+        let l = to_lin(c);
+        let h = max((l + p.hdr.y) * exp2(up * p.hdr.x) - p.hdr.z, vec3f(0.0));
+        if (p.hdr.w > 1.5) { return vec3f(clamp(log2((luma(h) + 0.015625) / (luma(l) + 0.015625)) / max(p.lens.z, 0.01), 0.0, 1.0)); }
+        return to_srgb(h);
+    }
+    return c;
 }
 
 fn sd_rr(q0: vec2f, half: vec2f, r_in: f32) -> f32 {
@@ -275,5 +307,5 @@ fn fs(i: VOut) -> @location(0) vec4f {
     let c = develop(at, i.uv, lod);
     let dither = (hash(i.pos.xy) - 0.5) / 255.0;
     a *= max(inside, p.dim.z);
-    return vec4f(clamp((c + dither) * inside, vec3f(0.0), vec3f(1.0)) * a, a);
+    return vec4f(max((c + dither) * inside, vec3f(0.0)) * a, a);
 }

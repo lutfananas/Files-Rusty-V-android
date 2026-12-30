@@ -194,7 +194,8 @@ pub fn edit_video(plat: &Arc<dyn Platform>, dev: &Device, m: &Media, r: &Recipe,
     // Not every phone writes what it can play: then a smaller size will do.
     let mut last = None;
     for most in [3840, 1920, 1280] {
-        match edit_at(plat, dev, m, r, name.to_owned(), p, most) {
+        let spec = MovieSpec { w: 0, h: 0, fps: 0.0, sound: None, name: name.to_owned(), taken: m.taken, geo: plat.video_place(m), to: None };
+        match edit_at(plat, dev, &Track::Video(m.id), m.dur, r, spec, p, most) {
             Ok(id) => return Ok(id),
             Err(e) => {
                 p.check()?;
@@ -208,22 +209,48 @@ pub fn edit_video(plat: &Arc<dyn Platform>, dev: &Device, m: &Media, r: &Recipe,
     }
     Err(last.unwrap())
 }
-fn edit_at(plat: &Arc<dyn Platform>, dev: &Device, m: &Media, r: &Recipe, name: String, p: &Progress, most: u32) -> Result<u64> {
-    let (start, end) = r.clip.range(m.dur);
+/// The same edit for the video inside a Live Photo, from file to file.
+pub fn edit_motion(plat: &Arc<dyn Platform>, dev: &Device, from: &std::path::Path, dur: u32, to: &std::path::Path, photo: (u32, u32), r: &Recipe, taken: i64) -> Result<()> {
+    let first = plat.frames(&Track::File(from.to_owned()), 0, 1920)?.next()?.context("no pictures in this video")?.1;
+    // The way it plays belongs to the photo, not to a video editor.
+    let mut r = Recipe { crop: r.crop.onto((photo.0 as f32, photo.1 as f32), (first.w as f32, first.h as f32)), clip: Default::default(), ..r.clone() };
+    // The video shows the middle of the photo: ink stays on the same things.
+    let k = (first.w as f32 / first.h as f32) / (photo.0 as f32 / photo.1 as f32);
+    let (x, y) = if k > 1.0 { (1.0, 1.0 / k) } else { (k, 1.0) };
+    for m in &mut r.marks {
+        m.width /= x;
+        m.pts.iter_mut().for_each(|p| *p = [0.5 + (p[0] - 0.5) / x, 0.5 + (p[1] - 0.5) / y]);
+    }
+    let mut last = None;
+    for most in [1920, 1280] {
+        let spec = MovieSpec { w: 0, h: 0, fps: 0.0, sound: None, name: String::new(), taken, geo: None, to: Some(to.to_owned()) };
+        match edit_at(plat, dev, &Track::File(from.to_owned()), dur, &r, spec, &Progress::default(), most) {
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                log::warn!("live photo at {most}: {e:#}");
+                last = Some(e);
+            }
+        }
+    }
+    Err(last.unwrap())
+}
+#[allow(clippy::too_many_arguments)]
+fn edit_at(plat: &Arc<dyn Platform>, dev: &Device, track: &Track, dur: u32, r: &Recipe, spec: MovieSpec, p: &Progress, most: u32) -> Result<u64> {
+    let (start, end) = r.clip.range(dur);
     ensure!(end > start, "nothing to save");
     let speed = r.clip.speed.clamp(0.1, 10.0);
     // Depth and healed pixels belong to single photos.
     let r = &Recipe { blur: 0.0, ops: vec![], ..r.clone() };
-    let mut frames = plat.frames(&Track::Video(m.id), start, most)?;
+    let mut frames = plat.frames(track, start, most)?;
     let (from, to) = (start as i64 * 1000, end as i64 * 1000);
     // Pictures are decoded ahead, developed here and handed to the encoder.
     let first = frames.next()?.context("no pictures in this video")?;
     let (fw, fh) = (first.1.w, first.1.h);
     let (w, h) = r.output(fw, fh);
     let (w, h) = even(w, h, most);
-    let sound = if r.clip.volume > 0.0 { plat.sound(&Track::Video(m.id), start)? } else { None };
+    let sound = if r.clip.volume > 0.0 { plat.sound(track, start)? } else { None };
     let fps = (frames.rate() * speed).clamp(10.0, 60.0);
-    let mut movie = plat.movie(&MovieSpec { w, h, fps, sound: sound.as_ref().map(|s| (s.rate(), s.channels())), name, taken: m.taken, geo: plat.video_place(m) })?;
+    let mut movie = plat.movie(&MovieSpec { w, h, fps, sound: sound.as_ref().map(|s| (s.rate(), s.channels())), ..spec })?;
     let mut feed = sound.map(|s| {
         let ch = s.channels();
         Feed { left: ((to - from) as f64 * 1e-6 * s.rate() as f64) as usize * ch, stretch: Stretch::new(speed, s.rate(), ch), volume: r.clip.volume, src: s, ready: vec![], given: 0, ended: false }
@@ -351,14 +378,6 @@ pub fn take_out(plat: &Arc<dyn Platform>, m: &Media, to: &std::path::Path) -> Re
             return Ok(ms);
         }
     }
-    let back = plat.head(m, 256 << 10).and_then(|h| crate::meta::motion(&h)).context("not a Live Photo")?;
-    let mut f = plat.file(m)?;
-    let len = f.seek(SeekFrom::End(0))?;
-    ensure!(back <= len, "the video is missing");
-    f.seek(SeekFrom::Start(len - back))?;
-    let mut h = [0u8; 8];
-    f.read_exact(&mut h)?;
-    ensure!(&h[4..] == b"ftyp", "the video is not where it should be");
     // Only what is played now is kept.
     if let Some(d) = to.parent() {
         for e in std::fs::read_dir(d)?.flatten() {
@@ -368,6 +387,18 @@ pub fn take_out(plat: &Arc<dyn Platform>, m: &Media, to: &std::path::Path) -> Re
             }
         }
     }
+    copy_out(plat, m, to)
+}
+/// The same, whatever lies there.
+pub fn copy_out(plat: &Arc<dyn Platform>, m: &Media, to: &std::path::Path) -> Result<u32> {
+    let back = plat.head(m, 256 << 10).and_then(|h| crate::meta::motion(&h)).context("not a Live Photo")?;
+    let mut f = plat.file(m)?;
+    let len = f.seek(SeekFrom::End(0))?;
+    ensure!(back <= len, "the video is missing");
+    f.seek(SeekFrom::Start(len - back))?;
+    let mut h = [0u8; 8];
+    f.read_exact(&mut h)?;
+    ensure!(&h[4..] == b"ftyp", "the video is not where it should be");
     let part = to.with_extension("part");
     let mut o = std::fs::File::create(&part)?;
     o.write_all(&h)?;
@@ -398,7 +429,7 @@ pub fn bounce(plat: &Arc<dyn Platform>, f: &std::path::Path, name: &str, taken: 
     ensure!(n > 2, "too short");
     let order: Vec<usize> = (0..n).chain((1..n - 1).rev()).collect();
     let order = [order.clone(), order].concat();
-    let mut movie = plat.movie(&MovieSpec { w: size.0, h: size.1, fps, sound: None, name: name.to_owned(), taken, geo: None })?;
+    let mut movie = plat.movie(&MovieSpec { w: size.0, h: size.1, fps, sound: None, name: name.to_owned(), taken, geo: None, to: None })?;
     for (k, i) in order.iter().enumerate() {
         p.check()?;
         p.set(k as f32 / order.len() as f32);

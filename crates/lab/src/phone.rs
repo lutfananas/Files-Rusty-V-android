@@ -131,6 +131,9 @@ impl Platform for Lab {
         film::sound(&self.track(t).context("gone")?, ms)
     }
     fn movie(&self, spec: &MovieSpec) -> Result<Box<dyn Movie>> {
+        if let Some(p) = &spec.to {
+            return Ok(Box::new(film::Writer::new(spec, p.clone(), Box::new(|_, _| Ok(0)))?));
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let all = self.all.clone();
         let done = move |s: &MovieSpec, p: &Path| {

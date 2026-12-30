@@ -160,6 +160,27 @@ impl Crop {
             *self = best;
         }
     }
+    /// The same frame on a video that shows the middle of the photo in another shape: the
+    /// moving part of a Live Photo.
+    pub fn onto(&self, photo: (f32, f32), film: (f32, f32)) -> Crop {
+        let k = (film.0 / film.1) / (photo.0 / photo.1);
+        if self.is_identity() || (k - 1.0).abs() < 0.01 {
+            return *self;
+        }
+        let mut c = *self;
+        // How much of the photo's width and height the video covers.
+        let (mut x, mut y) = if k > 1.0 { (1.0, 1.0 / k) } else { (k, 1.0) };
+        if self.turns % 2 == 1 {
+            (x, y) = (y, x);
+        }
+        // What the video lacks is given up on both axes, so the shape stays.
+        let s = (x / c.w).min(y / c.h).min(1.0);
+        (c.w, c.h) = ((c.w * s / x).min(1.0), (c.h * s / y).min(1.0));
+        c.cx = (0.5 + (c.cx - 0.5) / x).clamp(c.w / 2.0, 1.0 - c.w / 2.0);
+        c.cy = (0.5 + (c.cy - 0.5) / y).clamp(c.h / 2.0, 1.0 - c.h / 2.0);
+        c.constrain(film.0, film.1);
+        c
+    }
     pub fn is_identity(&self) -> bool {
         *self == Crop::default()
     }
@@ -267,6 +288,7 @@ impl Recipe {
             bloom: g(Adj::Bloom) + l.bloom * k,
             cam: [0.0; 4],
             lens: [self.blur * 0.034, self.focus],
+            ..Default::default()
         }
     }
     /// Pixel size of the finished picture.
@@ -274,17 +296,18 @@ impl Recipe {
         let (tw, th) = self.crop.turned(w as f32, h as f32);
         (((tw * self.crop.w).round() as u32).max(1), ((th * self.crop.h).round() as u32).max(1))
     }
-    /// Replays pixel operations on a source image of any resolution.
-    pub fn run_ops(&self, img: Image) -> Image {
-        self.ops.iter().fold(img, |img, op| run_op(img, op))
-    }
 }
 
+/// Everything a stroke takes away.
+pub fn heal_mask(s: &Stroke, w: u32, h: u32) -> Vec<u8> {
+    let mut m = stroke_mask(s, w, h);
+    circled(s, &mut m, w, h);
+    m
+}
 pub fn run_op(mut img: Image, op: &PixelOp) -> Image {
     match op {
         PixelOp::Heal(s) => {
-            let mut m = stroke_mask(s, img.w, img.h);
-            circled(s, &mut m, img.w, img.h);
+            let m = heal_mask(s, img.w, img.h);
             fill::fill(&mut img, &m);
             img
         }
@@ -439,6 +462,30 @@ mod tests {
         t.turn_left();
         // Turning left moves the right edge to the top.
         assert!(near(apply(&c.matrix(w, h), 1.0, 0.25), apply(&t.matrix(w, h), 0.25, 0.0)));
+    }
+    #[test]
+    fn the_video_of_a_live_photo_shows_the_same_part() {
+        let photo = (4000.0, 3000.0);
+        let film = (1920.0, 1080.0);
+        // Same shape: the same frame.
+        let c = Crop { cx: 0.6, cy: 0.4, w: 0.4, h: 0.4, ..Default::default() };
+        assert_eq!(c.onto(photo, (1440.0, 1080.0)), c);
+        // 16:9 shows the full width and three quarters of the height.
+        let v = c.onto(photo, film);
+        assert!((v.w - 0.4).abs() < 1e-3 && (v.h - 0.4 / 0.75).abs() < 1e-3, "{v:?}");
+        assert!((v.cx - 0.6).abs() < 1e-3 && (v.cy - (0.5 - 0.1 / 0.75)).abs() < 1e-3, "{v:?}");
+        // What the video lacks is given up, but the shape stays.
+        let tall = Crop { w: 0.5, h: 1.0, ..Default::default() }.onto(photo, film);
+        assert!(tall.h <= 1.0 && tall.w <= 1.0);
+        let shape = (tall.w * 1920.0) / (tall.h * 1080.0);
+        assert!((shape - 2000.0 / 3000.0).abs() < 0.01, "{shape}");
+        // Turned a quarter, in both directions of the mismatch.
+        for (a, b) in [(photo, film), ((3000.0, 4000.0), film), (film, photo)] {
+            let t = Crop { turns: 1, w: 0.9, h: 0.9, ..Default::default() }.onto(a, b);
+            let shape = |c: &Crop, s: (f32, f32)| (s.1 * c.w) / (s.0 * c.h);
+            let was = shape(&Crop { turns: 1, w: 0.9, h: 0.9, ..Default::default() }, a);
+            assert!((shape(&t, b) / was - 1.0).abs() < 0.02 && t.w <= 1.0 && t.h <= 1.0, "{t:?}");
+        }
     }
     #[test]
     fn shape_has_the_asked_aspect() {
