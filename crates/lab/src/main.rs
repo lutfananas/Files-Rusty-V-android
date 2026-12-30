@@ -1,4 +1,5 @@
 //! Runs the real app and renderer without a phone: contact sheets, scripted screenshots, timings.
+mod film;
 mod phone;
 use anyhow::{Context, Result};
 use lumina::edit::{self, Adj, Recipe, look};
@@ -134,6 +135,8 @@ fn main() -> Result<()> {
             let r = Recipe { blur: arg(3).parse()?, ..Default::default() };
             save(arg(2), &lumina::ui::render(&dev, open(arg(1))?, &r)?)?;
         }
+        // film <video> <out dir> <recipe json>
+        "film" => phone::edit(&r, arg(1), arg(2), &serde_json::from_str(arg(3))?)?,
         // app <photo dir> <script>: the whole app on a pretend phone
         "app" => phone::run(r, arg(1), arg(2))?,
         c => anyhow::bail!("unknown command {c:?}"),

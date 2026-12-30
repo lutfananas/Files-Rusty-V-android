@@ -13,7 +13,13 @@ pub enum Done {
     Dates(Vec<(u64, i64)>),
     Meta(u64, Meta),
     Saved(Result<(u64, Edit), String>),
+    /// The same for a video.
+    Film(Result<(u64, Edit), String>),
     Say(String),
+    /// Something new is in the library.
+    Made(String),
+    /// One of the small pictures under a video in the editor.
+    Strip(u64, usize, Option<Arc<Tex>>),
     /// Copies made, as (source, copy), and what went wrong if it did.
     Copied(Vec<(u64, u64)>, Option<String>),
     Source(u64, Option<editor::Loaded>),
@@ -109,8 +115,15 @@ impl App {
                 Done::Meta(id, m) => {
                     self.metas.insert(id, m);
                 }
-                Done::Saved(r) => {
-                    self.saving = self.saving.saturating_sub(1);
+                Done::Saved(_) | Done::Film(_) => {
+                    let (r, stopped) = match d {
+                        Done::Film(r) => (r, self.end_film()),
+                        Done::Saved(r) => {
+                            self.saving = self.saving.saturating_sub(1);
+                            (r, false)
+                        }
+                        _ => unreachable!(),
+                    };
                     match r {
                         Ok((id, e)) => {
                             // Hiding, favourites, captions, ratings and albums follow the edited copy.
@@ -132,6 +145,7 @@ impl App {
                             self.say(tr("Saved", "Tersimpan"));
                             self.ui.haptic(Haptic::Success);
                         }
+                        Err(_) if stopped => {}
                         Err(e) => {
                             log::error!("save: {e}");
                             self.say(format!("{}: {e}", tr("Could not save", "Gagal menyimpan")));
@@ -139,6 +153,16 @@ impl App {
                     }
                 }
                 Done::Say(s) => self.say(s),
+                Done::Made(s) => {
+                    self.reload();
+                    self.say(s);
+                    self.ui.haptic(Haptic::Success);
+                }
+                Done::Strip(id, i, t) => {
+                    if let Some(e) = &mut self.editor {
+                        e.strip(id, i, t);
+                    }
+                }
                 Done::Copied(v, e) => {
                     // The copy of a hidden photo is hidden too.
                     let hidden = &mut self.lib.user.hidden;
@@ -275,6 +299,9 @@ impl App {
         let Some(src) = self.lib.get(original).cloned() else {
             return self.say(tr("The original is missing", "Foto aslinya tidak ada"));
         };
+        if src.video {
+            return self.export_video(src, recipe);
+        }
         self.saving += 1;
         self.say(tr("Saving…", "Menyimpan…"));
         let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
@@ -290,6 +317,56 @@ impl App {
                 Ok((id, Edit { original: src.id, recipe }))
             };
             Done::Saved(run().map_err(|e| format!("{e:#}")))
+        });
+    }
+    /// Shows the progress of a video being written. One at a time: they keep the phone busy.
+    pub fn begin_film(&mut self) -> Option<Arc<crate::movie::Progress>> {
+        if self.film.as_ref().is_some_and(|f| f.1.to > 0.0) {
+            self.say(tr("Another video is still being saved", "Video lain masih disimpan"));
+            return None;
+        }
+        let p = Arc::new(crate::movie::Progress::default());
+        let mut x = Spring::new(0.0, 0.4, 0.8);
+        x.to = 1.0;
+        self.film = Some((p.clone(), x));
+        self.ui.plat.keep_awake(true);
+        Some(p)
+    }
+    /// True when the owner had it stopped.
+    pub fn end_film(&mut self) -> bool {
+        let Some((p, x)) = self.film.as_mut().filter(|f| f.1.to > 0.0) else { return false };
+        x.to = 0.0;
+        self.ui.plat.keep_awake(false);
+        p.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn export_video(&mut self, src: Media, recipe: Recipe) {
+        let Some(p) = self.begin_film() else { return };
+        let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
+        self.job(true, move || {
+            let stem = src.name.rsplit_once('.').map_or(src.name.as_str(), |s| s.0).trim_end_matches("_edit");
+            let r = crate::movie::edit_video(&plat, &dev, &src, &recipe, &format!("{stem}_edit.mp4"), &p);
+            Done::Film(r.map(|id| (id, Edit { original: src.id, recipe })).map_err(|e| format!("{e:#}")))
+        });
+    }
+    /// The picture at `ms` of a video becomes a photo, developed like the video if asked.
+    pub fn save_frame(&mut self, m: Media, ms: u32, recipe: Option<Recipe>) {
+        self.say(tr("Saving…", "Menyimpan…"));
+        let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
+        self.job(true, move || {
+            let run = || -> anyhow::Result<()> {
+                use anyhow::Context;
+                let mut img = plat.still(&m, ms, dev.max_dim, true).context(tr("cannot read the video", "video tidak bisa dibaca"))?;
+                if let Some(r) = recipe {
+                    img = render(&dev, img, &Recipe { blur: 0.0, ops: vec![], ..r })?;
+                }
+                let stem = m.name.rsplit_once('.').map_or(m.name.as_str(), |s| s.0);
+                plat.save_jpeg(&meta::jpeg(&img, 95, None)?, &format!("{stem}_frame.jpg"), m.taken + ms as i64)?;
+                Ok(())
+            };
+            match run() {
+                Ok(()) => Done::Made(tr("Frame saved as a photo", "Frame disimpan sebagai foto").into()),
+                Err(e) => Done::Say(format!("{e:#}")),
+            }
         });
     }
     pub fn duplicate(&mut self, items: Vec<Media>) {

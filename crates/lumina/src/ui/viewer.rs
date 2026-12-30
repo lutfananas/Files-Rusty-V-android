@@ -118,6 +118,14 @@ impl Viewer {
             p.v.play(false);
         }
     }
+    /// Where the video stands, in milliseconds.
+    pub fn time(&self) -> u32 {
+        self.video.as_ref().map_or(0, |p| p.v.position())
+    }
+    /// Lets go of the player, which starts again when the video is next on screen.
+    pub fn release(&mut self) {
+        self.video = None;
+    }
     pub fn beat(&mut self, on: bool) {
         self.heart = Some((-1.0, on));
     }
@@ -689,7 +697,7 @@ impl Viewer {
         a.ui.busy = true;
     }
     fn draw_video(&mut self, a: &mut App, m: &Media, r: Rect, radius: f32) {
-        let ready = self.open.x > 0.98 && self.open.to == 1.0 && self.x.x.abs() < 0.5 && !self.scrubbing;
+        let ready = self.open.x > 0.98 && self.open.to == 1.0 && self.x.x.abs() < 0.5 && !self.scrubbing && a.editor.is_none();
         if self.video.as_ref().is_none_or(|p| p.id != m.id) {
             self.video = None;
             if ready {
@@ -770,7 +778,7 @@ impl Viewer {
         } else {
             a.ui.round_icon(46.0, cy, 52.0, "square_arrow_up", 23.0, l, Act::Op(Op::Share));
             a.ui.round_icon(s.w - 46.0, cy, 52.0, "trash", 23.0, l, Act::Op(Op::Trash));
-            let n = if m.video { 2 } else { 3 };
+            let n = 3;
             let pill = rect(s.cx() - n as f32 * 32.0 - 2.0, cy - 26.0, n as f32 * 64.0 + 4.0, 52.0);
             let fav = a.lib.is_fav(m);
             let acts: [(&'static str, Act); 3] = [

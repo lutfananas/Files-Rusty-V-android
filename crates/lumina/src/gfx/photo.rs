@@ -301,6 +301,25 @@ impl Device {
     pub fn with_look(&self, p: &PhotoTex, look: &wgpu::TextureView) -> Arc<PhotoTex> {
         self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), look.clone(), p.near.clone())
     }
+    /// The next picture of a video. Its tone guide costs more than the picture, so it is only
+    /// made anew when `fresh`.
+    /// Without a `look` it keeps the one it has.
+    pub fn film_tex(&self, into: &mut Option<Arc<PhotoTex>>, img: &Image, look: Option<&wgpu::TextureView>, fresh: bool) {
+        let mut src = into.as_ref().map(|t| t.src.clone());
+        let was = src.as_ref().map(Arc::as_ptr);
+        self.refill(img.w, img.h, &img.px, &mut src);
+        let Some(src) = src else { return };
+        let same = was == Some(Arc::as_ptr(&src));
+        match into {
+            Some(_) if same && !fresh => {}
+            _ => {
+                let Some(look) = look.cloned().or_else(|| into.as_ref().map(|t| t.look.clone())) else { return };
+                let small = img.fit_within(384);
+                let t = self.photo_tex(&small, &look);
+                *into = Some(self.photo_bind(src, t.guide.clone(), t.glow.clone(), look, None));
+            }
+        }
+    }
     /// Adds a nearness map (0 far .. 1 close), which the camera moves and lens blur need.
     pub fn with_near(&self, p: &PhotoTex, w: u32, h: u32, v: &[f32]) -> Arc<PhotoTex> {
         let px: Vec<u16> = v.iter().map(|v| half(*v)).collect();

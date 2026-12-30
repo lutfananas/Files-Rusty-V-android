@@ -4,7 +4,9 @@
 //! | pinch CX CY D0 D1 MS [stay] | release | type TEXT | back | wait MS | idle | index | shot NAME | time MS
 use anyhow::{Context, Result};
 use lumina::gfx::{Image, Renderer};
-use lumina::platform::{Access, Frame, Haptic, Media, Platform, Video};
+use super::film;
+use lumina::platform::{Access, Frame, Frames, Haptic, Media, Movie, MovieSpec, Platform, Song, Sound, Track, Tune, Video};
+use std::path::Path;
 use lumina::ui::{App, Insets, Phase};
 use std::path::PathBuf;
 use std::sync::{
@@ -16,12 +18,31 @@ const NOW: i64 = 1_798_588_800_000 + 9 * 3_600_000; // 30 Dec 2026, afternoon in
 const DAY: i64 = 86_400_000;
 
 struct Lab {
-    all: Mutex<Vec<Media>>,
+    all: Arc<Mutex<Vec<Media>>>,
     trash: Mutex<Vec<Media>>,
     dir: PathBuf,
     text: Mutex<Option<(String, bool)>>,
-    next: AtomicU64,
+    next: Arc<AtomicU64>,
     dark: AtomicBool,
+}
+fn file(m: &Media) -> &Path {
+    Path::new(&m.path[m.path.find('|').map_or(0, |i| i + 1)..])
+}
+fn film(m: &Media) -> bool {
+    file(m).extension().is_some_and(|e| e == "mp4")
+}
+impl Lab {
+    fn track(&self, t: &Track) -> Option<PathBuf> {
+        match t {
+            Track::Video(id) | Track::Song(id) => self.all.lock().unwrap().iter().find(|m| m.id == *id).map(|m| file(m).to_owned()),
+            Track::File(p) => Some(p.clone()),
+        }
+    }
+}
+struct Quiet;
+impl Tune for Quiet {
+    fn play(&mut self, on: bool) { println!("music {}", if on { "on" } else { "off" }) }
+    fn volume(&mut self, _: f32) {}
 }
 impl Platform for Lab {
     fn access(&self) -> Access { Access::Full }
@@ -30,13 +51,16 @@ impl Platform for Lab {
         if trashed { self.trash.lock().unwrap().clone() } else { self.all.lock().unwrap().clone() }
     }
     fn decode(&self, m: &Media, max: u32) -> Option<Image> {
-        super::open(&m.path[m.path.find('|').map_or(0, |i| i + 1)..]).ok().map(|i| i.fit_within(max))
+        if film(m) {
+            return film::still(file(m), 0, max);
+        }
+        super::open(file(m).to_str()?).ok().map(|i| i.fit_within(max))
     }
     fn thumbnail(&self, m: &Media, px: u32) -> Option<Image> {
         self.decode(m, px.max(256) * 2)
     }
     fn head(&self, m: &Media, bytes: usize) -> Option<Vec<u8>> {
-        let mut d = std::fs::read(&m.path[m.path.find('|').map_or(0, |i| i + 1)..]).ok()?;
+        let mut d = std::fs::read(file(m)).ok()?;
         d.truncate(bytes);
         Some(d)
     }
@@ -76,8 +100,39 @@ impl Platform for Lab {
     fn unlock(&self) {}
     fn unlocked(&self) -> bool { true }
     fn video(&self, m: &Media) -> Option<Box<dyn Video>> {
+        if film(m) {
+            return film::Player::open(file(m)).ok().map(|p| Box::new(p) as Box<dyn Video>);
+        }
         Some(Box::new(Clip { img: self.decode(m, 900)?, at: 0, on: false }))
     }
+    fn still(&self, m: &Media, ms: u32, max: u32, _: bool) -> Option<Image> {
+        if film(m) { film::still(file(m), ms, max) } else { self.decode(m, max) }
+    }
+    fn frames(&self, m: &Media, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
+        Ok(Box::new(film::frames(file(m), ms, max)?))
+    }
+    fn sound(&self, t: &Track, ms: u32) -> Result<Option<Box<dyn Sound>>> {
+        film::sound(&self.track(t).context("gone")?, ms)
+    }
+    fn movie(&self, spec: &MovieSpec) -> Result<Box<dyn Movie>> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let all = self.all.clone();
+        let done = move |s: &MovieSpec, p: &Path| {
+            let i = film::probe(p)?;
+            println!("saved {} {}x{} {} ms", p.display(), i.w, i.h, i.ms);
+            all.lock().unwrap().push(Media { id, video: true, taken: s.taken, added: NOW, w: i.w, h: i.h, dur: i.ms, size: std::fs::metadata(p)?.len(), name: s.name.clone(), folder: "Camera".into(), path: format!("DCIM/Camera/|{}", p.display()), mime: "video/mp4".into(), ..Default::default() });
+            Ok(id)
+        };
+        Ok(Box::new(film::Writer::new(spec, self.dir.join(format!("{id}_{}", spec.name)), Box::new(done))?))
+    }
+    fn tune(&self, t: &Track) -> Option<Box<dyn Tune>> {
+        println!("music {:?}", self.track(t)?.file_name()?);
+        Some(Box::new(Quiet))
+    }
+    fn songs(&self) -> Option<Vec<Song>> {
+        Some((1..9).map(|i| Song { id: i, title: format!("Song {i}"), artist: "Artist".into(), dur: 180_000 + i as u32 * 7000 }).collect())
+    }
+    fn ask_songs(&self) {}
     fn data_dir(&self) -> PathBuf { self.dir.clone() }
     fn utc_offset(&self) -> i64 { 7 * 3_600_000 }
     fn now(&self) -> i64 { NOW }
@@ -98,27 +153,45 @@ impl Video for Clip {
     }
 }
 
+/// Edits one video without the app around it, for speed and accuracy.
+pub fn edit(gpu: &Renderer, video: &str, out: &str, recipe: &lumina::edit::Recipe) -> Result<()> {
+    let i = film::probe(Path::new(video))?;
+    let m = Media { id: 1, video: true, w: i.w, h: i.h, dur: i.ms, path: format!("|{video}"), ..Default::default() };
+    let lab: Arc<dyn Platform> = Arc::new(Lab { all: Arc::new(Mutex::new(vec![m.clone()])), trash: Mutex::default(), dir: out.into(), text: Mutex::default(), next: Arc::new(AtomicU64::new(1)), dark: AtomicBool::new(false) });
+    let t = std::time::Instant::now();
+    lumina::movie::edit_video(&lab, &gpu.dev, &m, recipe, "edit.mp4", &Default::default())?;
+    println!("{:.1} s", t.elapsed().as_secs_f32());
+    Ok(())
+}
+
 pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
     let out = PathBuf::from(std::env::var("LAB_OUT").unwrap_or_else(|_| "shots".into()));
     let data = out.join("data");
     std::fs::create_dir_all(&data)?;
     let mut files: Vec<_> = std::fs::read_dir(photos)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "jpg")).collect();
     files.sort();
+    let mut films: Vec<_> = std::fs::read_dir(photos)?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "mp4")).collect();
+    films.sort();
+    let films: Vec<_> = films.into_iter().filter_map(|p| Some((film::probe(&p).ok()?, p))).collect();
     let copies: usize = std::env::var("LAB_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
     let n = files.len() * copies;
     let mut all = vec![];
     for i in 0..n {
-        let p = &files[(i * 7) % files.len()];
-        let (w, h) = image::image_dimensions(p).context("size")?;
+        let mut p = &files[(i * 7) % files.len()];
+        let (mut w, mut h) = image::image_dimensions(p).context("size")?;
         // Uneven dates: dense recently, thinning out over three years.
         let back = ((n - 1 - i) as f64 / n as f64).powf(2.2) * 1100.0;
         let taken = NOW - (back * DAY as f64) as i64 - (i as i64 % 9) * 1_700_000;
         let video = i % 23 == 11;
+        let mut dur = if video { 15_000 } else { 0 };
+        if let Some((f, q)) = films.get(i / 23 % films.len().max(1)).filter(|_| video) {
+            (p, w, h, dur) = (q, f.w, f.h, f.ms);
+        }
         let folder = ["Camera", "Camera", "Camera", "Instagram", "WhatsApp Images", "Camera"][i % 6];
         let dir = if folder == "Camera" { "DCIM/Camera/" } else { "Pictures/" };
-        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur: if video { 15_000 } else { 0 }, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.jpg", i + 1), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3, ..Default::default() });
+        all.push(Media { id: i as u64 + 1, video, taken, added: taken + 1000, w, h, dur, size: 2_400_000 + (i as u64 * 7919) % 3_000_000, name: format!("IMG_{:04}.jpg", i + 1), folder: folder.into(), path: format!("{dir}|{}", p.display()), mime: if video { "video/mp4" } else { "image/jpeg" }.into(), owner: String::new(), fav: i % 17 == 3, ..Default::default() });
     }
-    let lab = Arc::new(Lab { all: Mutex::new(all), trash: Mutex::default(), dir: data, text: Mutex::default(), next: AtomicU64::new(100_000), dark: AtomicBool::new(false) });
+    let lab = Arc::new(Lab { all: Arc::new(Mutex::new(all)), trash: Mutex::default(), dir: data, text: Mutex::default(), next: Arc::new(AtomicU64::new(100_000)), dark: AtomicBool::new(false) });
     let wake = Arc::new(AtomicBool::new(false));
     let w2 = wake.clone();
     let mut app = App::new(gpu, lab.clone(), Arc::new(move || w2.store(true, Ordering::Relaxed)), &[]);
@@ -210,6 +283,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
                 app.paused();
                 full.set(true);
             }
+            "open" => app.act(lumina::ui::Act::Open(f(1) as u64)),
             "noindex" => app.lib.user.no_index = true,
             "shot" => {
                 step(&mut app, &mut t, w, h, k);

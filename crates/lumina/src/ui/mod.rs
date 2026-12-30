@@ -1,6 +1,7 @@
 //! The app: state, gestures and what every action does. Screens live in the submodules.
 pub mod core;
 mod editor;
+mod film;
 mod grid;
 mod home;
 mod jobs;
@@ -13,6 +14,7 @@ mod viewer;
 pub use self::core::*;
 use crate::edit::Recipe;
 use crate::gfx::*;
+use crate::movie::Progress;
 use crate::library::{self, Filter, Library, Moment, Source};
 use crate::platform::{Access, Haptic, Platform};
 use crate::util::{self, tr};
@@ -78,6 +80,8 @@ pub enum Act {
     MergeDup(usize),
     MergeAll,
     Dismiss,
+    /// Gives up on the video being written.
+    StopFilm,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
@@ -127,6 +131,8 @@ pub enum Op {
     Play,
     KeepAsCover(u32),
     DropAlbum(u32),
+    /// The picture a video stands at becomes a photo.
+    Frame,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
@@ -166,6 +172,11 @@ pub enum Ed {
     Focus,
     Recenter,
     Reframe,
+    // videos
+    Play,
+    Frame,
+    Film(usize),
+    Speed(f32),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShowAct {
@@ -191,6 +202,7 @@ pub const D_CROP: u32 = 10;
 pub const D_BRUSH: u32 = 11;
 pub const D_LOOK: u32 = 12;
 pub const D_CAM: u32 = 13;
+pub const D_TRIM: u32 = 14;
 
 pub enum Page {
     Grid(Box<GridView>),
@@ -291,6 +303,7 @@ pub struct App {
     dirty_user: Option<f64>,
     indexer: jobs::Indexer,
     saving: usize,
+    film: Option<(Arc<Progress>, Spring)>,
     metas: HashMap<u64, crate::meta::Meta>,
     unlocked: bool,        // the private pages are open
     want: Option<Source>, // private page waiting for the device lock
@@ -352,6 +365,7 @@ impl App {
             dirty_user: None,
             indexer,
             saving: 0,
+            film: None,
             metas: HashMap::new(),
             unlocked: false,
             want: None,
@@ -410,6 +424,9 @@ impl App {
         }
         if let Some(s) = &mut self.show {
             s.paused = true;
+        }
+        if let Some(e) = &mut self.editor {
+            e.pause_film();
         }
         self.ui.plat.keep_awake(false);
         self.save_user();
@@ -697,7 +714,7 @@ impl App {
                     self.viewer = Some(v);
                 }
             }
-            D_DIAL | D_PAD | D_CROP | D_BRUSH | D_LOOK | D_CAM => {
+            D_DIAL | D_PAD | D_CROP | D_BRUSH | D_LOOK | D_CAM | D_TRIM => {
                 if let Some(mut e) = self.editor.take() {
                     e.drag(self, id, d);
                     self.editor = Some(e);
@@ -937,6 +954,11 @@ impl App {
                 self.lib.user.no_index = !on;
                 self.dirty_user = Some(self.ui.time);
             }
+            Act::StopFilm => {
+                if let Some((p, _)) = &self.film {
+                    p.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Act::PasteEdits => self.op(Op::PasteEdits),
             Act::MergeDup(i) => {
                 let g = self.cache.dups.get(i).cloned().unwrap_or_default();
@@ -1086,7 +1108,7 @@ impl App {
             Op::Wallpaper => plat.set_wallpaper(&items[0]),
             Op::OpenWith => plat.open_with(&items[0]),
             Op::CopyEdits => {
-                self.lib.user.copied = self.lib.user.edits.get(&ids[0]).map(|e| Recipe { crop: Default::default(), ops: vec![], marks: vec![], ..e.recipe.clone() });
+                self.lib.user.copied = self.lib.user.edits.get(&ids[0]).map(|e| Recipe { crop: Default::default(), ops: vec![], marks: vec![], clip: Default::default(), ..e.recipe.clone() });
                 self.changed();
                 self.say(tr("Edits copied", "Editan disalin"));
             }
@@ -1109,6 +1131,10 @@ impl App {
                 }
             }
             Op::Duplicate => self.duplicate(items),
+            Op::Frame => {
+                let at = self.viewer.as_ref().map_or(0, |v| v.time());
+                self.save_frame(items[0].clone(), at, None);
+            }
             Op::Play => {
                 let all = if ids.len() == 1 { self.viewer.as_ref().map_or(ids.clone(), |v| v.rest()) } else { ids.clone() };
                 let m = Moment { title: tr("Slideshow", "Salindia").into(), sub: String::new(), cover: ids[0], ids: all };

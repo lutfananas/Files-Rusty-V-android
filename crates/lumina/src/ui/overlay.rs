@@ -198,6 +198,9 @@ impl App {
                 v.push(item("minus", tr("Remove from Album", "Keluarkan dari Album"), Act::Op(Op::OutOf(a))));
             }
         }
+        if viewer && one.as_ref().is_some_and(|m| m.video) {
+            v.push(item("camera_viewfinder", tr("Save Frame as Photo", "Simpan Frame sebagai Foto"), Act::Op(Op::Frame)).gap());
+        }
         if photos {
             v.push(item("square_on_square", tr("Duplicate", "Duplikat"), Act::Op(Op::Duplicate)).gap());
             if single && edited {
@@ -356,6 +359,7 @@ impl App {
                 self.ui.busy = true;
             }
         }
+        self.draw_film();
         if let Some((s, at, mut x)) = self.toast.take() {
             let age = self.ui.time - at;
             // A save in progress keeps its notice up.
@@ -378,6 +382,29 @@ impl App {
         }
     }
 
+    /// How far a video being written has come.
+    fn draw_film(&mut self) {
+        let Some((p, mut x)) = self.film.take() else { return };
+        self.ui.run(&mut x);
+        let t = x.x.max(0.0);
+        let f = p.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let r = rect(self.ui.cv.w / 2.0 - 135.0, self.ui.inset.top + 8.0 - (1.0 - t) * 90.0, 270.0, 52.0);
+        self.ui.cv.backdrop();
+        let mut g = self.ui.pane(r, 26.0);
+        g.alpha = t.min(1.0);
+        self.ui.cv.glass(g);
+        let l = self.ui.th.label.a(t.min(1.0));
+        self.ui.cv.ring(r.x + 28.0, r.cy(), 12.0, 3.4, 1.0, l.a(0.18));
+        self.ui.cv.ring(r.x + 28.0, r.cy(), 12.0, 3.4, f.max(0.02), self.ui.th.blue);
+        self.ui.cv.label(&format!("{} {:.0}%", tr("Saving video", "Menyimpan video"), f * 100.0), r.x + 52.0, r.cy(), 15.0, 600, l, Align::Left);
+        self.ui.cv.icon("xmark", r.right() - 26.0, r.cy(), 15.0, l);
+        self.ui.hit(r, What::Block);
+        self.ui.tap(rect(r.right() - 52.0, r.y, 52.0, r.h), Act::StopFilm);
+        self.ui.busy = true;
+        if x.to > 0.0 || t > 0.02 {
+            self.film = Some((p, x));
+        }
+    }
     fn draw_menu(&mut self, m: &mut Menu) {
         let s = self.ui.cv.screen();
         let t = m.x.x.max(0.0);

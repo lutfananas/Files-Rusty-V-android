@@ -197,17 +197,43 @@ pub struct Recipe {
     /// Lens blur, 0..1, and what is in focus: 0 far .. 1 close, below 0 the subject.
     pub blur: f32,
     pub focus: f32,
+    /// Videos only.
+    pub clip: Clip,
+}
+/// What part of a video plays, and how.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Clip {
+    /// Milliseconds; an end of 0 means all of it.
+    pub start: u32,
+    pub end: u32,
+    pub speed: f32,
+    pub volume: f32,
+}
+impl Default for Clip {
+    fn default() -> Self {
+        Clip { start: 0, end: 0, speed: 1.0, volume: 1.0 }
+    }
+}
+impl Clip {
+    pub fn range(&self, len: u32) -> (u32, u32) {
+        let end = if self.end == 0 { len } else { self.end.min(len) };
+        (self.start.min(end.saturating_sub(1)), end)
+    }
 }
 impl Default for Recipe {
     fn default() -> Self {
-        Recipe { adj: [0.0; Adj::COUNT], auto: 0.0, look: String::new(), look_amount: 1.0, tone: 0.0, color: 0.0, crop: Crop::default(), ops: vec![], marks: vec![], blur: 0.0, focus: -1.0 }
+        Recipe { adj: [0.0; Adj::COUNT], auto: 0.0, look: String::new(), look_amount: 1.0, tone: 0.0, color: 0.0, crop: Crop::default(), ops: vec![], marks: vec![], blur: 0.0, focus: -1.0, clip: Clip::default() }
     }
 }
 
 impl Recipe {
+    /// Neither sliders nor a look are in use.
+    pub fn plain_colors(&self) -> bool {
+        self.adj == [0.0; Adj::COUNT] && self.look.is_empty() && self.tone == 0.0 && self.color == 0.0
+    }
     pub fn is_empty(&self) -> bool {
-        let look_off = self.look.is_empty() && self.tone == 0.0 && self.color == 0.0;
-        self.adj == [0.0; Adj::COUNT] && look_off && self.blur == 0.0 && self.crop.is_identity() && self.ops.is_empty() && self.marks.is_empty()
+        self.clip == Clip::default() && self.plain_colors() && self.blur == 0.0 && self.crop.is_identity() && self.ops.is_empty() && self.marks.is_empty()
     }
     pub fn look(&self) -> look::Look {
         *look::find(&self.look).unwrap_or(&look::NEUTRAL)
@@ -445,7 +471,7 @@ mod tests {
     #[test]
     fn older_recipes_still_open() {
         let mut v = serde_json::to_value(Recipe::default()).unwrap();
-        for k in ["blur", "focus"] {
+        for k in ["blur", "focus", "clip"] {
             v.as_object_mut().unwrap().remove(k);
         }
         assert_eq!(serde_json::from_value::<Recipe>(v).unwrap(), Recipe::default());

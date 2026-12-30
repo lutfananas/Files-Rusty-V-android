@@ -1,5 +1,6 @@
 //! Lumina Photos on Android: a NativeActivity whose every line is Rust.
 #![cfg(target_os = "android")]
+mod film;
 mod jvm;
 mod system;
 mod tilt;

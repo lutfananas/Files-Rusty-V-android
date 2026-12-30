@@ -3,6 +3,7 @@ use super::*;
 use crate::ml::depth::Near;
 use crate::edit::{self, Adj, Crop, PixelOp, Stroke, auto, look};
 use crate::platform::Media;
+use super::film::{Film, THUMBS};
 use std::rc::Rc;
 
 pub struct Loaded {
@@ -32,16 +33,19 @@ const INKS: [u32; 7] = [0x000000, 0xFFFFFF, 0xFF453A, 0xFFD60A, 0x32D74B, 0x0A84
 const N_ADJ: usize = Adj::COUNT + 1;
 
 pub struct Editor {
-    m: Media,
+    pub(super) m: Media,
+    /// What the edits apply to: `m`, or its original when that was edited before.
+    pub(super) src: Media,
+    pub(super) film: Option<Film>,
     pub open: Spring,
     from: Rect,
-    ready: Option<Rc<Loaded>>,
+    pub(super) ready: Option<Rc<Loaded>>,
     failed: bool,
-    recipe: Recipe,
+    pub(super) recipe: Recipe,
     start: Recipe,
-    undo: Vec<Recipe>,
+    pub(super) undo: Vec<Recipe>,
     redo: Vec<Recipe>,
-    tex: Option<Arc<PhotoTex>>,
+    pub(super) tex: Option<Arc<PhotoTex>>,
     lut_key: (String, f32, f32),
     work: Option<Rc<Image>>,
     works: Vec<(Vec<PixelOp>, Rc<Image>)>,
@@ -109,7 +113,7 @@ fn segment(s: &Stroke, i: usize, crop_w: f32, map: &impl Fn(f32, f32) -> (f32, f
 
 impl App {
     pub fn start_editor(&mut self, id: u64) {
-        let Some(m) = self.lib.get(id).filter(|m| !m.video).cloned() else { return };
+        let Some(m) = self.lib.get(id).cloned() else { return };
         let edit = self.lib.user.edits.get(&id).cloned();
         let src = match &edit {
             // Without its original, an edited copy is edited as it is.
@@ -119,12 +123,26 @@ impl App {
         let recipe = if src.is_some() { edit.map(|e| e.recipe).unwrap_or_default() } else { Recipe::default() };
         let src = src.unwrap_or_else(|| m.clone());
         let s = self.ui.cv.screen();
-        let mut e = Editor::new(m, s.fit(src.aspect()), recipe.clone());
+        let mut e = Editor::new(m, src.clone(), s.fit(src.aspect()), recipe.clone());
         e.aspect = 0.0;
+        if src.video {
+            if let Some(v) = &mut self.viewer {
+                v.release();
+            }
+            e.film = Some(Film::new());
+            (e.tab, e.recipe.blur) = (3, 0.0);
+            let n = if src.dur > 0 { THUMBS } else { 0 };
+            for i in 0..n {
+                let (plat, dev, m) = (self.ui.plat.clone(), self.ui.gpu.dev.clone(), src.clone());
+                self.job(true, move || Done::Strip(id, i, plat.still(&m, (m.dur as u64 * (i as u64 * 2 + 1) / (n as u64 * 2)) as u32, 160, false).map(|p| dev.upload(&p))));
+            }
+        }
         self.editor = Some(e);
         let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
         self.job(true, move || {
-            let Some(base) = plat.decode(&src, PREVIEW) else { return Done::Source(id, None) };
+            let start = recipe.clip.start;
+            let base = if src.video { plat.still(&src, start, 1080, false).or_else(|| plat.thumbnail(&src, 1080)) } else { plat.decode(&src, PREVIEW) };
+            let Some(base) = base else { return Done::Source(id, None) };
             let work = recipe.run_ops(base.clone());
             let lut = dev.lut(&look::NEUTRAL.bake(0.0, 0.0));
             let a = auto::enhance(&work.fit_within(512));
@@ -136,12 +154,14 @@ impl App {
 }
 
 impl Editor {
-    fn new(m: Media, from: Rect, recipe: Recipe) -> Self {
+    fn new(m: Media, src: Media, from: Rect, recipe: Recipe) -> Self {
         let mut open = Spring::new(0.0, 0.40, 0.95);
         open.to = 1.0;
         let s = |x| Spring::new(x, 0.34, 0.92);
         Editor {
             m,
+            src,
+            film: None,
             open,
             from,
             ready: None,
@@ -216,7 +236,7 @@ impl Editor {
     }
 
     // -------------------------------------------------------------------- history
-    fn mark(&mut self) {
+    pub(super) fn mark(&mut self) {
         if self.undo.last() != Some(&self.recipe) {
             self.undo.push(self.recipe.clone());
             if self.undo.len() > 100 {
@@ -286,7 +306,7 @@ impl Editor {
     }
     /// Starts measuring depth when a tool or an effect in use needs it.
     fn measure(&mut self, a: &App) {
-        let wanted = self.recipe.blur > 0.0 || (self.tab == 3 && matches!(self.pick, T_REFRAME | T_PORTRAIT));
+        let wanted = self.film.is_none() && (self.recipe.blur > 0.0 || (self.tab == 3 && matches!(self.pick, T_REFRAME | T_PORTRAIT)));
         let known = self.near.as_ref().is_some_and(|n| n.0 == self.recipe.ops);
         let Some(w) = self.work.clone().filter(|_| wanted && !known && !self.measuring && self.healing.is_none()) else { return };
         self.measuring = true;
@@ -336,6 +356,7 @@ impl Editor {
         }
         match e {
             Ed::Compare => {}
+            Ed::Play | Ed::Frame | Ed::Film(_) | Ed::Speed(_) => self.act_film(a, e),
             Ed::Pick(i) => {
                 a.ui.haptic(Haptic::Tick);
                 if i == T_ENHANCE {
@@ -380,7 +401,7 @@ impl Editor {
                 a.ui.haptic(Haptic::Tick);
                 self.cam.iter_mut().for_each(|c| c.to = 0.0);
                 self.tab = t;
-                self.tab_x.to = t as f32;
+                self.tab_x.to = self.order().iter().position(|k| *k == t).unwrap_or(0) as f32;
                 self.pad = false;
                 self.reset_zoom();
                 self.refit();
@@ -452,14 +473,14 @@ impl Editor {
                 self.aspect = 0.0;
             }
             Ed::Copy => {
-                a.lib.user.copied = Some(Recipe { crop: Crop::default(), ops: vec![], marks: vec![], ..self.recipe.clone() });
+                a.lib.user.copied = Some(Recipe { crop: Crop::default(), ops: vec![], marks: vec![], clip: Default::default(), ..self.recipe.clone() });
                 a.changed();
                 a.say(tr("Edits copied", "Editan disalin"));
             }
             Ed::Paste => {
                 if let Some(c) = a.lib.user.copied.clone() {
                     self.mark();
-                    let r = Recipe { crop: self.recipe.crop, ops: self.recipe.ops.clone(), marks: self.recipe.marks.clone(), ..c };
+                    let r = Recipe { crop: self.recipe.crop, ops: self.recipe.ops.clone(), marks: self.recipe.marks.clone(), clip: self.recipe.clip, blur: if self.film.is_some() { 0.0 } else { c.blur }, ..c };
                     self.restore(a, r);
                 }
             }
@@ -595,7 +616,7 @@ impl Editor {
             }
             return;
         }
-        if self.tab == 3 && self.pick == T_REFRAME {
+        if self.heals() && self.pick == T_REFRAME {
             match ph {
                 Ph::Begin => self.cam0 = self.cam[2].to,
                 Ph::Move => self.cam[2].to = (self.cam0 + k.max(0.05).ln() * 0.5).clamp(-0.35, 0.35),
@@ -656,6 +677,7 @@ impl Editor {
                 if i == 0 { (self.recipe.auto, 0.0, 1.0) } else { (self.recipe.adj[i - 1], if Adj::ALL[i - 1].one_sided() { 0.0 } else { -1.0 }, 1.0) }
             }
             1 => (self.recipe.look_amount, 0.0, 1.0),
+            3 if self.film.is_some() => (self.recipe.clip.volume, 0.0, 1.0),
             3 => (self.recipe.blur, 0.0, 1.0),
             _ => {
                 let c = &self.recipe.crop;
@@ -670,6 +692,7 @@ impl Editor {
                 if i == 0 { self.auto(v) } else { self.recipe.adj[i - 1] = v }
             }
             1 => self.recipe.look_amount = v,
+            3 if self.film.is_some() => self.recipe.clip.volume = v,
             3 => self.recipe.blur = v,
             _ => {
                 let (w, h) = self.size();
@@ -759,6 +782,7 @@ impl Editor {
                     self.cam[1].to = (self.cam[1].to + d.dy * k).clamp(-CAM_MAX, CAM_MAX);
                 }
             }
+            D_TRIM => self.drag_trim(a, d),
             D_BRUSH => self.drag_brush(a, d),
             _ => {}
         }
@@ -814,8 +838,12 @@ impl Editor {
             }
         }
     }
+    /// Photos have tools in the fourth tab, videos their film.
+    fn heals(&self) -> bool {
+        self.tab == 3 && self.film.is_none()
+    }
     fn brush(&self) -> ([f32; 4], f32) {
-        if self.tab == 3 {
+        if self.heals() {
             return ([1.0, 1.0, 1.0, 0.55], [16.0, 30.0, 52.0][self.width as usize]);
         }
         let c = Color::hex(INKS[self.ink as usize]).0;
@@ -833,7 +861,7 @@ impl Editor {
         match d.ph {
             Ph::Begin => {
                 let (color, w) = self.brush();
-                let tool = if self.tab == 3 { 3 } else { self.tool };
+                let tool = if self.heals() { 3 } else { self.tool };
                 let p = self.to_source(d.x - d.tx, d.y - d.ty);
                 self.stroke = Some(Stroke { tool, color, width: w / self.source_scale(), pts: vec![p] });
                 self.ink_layer(a);
@@ -842,7 +870,7 @@ impl Editor {
             Ph::Move => self.add_point(a, d.x, d.y),
             Ph::End => {
                 let Some(s) = self.stroke.take() else { return };
-                if self.tab == 3 {
+                if self.heals() {
                     self.run_op(a, PixelOp::Heal(s));
                     // The painted area keeps glowing until the result is in.
                 } else {
@@ -864,9 +892,9 @@ impl Editor {
         (self.recipe.crop.w * tw / w, move |x, y| edit::apply(&inv, x, y))
     }
     fn ink_layer(&mut self, a: &mut App) {
-        let marks = if self.tab == 3 { 0 } else { self.recipe.marks.len() };
+        let marks = if self.heals() { 0 } else { self.recipe.marks.len() };
         let key = (self.recipe.crop, marks);
-        if self.layer.as_ref().is_some_and(|l| l.key == key && self.tab != 3) {
+        if self.layer.as_ref().is_some_and(|l| l.key == key && !self.heals()) {
             return;
         }
         let asp = self.crop_aspect(&self.recipe.crop);
@@ -925,7 +953,7 @@ impl Editor {
     }
 
     // --------------------------------------------------------------------- drawing
-    fn panel_top(&self, a: &App) -> f32 {
+    pub(super) fn panel_top(&self, a: &App) -> f32 {
         a.ui.cv.h - a.ui.inset.bottom.max(12.0) - 4.0 - 58.0 - PANEL
     }
     fn pad_rect(&self, a: &App) -> Rect {
@@ -966,6 +994,7 @@ impl Editor {
             a.ui.run(&mut self.cam[i]);
         }
         self.refresh_look(a);
+        self.roll(a);
         self.measure(a);
         let t = self.open.x.clamp(0.0, 1.0);
         a.ui.cv.fill(s, Color::BLACK.a(ease(t * 1.4)));
@@ -1037,6 +1066,7 @@ impl Editor {
         let photo_area = rect(0.0, top - 6.0, s.w, area.h + 20.0);
         match self.tab {
             2 => a.ui.hit(photo_area, What::Drag(D_CROP, Axis::Any)),
+            3 if self.film.is_some() => a.ui.tap(photo_area, Act::Ed(Ed::Play)),
             3 if self.pick == T_CLEAN => a.ui.hit(photo_area, What::Drag(D_BRUSH, Axis::Any)),
             3 if self.pick == T_REFRAME => a.ui.hit(photo_area, What::Drag(D_CAM, Axis::Any)),
             3 if self.pick == T_PORTRAIT => a.ui.tap(photo_area, Act::Ed(Ed::Focus)),
@@ -1052,6 +1082,7 @@ impl Editor {
             0 => self.draw_adjust(a),
             1 => self.draw_looks(a),
             2 => self.draw_crop_tools(a),
+            3 if self.film.is_some() => self.draw_film(a),
             3 => self.draw_tools(a),
             _ => self.draw_brushes(a),
         }
@@ -1091,7 +1122,7 @@ impl Editor {
             }
             return;
         }
-        if self.tab == 3 {
+        if self.heals() {
             if self.stroke.is_none() && self.healing.is_none() {
                 self.layer = None;
             }
@@ -1145,6 +1176,10 @@ impl Editor {
             }
         }
     }
+    /// The tabs from left to right; a video opens with its own.
+    fn order(&self) -> [usize; 5] {
+        if self.film.is_some() { [3, 0, 1, 2, 4] } else { [0, 1, 2, 3, 4] }
+    }
     fn draw_tabs(&mut self, a: &mut App) {
         let s = a.ui.cv.screen();
         let y = s.h - a.ui.inset.bottom.max(12.0) - 4.0 - 58.0;
@@ -1153,16 +1188,17 @@ impl Editor {
         a.ui.cv.glass(g);
         let sw = (r.w - 8.0) / TABS.len() as f32;
         a.ui.cv.rrect(rect(r.x + 4.0 + self.tab_x.x * sw, y + 4.0, sw, 50.0), 25.0, Color::WHITE.a(0.14));
-        for (i, (icon, en, id)) in TABS.into_iter().enumerate() {
-            let cx = r.x + 4.0 + sw * (i as f32 + 0.5);
-            let c = Color::WHITE.a(0.72).mix(YELLOW, (1.0 - (self.tab_x.x - i as f32).abs()).clamp(0.0, 1.0));
+        for (at, i) in self.order().into_iter().enumerate() {
+            let (icon, en, id) = if i == 3 && self.film.is_some() { ("film", "Video", "Video") } else { TABS[i] };
+            let cx = r.x + 4.0 + sw * (at as f32 + 0.5);
+            let c = Color::WHITE.a(0.72).mix(YELLOW, (1.0 - (self.tab_x.x - at as f32).abs()).clamp(0.0, 1.0));
             a.ui.cv.icon(icon, cx, r.cy() - 7.5, 22.0, c);
             a.ui.cv.label_max(tr(en, id), cx, r.cy() + 14.5, 10.0, 600, c, Align::Center, sw - 4.0);
             a.ui.tap(rect(cx - sw / 2.0, y, sw, 58.0), Act::Ed(Ed::Tab(i)));
         }
     }
     /// The ruler: ticks slide under a fixed marker.
-    fn draw_dial(&mut self, a: &mut App, cy: f32) {
+    pub(super) fn draw_dial(&mut self, a: &mut App, cy: f32) {
         let s = a.ui.cv.screen();
         let (v, lo, hi) = self.dial_value();
         let half = 150.0f32;

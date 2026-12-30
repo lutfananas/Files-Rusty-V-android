@@ -1,11 +1,12 @@
 //! `Platform` on Android: MediaStore, permissions, sharing, the keyboard and the device lock.
 use crate::jvm::{Env, Jvm, Obj, call, new, obj, service, sobj, str, strings, text};
+use crate::film;
 use crate::video::Clip;
 use android_activity::{AndroidApp, AndroidAppWaker, WindowManagerFlags};
 use anyhow::{Context, Result, anyhow, ensure};
 use jni::objects::{GlobalRef, JObject, JValue};
 use lumina::gfx::Image;
-use lumina::platform::{Access, Haptic, Media, Platform, Video};
+use lumina::platform::{Access, Frames, Haptic, Media, Movie, MovieSpec, Platform, Song, Sound, Track, Tune, Video};
 use lumina::ui::Insets;
 use lumina::util::tr;
 use std::ffi::c_void;
@@ -42,21 +43,21 @@ fn uri<'a>(env: &mut Env<'a>, m: &Media) -> Result<Obj<'a>> {
     let s = str(env, &format!("{}/{}", if m.video { VIDEOS } else { IMAGES }, m.id))?;
     sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
 }
-fn parse<'a>(env: &mut Env<'a>, s: &str) -> Result<Obj<'a>> {
+pub fn parse<'a>(env: &mut Env<'a>, s: &str) -> Result<Obj<'a>> {
     let s = crate::jvm::str(env, s)?;
     sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
 }
-fn resolver<'a>(env: &mut Env<'a>, act: &Obj) -> Result<Obj<'a>> {
+pub fn resolver<'a>(env: &mut Env<'a>, act: &Obj) -> Result<Obj<'a>> {
     obj(env, act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])
 }
 fn granted(env: &mut Env, act: &Obj, perm: &str) -> Result<bool> {
     let p = str(env, perm)?;
     Ok(call(env, act, "checkSelfPermission", "(Ljava/lang/String;)I", &[(&p).into()])?.i()? == 0)
 }
-fn clear(env: &mut Env) {
+pub fn clear(env: &mut Env) {
     let _ = env.exception_clear();
 }
-fn open_fd(env: &mut Env, act: &Obj, u: &Obj, mode: &str) -> Result<File> {
+pub fn open_fd(env: &mut Env, act: &Obj, u: &Obj, mode: &str) -> Result<File> {
     let r = resolver(env, act)?;
     let mode = str(env, mode)?;
     let p = obj(env, &r, "openFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;", &[u.into(), (&mode).into()])?;
@@ -197,6 +198,32 @@ fn pixels(env: &mut Env, b: &Obj) -> Option<Image> {
     };
     let _ = call(env, b, "recycle", "()V", &[]);
     Some(img)
+}
+
+/// A new, still hidden item in the library.
+pub fn insert_row<'a>(env: &mut Env<'a>, act: &Obj, video: bool, name: &str, mime: &str, taken: i64) -> Result<Obj<'a>> {
+    let r = resolver(env, act)?;
+    let v = new(env, "android/content/ContentValues", "()V", &[])?;
+    put(env, &v, "_display_name", name)?;
+    put(env, &v, "mime_type", mime)?;
+    put(env, &v, "relative_path", "DCIM/Lumina/")?;
+    put(env, &v, "is_pending", "1")?;
+    if taken > 0 {
+        put(env, &v, "datetaken", &taken.to_string())?;
+    }
+    let base = parse(env, if video { VIDEOS } else { IMAGES })?;
+    let u = obj(env, &r, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", &[(&base).into(), (&v).into()])?;
+    ensure!(!u.is_null(), "MediaStore refused the new file");
+    Ok(u)
+}
+/// The finished item shows up for everyone. Returns its id.
+pub fn publish(env: &mut Env, act: &Obj, u: &Obj) -> Result<u64> {
+    let r = resolver(env, act)?;
+    let v = new(env, "android/content/ContentValues", "()V", &[])?;
+    put(env, &v, "is_pending", "0")?;
+    call(env, &r, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Landroid/os/Bundle;)I", &[u.into(), (&v).into(), (&JObject::null()).into()])?;
+    let id = env.call_static_method("android/content/ContentUris", "parseId", "(Landroid/net/Uri;)J", &[u.into()])?.j()?;
+    Ok(id as u64)
 }
 
 impl System {
@@ -390,46 +417,34 @@ impl System {
     }
     fn insert(&self, data: &[u8], name: &str, mime: &str, taken: i64) -> Result<u64> {
         self.jvm.with(|env, act| {
-            let r = resolver(env, act)?;
-            let v = new(env, "android/content/ContentValues", "()V", &[])?;
-            put(env, &v, "_display_name", name)?;
-            put(env, &v, "mime_type", mime)?;
-            put(env, &v, "relative_path", "DCIM/Lumina/")?;
-            put(env, &v, "is_pending", "1")?;
-            if taken > 0 {
-                put(env, &v, "datetaken", &taken.to_string())?;
-            }
-            let base = parse(env, IMAGES)?;
-            let u = obj(env, &r, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", &[(&base).into(), (&v).into()])?;
-            ensure!(!u.is_null(), "MediaStore refused the new photo");
+            let u = insert_row(env, act, false, name, mime, taken)?;
             let done = (|| -> Result<u64> {
                 let mut f = open_fd(env, act, &u, "w")?;
                 f.write_all(data)?;
                 f.sync_all()?;
                 drop(f);
-                let v = new(env, "android/content/ContentValues", "()V", &[])?;
-                put(env, &v, "is_pending", "0")?;
-                call(env, &r, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Landroid/os/Bundle;)I", &[(&u).into(), (&v).into(), (&JObject::null()).into()])?;
-                let id = env.call_static_method("android/content/ContentUris", "parseId", "(Landroid/net/Uri;)J", &[(&u).into()])?.j()?;
-                Ok(id as u64)
+                publish(env, act, &u)
             })();
             if done.is_err() {
                 // Never leave half a photo behind.
                 clear(env);
+                let r = resolver(env, act)?;
                 let _ = call(env, &r, "delete", "(Landroid/net/Uri;Landroid/os/Bundle;)I", &[(&u).into(), (&JObject::null()).into()]);
                 clear(env);
             }
             done
         })
     }
-    /// For videos the system has no preview of.
-    fn first_frame(&self, m: &Media, px: u32) -> Result<Image> {
+    /// One picture of a video. Option 2 takes the nearest key frame, 3 the very one.
+    fn frame_at(&self, m: &Media, us: i64, option: i32, px: Option<u32>) -> Result<Image> {
         self.jvm.with(|env, act| {
             let u = uri(env, m)?;
             let r = new(env, "android/media/MediaMetadataRetriever", "()V", &[])?;
-            let side = JValue::Int(px as i32 * 2);
             let b = call(env, &r, "setDataSource", "(Landroid/content/Context;Landroid/net/Uri;)V", &[act.into(), (&u).into()])
-                .and_then(|_| obj(env, &r, "getScaledFrameAtTime", "(JIII)Landroid/graphics/Bitmap;", &[JValue::Long(0), JValue::Int(2), side, side]));
+                .and_then(|_| match px {
+                    Some(p) => obj(env, &r, "getScaledFrameAtTime", "(JIII)Landroid/graphics/Bitmap;", &[JValue::Long(us), JValue::Int(option), JValue::Int(p as i32), JValue::Int(p as i32)]),
+                    None => obj(env, &r, "getFrameAtTime", "(JI)Landroid/graphics/Bitmap;", &[JValue::Long(us), JValue::Int(option)]),
+                });
             if b.is_err() {
                 clear(env);
             }
@@ -582,7 +597,7 @@ impl Platform for System {
             Err(e) => {
                 log::warn!("thumbnail {}: {e}", m.id);
                 if m.video {
-                    return self.first_frame(m, px).inspect_err(|e| log::warn!("first frame {}: {e}", m.id)).ok();
+                    return self.frame_at(m, 0, 2, Some(px * 2)).inspect_err(|e| log::warn!("first frame {}: {e}", m.id)).ok();
                 }
                 let f = self.jvm.with(|env, act| { let u = uri(env, m)?; open_fd(env, act, &u, "r") }).ok()?;
                 decode_fd(&f, px)
@@ -727,7 +742,52 @@ impl Platform for System {
         !self.secure() || self.gate().map_err(|e| log::info!("private pages stay locked: {e}")).is_ok()
     }
     fn video(&self, m: &Media) -> Option<Box<dyn Video>> {
-        Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), m)))
+        Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), Track::Video(m.id), m.dur)))
+    }
+    fn still(&self, m: &Media, ms: u32, max: u32, exact: bool) -> Option<Image> {
+        // Asking for more than there is would only blow the picture up.
+        let px = Some(max).filter(|p| *p < m.w.max(m.h) || m.w == 0);
+        self.frame_at(m, ms as i64 * 1000, if exact { 3 } else { 2 }, px).inspect_err(|e| log::warn!("frame of {}: {e}", m.id)).ok()
+    }
+    fn frames(&self, m: &Media, ms: u32, max: u32) -> Result<Box<dyn Frames>> {
+        Ok(Box::new(film::frames(film::open_track(&self.jvm, &Track::Video(m.id))?, ms, max)?))
+    }
+    fn video_place(&self, m: &Media) -> Option<(f32, f32)> {
+        self.jvm.with(|env, act| {
+            let mut u = uri(env, m)?;
+            if granted(env, act, PERMS[3])? {
+                u = sobj(env, "android/provider/MediaStore", "setRequireOriginal", "(Landroid/net/Uri;)Landroid/net/Uri;", &[(&u).into()])?;
+            }
+            let r = new(env, "android/media/MediaMetadataRetriever", "()V", &[])?;
+            let s = call(env, &r, "setDataSource", "(Landroid/content/Context;Landroid/net/Uri;)V", &[act.into(), (&u).into()]).and_then(|_| obj(env, &r, "extractMetadata", "(I)Ljava/lang/String;", &[JValue::Int(23)]));
+            clear(env);
+            let s = s.ok().and_then(|s| text(env, &s)).unwrap_or_default();
+            let _ = call(env, &r, "release", "()V", &[]);
+            clear(env);
+            // Like "-06.2000+106.8166/".
+            let cut = s.get(1..).and_then(|t| t.find(['+', '-'])).map(|i| i + 1);
+            Ok(cut.and_then(|i| Some((s[..i].parse().ok()?, s[i..].trim_end_matches('/').split(['+', '-']).nth(1)?.parse::<f32>().ok()? * if s[i..].starts_with('-') { -1.0 } else { 1.0 }))))
+        }).ok()?
+    }
+    fn sound(&self, t: &Track, ms: u32) -> Result<Option<Box<dyn Sound>>> {
+        Ok(film::sound(film::open_track(&self.jvm, t)?, ms)?.map(|p| Box::new(p) as Box<dyn Sound>))
+    }
+    fn movie(&self, spec: &MovieSpec) -> Result<Box<dyn Movie>> {
+        Ok(Box::new(film::Writer::new(self.jvm.clone(), spec)?))
+    }
+    fn tune(&self, t: &Track) -> Option<Box<dyn Tune>> {
+        Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), t.clone(), 0)))
+    }
+    fn songs(&self) -> Option<Vec<Song>> {
+        self.jvm.with(|env, act| if granted(env, act, self.songs_perm())? { self.list_songs(env, act).map(Some) } else { Ok(None) }).inspect_err(|e| log::error!("songs: {e}")).ok()?
+    }
+    fn ask_songs(&self) {
+        let p = self.songs_perm();
+        self.on_main("permissions", move |env, act| {
+            let a = strings(env, &[p])?;
+            call(env, act, "requestPermissions", "([Ljava/lang/String;I)V", &[(&a).into(), JValue::Int(2)])?;
+            Ok(())
+        });
     }
     fn data_dir(&self) -> std::path::PathBuf {
         self.app.internal_data_path().unwrap_or_else(|| "/data/local/tmp".into())
@@ -764,6 +824,26 @@ impl Platform for System {
     }
 }
 impl System {
+    fn songs_perm(&self) -> &'static str {
+        if self.sdk < 33 { "android.permission.READ_EXTERNAL_STORAGE" } else { "android.permission.READ_MEDIA_AUDIO" }
+    }
+    fn list_songs(&self, env: &mut Env, act: &Obj) -> Result<Vec<Song>> {
+        let (r, u) = (resolver(env, act)?, parse(env, "content://media/external/audio/media")?);
+        let p = strings(env, &["_id", "title", "artist", "duration"])?;
+        let (w, o) = (str(env, "is_music != 0 AND duration > 20000")?, str(env, "title COLLATE NOCASE")?);
+        let c = obj(env, &r, "query", "(Landroid/net/Uri;[Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Landroid/database/Cursor;", &[(&u).into(), (&p).into(), (&w).into(), (&JObject::null()).into(), (&o).into()])?;
+        ensure!(!c.is_null(), "MediaStore gave no cursor");
+        let mut v = vec![];
+        while v.len() < 5000 && call(env, &c, "moveToNext", "()Z", &[])?.z()? {
+            v.push(env.with_local_frame(8, |env| -> Result<Song> {
+                let mut s = |i| { let o = obj(env, &c, "getString", "(I)Ljava/lang/String;", &[JValue::Int(i)])?; anyhow::Ok(text(env, &o).unwrap_or_default()) };
+                let (title, artist) = (s(1)?, s(2)?);
+                Ok(Song { id: call(env, &c, "getLong", "(I)J", &[JValue::Int(0)])?.j()? as u64, title, artist: if artist == "<unknown>" { String::new() } else { artist }, dur: call(env, &c, "getInt", "(I)I", &[JValue::Int(3)])?.i()?.max(0) as u32 })
+            })?);
+        }
+        call(env, &c, "close", "()V", &[])?;
+        Ok(v)
+    }
     fn view(&self, action: &str, m: &Media, title: &str) {
         self.jvm.quiet(title, |env, act| {
             let i = intent(env, action)?;
