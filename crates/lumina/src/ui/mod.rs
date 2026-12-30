@@ -95,6 +95,7 @@ pub enum Act {
     SendText(String),
     /// Gives up on the video being written.
     StopFilm,
+    WideFilm,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Go {
@@ -361,7 +362,9 @@ pub struct App {
     dirty_user: Option<f64>,
     indexer: jobs::Indexer,
     saving: usize,
+    /// The video being written, whether its pill shows, and when it was last wide.
     film: Option<(Arc<Progress>, Spring)>,
+    film_wide: (f64, Spring),
     metas: HashMap<u64, crate::meta::Meta>,
     /// Writing found in photos looked at; `None` while it is being read.
     reads: HashMap<u64, Option<std::rc::Rc<Vec<crate::ml::text::Line>>>>,
@@ -373,6 +376,8 @@ pub struct App {
     hub: Arc<Hub>,
     hub_ver: u64,
     hub_at: f64,
+    /// When to ask for the local network.
+    net_at: Option<f64>,
     talk: Option<shared::Talk>,
     code: shared::Code,
     songs: Vec<crate::platform::Song>,
@@ -435,6 +440,7 @@ impl App {
             indexer,
             saving: 0,
             film: None,
+            film_wide: (0.0, Spring::new(1.0, 0.42, 0.82)),
             metas: HashMap::new(),
             reads: HashMap::new(),
             unlocked: false,
@@ -445,6 +451,7 @@ impl App {
             hub,
             hub_ver: 0,
             hub_at: -100.0,
+            net_at: None,
             talk: None,
             code: None,
             songs: vec![],
@@ -1055,6 +1062,7 @@ impl App {
                 self.lib.user.no_index = !on;
                 self.dirty_user = Some(self.ui.time);
             }
+            Act::WideFilm => self.film_wide.0 = self.ui.time,
             Act::StopFilm => {
                 if let Some((p, _)) = &self.film {
                     p.stop.store(true, std::sync::atomic::Ordering::Relaxed);

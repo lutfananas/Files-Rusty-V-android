@@ -15,7 +15,7 @@ use ndk::native_window::{FrameRateCompatibility, NativeWindow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
-use system::System;
+use system::{Life, System};
 
 struct Log;
 impl log::Log for Log {
@@ -142,6 +142,7 @@ fn run(droid: AndroidApp) -> Result<()> {
     let mut keyboard_until = 0.0;
     let mut count = (0, clock());
     sys.prefer_fast_display();
+    sys.watch();
     while alive {
         let typing = sys.typing.load(Relaxed);
         let wait = if screen.is_none() || !running {
@@ -177,6 +178,7 @@ fn run(droid: AndroidApp) -> Result<()> {
                     dirty = true;
                     beat.period = 1.0 / sys.refresh_rate().max(30.0) as f64;
                     tilt.on(true);
+                    sys.live(Life::Front);
                     if let Some(a) = &mut app {
                         a.resumed();
                     }
@@ -184,6 +186,7 @@ fn run(droid: AndroidApp) -> Result<()> {
                 MainEvent::Pause => {
                     running = false;
                     tilt.on(false);
+                    sys.live(Life::Behind);
                     if let Some(a) = &mut app {
                         a.paused();
                     }
@@ -198,7 +201,10 @@ fn run(droid: AndroidApp) -> Result<()> {
                         a.ui.trim();
                     }
                 }
-                MainEvent::Destroy => alive = false,
+                MainEvent::Destroy => {
+                    alive = false;
+                    sys.live(Life::Over);
+                }
                 _ => {}
             },
             _ => {}

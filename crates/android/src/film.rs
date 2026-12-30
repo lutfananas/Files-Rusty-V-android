@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 const EOS: u32 = 4;
 /// A codec that stays silent this long will not come back.
-const PATIENCE: Duration = Duration::from_secs(8);
+const PATIENCE: Duration = Duration::from_secs(25);
 const VIDEOS: &str = "content://media/external/video/media";
 const SONGS: &str = "content://media/external/audio/media";
 

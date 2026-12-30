@@ -3,7 +3,8 @@
 A photo gallery and editor for Android 12–17, modelled on the Photos app of iOS 27 and written
 entirely in Rust. There is no Java, no Kotlin, no dex file and no Gradle: the app is a
 `NativeActivity`, every pixel is drawn on the GPU with [wgpu](https://wgpu.rs), and Android's own
-services are called from Rust over JNI. It has no internet permission.
+services are called from Rust over JNI. Recognition and editing never leave the phone. The network is
+used for one thing only: answering guests on your Wi-Fi while you share an album.
 
 ## Build
 
@@ -26,26 +27,30 @@ with the same key. To use your own, set `LUMINA_KEYSTORE` and `LUMINA_KEYSTORE_P
 | | |
 |---|---|
 | Library | Years, Months, All; pinch between 1, 3, 5, 9 and 15 columns; date scrubber; filters and sorting; drag to select; hold for a preview with a menu |
-| Collections | Memories, Pinned, Albums, People & Pets, Recent Days, Trips, Media Types, Utilities, Duplicates with merging; order and visibility can be changed |
-| Search | Dates, places, people, things, captions, keywords and albums, in English and Indonesian |
-| Viewer | Paging, zoom, pull down to close, filmstrip, information sheet with captions, star ratings and keywords, video with scrubbing, lifting the subject out of a picture |
-| Adjust | Auto and 18 sliders |
+| Collections | Memories, Pinned, Shared Albums, Albums, People & Pets, Recent Days, Trips, Media Types (Live Photos among them), Utilities, Identity Documents, Duplicates with merging; order and visibility can be changed |
+| Search | Dates, places, people, things, text in photos, captions, keywords and albums, in English and Indonesian |
+| Viewer | Paging, zoom, pull down to close, filmstrip, information sheet with captions, keywords and optional star ratings, video with scrubbing, lifting the subject out of a picture, Spatial Scenes that follow the tilt of the phone |
+| Live Text | Select, copy, look up and share the writing in a photo; open addresses, mail and phone numbers |
+| Live Photos | Motion Photos play while held or loop; save as video, bounce or long exposure |
+| Slideshows | Six tunes made in Rust or a song from the phone, seven transitions, speed, repeat, save as a video |
+| Shared albums | Guests on the same Wi-Fi scan a code and look, react, comment and add photos in their browser |
+| Adjust | Auto, Enhance, 18 sliders, portrait blur, Spatial Reframing |
 | Styles | 36 looks (14 styles, 9 classics, 13 film looks) with intensity, plus a tone and colour pad |
-| Crop | Straighten, vertical and horizontal perspective, aspect ratios, rotate, mirror, extend the canvas |
-| Clean Up, Markup | Brush away objects; pen, highlighter and pencil |
+| Crop | Straighten, vertical and horizontal perspective, aspect ratios, rotate, mirror, generative Extend |
+| Clean Up, Markup | Generative removal of what you brush over; pen, highlighter and pencil |
+| Video | Trim, speed, volume, looks, adjustments, crop and markup; save a frame |
 | Safety | Originals are never overwritten. An edit is saved as a new JPEG in `DCIM/Lumina`, can be reopened with all its sliders, and can be reverted. Deleting or restoring an edited photo takes its original along. Hidden and Recently Deleted are behind the phone's lock |
 
-Recognition (people, things, documents, duplicates) and place names work offline, on the phone.
+Recognition (people, things, text, documents, duplicates) and place names work offline, on the phone.
 
 ## What it does not do
 
-- **Clean Up and Extend are not generative AI.** They rebuild the area from the rest of the picture
-  (PatchMatch). That works well on sky, water, grass and walls, and poorly where something new
-  would have to be invented, such as an object that the edge of the picture cuts off.
-- No Spatial Reframing, no iCloud, no shared albums, no music in memories.
+- Clean Up, Extend and Spatial Reframing run on small models inside the app. They continue what is
+  around an area; they do not invent new objects, and Apple's larger models do better on hard cases.
+- No iCloud. Shared albums work on the local network, over plain HTTP, while the app is open.
+- Editing a Live Photo gives a still photo; the original keeps its motion.
 - HDR photos are shown and saved in standard range. Edits are saved at up to 8192 pixels on the
   long side.
-- Videos can be played, not edited.
 - Apple's fonts, icons and names are not included; Inter and Framework7 Icons stand in for them.
 
 ## Code
@@ -64,5 +69,5 @@ cargo run -p lumina-lab -- app <folder of JPEGs> <script>   # script commands: c
 
 ## Licences
 
-Inter (OFL), Framework7 Icons (MIT), YuNet (MIT), SFace, MobileNetV2 and U²-Net
-(Apache 2.0) keep their own licences, see `licenses/`. Place names © [GeoNames](https://www.geonames.org), CC BY 4.0.
+Inter (OFL), Framework7 Icons (MIT), YuNet (MIT), SFace, MobileNetV2, U²-Net, LaMa, Depth Anything V2
+Small and PP-OCRv3 (Apache 2.0) keep their own licences, see `licenses/`. Place names © [GeoNames](https://www.geonames.org), CC BY 4.0.

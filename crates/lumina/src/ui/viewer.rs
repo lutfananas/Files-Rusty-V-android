@@ -120,6 +120,8 @@ impl Viewer {
         self.lift = Lift::None;
     }
     pub fn pause(&mut self) {
+        // Taken up again by the next picture drawn, if it loops.
+        self.motion = None;
         if let Some(p) = &mut self.video {
             p.playing = false;
             p.v.play(false);

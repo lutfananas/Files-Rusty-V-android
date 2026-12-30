@@ -14,13 +14,22 @@ use std::fs::File;
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::time::Duration;
 
 const PACKAGE: &str = "app.lumina.photos";
 const IMAGES: &str = "content://media/external/images/media";
 const VIDEOS: &str = "content://media/external/video/media";
 const PERMS: [&str; 4] = ["android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", "android.permission.ACCESS_MEDIA_LOCATION"];
 const GRANT_READ: i32 = 1;
+
+/// Whether the app is in front, behind, or closed.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Life {
+    Front,
+    Behind,
+    Over,
+}
 
 pub struct System {
     pub app: AndroidApp,
@@ -37,6 +46,7 @@ pub struct System {
     insets_busy: Arc<AtomicBool>,
     bars: AtomicU8,
     awake: AtomicBool,
+    life: Arc<(Mutex<Life>, Condvar)>,
 }
 
 fn uri<'a>(env: &mut Env<'a>, m: &Media) -> Result<Obj<'a>> {
@@ -244,7 +254,53 @@ impl System {
             insets_busy: Arc::default(),
             bars: AtomicU8::new(255),
             awake: AtomicBool::new(false),
+            life: Arc::new((Mutex::new(Life::Behind), Condvar::new())),
         })
+    }
+    pub fn live(&self, l: Life) {
+        *self.life.0.lock().unwrap() = l;
+        self.life.1.notify_all();
+    }
+    /// Notices photos that arrive while the app is open. A `ContentObserver` would need a Java
+    /// class; Android also counts every change of its media list, and reading that is cheap.
+    pub fn watch(self: &Arc<Self>) {
+        let (me, life): (Weak<Self>, _) = (Arc::downgrade(self), self.life.clone());
+        let spawn = std::thread::Builder::new().name("lumina-watch".into()).spawn(move || {
+            let (mut known, mut seen) = (None, None);
+            loop {
+                let mut l = life.0.lock().unwrap();
+                while *l == Life::Behind {
+                    l = life.1.wait(l).unwrap();
+                }
+                let l = life.1.wait_timeout(l, Duration::from_secs(2)).unwrap().0;
+                match *l {
+                    Life::Over => return,
+                    Life::Behind => continue,
+                    Life::Front => drop(l),
+                }
+                let Some(me) = me.upgrade() else { return };
+                let now = me.jvm.with(|env, act| {
+                    let v = str(env, "external")?;
+                    Ok(env.call_static_method("android/provider/MediaStore", "getGeneration", "(Landroid/content/Context;Ljava/lang/String;)J", &[act.into(), (&v).into()])?.j()?)
+                });
+                let now = match now {
+                    Ok(n) => Some(n),
+                    Err(e) => return log::warn!("changes in the library go unnoticed: {e:#}"),
+                };
+                // Wait until a copy of many files has come to rest.
+                if known.is_some() && now != known && now == seen {
+                    me.reload.store(true, Relaxed);
+                    crate::wake(&me.waker);
+                }
+                if known.is_none() || now == seen {
+                    known = now;
+                }
+                seen = now;
+            }
+        });
+        if let Err(e) = spawn {
+            log::warn!("no watch over the library: {e}");
+        }
     }
     fn on_main(&self, what: &'static str, f: impl FnOnce(&mut Env, &Obj) -> Result<()> + Send + 'static) {
         let jvm = self.jvm.clone();

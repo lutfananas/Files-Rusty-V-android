@@ -16,7 +16,7 @@ impl Net {
         anyhow::ensure!(shape.iter().product::<usize>() == data.len(), "input shape");
         let x = NdTensor::from_data(shape, data);
         let id = *self.0.input_ids().first().context("model has no input")?;
-        let out = self.0.run(vec![(id, x.view().into())], self.0.output_ids(), None).map_err(|e| anyhow!("{e}"))?;
+        let out = self.0.run(vec![(id, x.view().into())], self.0.output_ids(), Some(rten::RunOptions::default().with_thread_pool(Some(crate::work::net_threads())))).map_err(|e| anyhow!("{e}"))?;
         out.into_iter()
             .map(|o| {
                 let t: rten_tensor::Tensor<f32> = o.try_into().map_err(|e| anyhow!("{e:?}"))?;

@@ -173,7 +173,7 @@ impl App {
                         }
                         Err(_) if stopped => {}
                         Err(e) => {
-                            log::error!("slideshow: {e}");
+                            log::error!("saving a video: {e}");
                             self.say(format!("{}: {e}", tr("Could not save", "Gagal menyimpan")));
                         }
                     }
@@ -311,7 +311,7 @@ impl App {
             self.indexer.running += 1;
             let old = self.lib.index.seen.get(&id).cloned();
             let plat = self.ui.plat.clone();
-            self.job(false, move || {
+            let look = move || {
                 let Some(img) = plat.decode(&m, 1600) else { return Done::Facts(id, Some(Facts { v: Facts::NOW, ..Default::default() })) };
                 let mut f = match old {
                     Some(mut f) => {
@@ -327,7 +327,8 @@ impl App {
                     f.place = ml::place(g.0, g.1).unwrap_or_default();
                 }
                 Done::Facts(id, Some(f))
-            });
+            };
+            self.job(false, move || crate::work::quietly(look));
         }
     }
 
@@ -379,6 +380,7 @@ impl App {
         let mut x = Spring::new(0.0, 0.4, 0.8);
         x.to = 1.0;
         self.film = Some((p.clone(), x));
+        self.film_wide = (self.ui.time, Spring::new(1.0, 0.42, 0.82));
         self.ui.plat.keep_awake(true);
         Some(p)
     }

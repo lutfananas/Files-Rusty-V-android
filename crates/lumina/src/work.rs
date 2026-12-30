@@ -23,6 +23,7 @@ impl Pool {
         for n in 0..threads {
             let q = q.clone();
             let spawn = std::thread::Builder::new().name(format!("lumina-{n}")).stack_size(4 << 20).spawn(move || {
+                nice(0);
                 loop {
                     let job = {
                         let mut g = q.0.lock().unwrap();
@@ -76,6 +77,46 @@ impl Pool {
         self.q.0.lock().unwrap().closed = true;
         self.q.1.notify_all();
     }
+}
+
+/// Android starts an app's threads as eager as the one that draws.
+/// Everything else has to stand behind it, or scrolling stutters.
+#[cfg(unix)]
+fn nice(n: i32) {
+    // SAFETY: plain system call; 0 is the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, n) } != 0 {
+        log::debug!("priority {n}: {}", std::io::Error::last_os_error());
+    }
+}
+#[cfg(not(unix))]
+fn nice(_: i32) {}
+
+thread_local!(static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+/// Runs work nobody waits for, on time nobody else wants.
+pub fn quietly<R>(f: impl FnOnce() -> R) -> R {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            QUIET.set(false);
+            nice(0);
+        }
+    }
+    QUIET.set(true);
+    nice(10);
+    let _back = Back;
+    f()
+}
+/// The threads the networks run on: half the cores for quiet work.
+pub fn net_threads() -> Arc<rten::ThreadPool> {
+    static POOLS: [std::sync::OnceLock<Arc<rten::ThreadPool>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let quiet = QUIET.get();
+    // New threads inherit the priority of the one that starts them.
+    POOLS[quiet as usize]
+        .get_or_init(|| {
+            let n = std::thread::available_parallelism().map_or(4, |n| n.get());
+            Arc::new(rten::ThreadPool::with_num_threads(if quiet { (n / 2).clamp(1, 3) } else { n }))
+        })
+        .clone()
 }
 
 /// Results of a kind of background job, collected once per frame.

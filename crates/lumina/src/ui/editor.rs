@@ -137,6 +137,8 @@ impl App {
                 self.job(true, move || Done::Strip(id, i, plat.still(&m, (m.dur as u64 * (i as u64 * 2 + 1) / (n as u64 * 2)) as u32, 160, false).map(|p| dev.upload(&p))));
             }
         }
+        // Nothing plays behind the editor.
+        self.viewer.iter_mut().for_each(|v| v.pause());
         self.editor = Some(e);
         let (plat, dev) = (self.ui.plat.clone(), self.ui.gpu.dev.clone());
         self.job(true, move || {

@@ -165,7 +165,15 @@ impl App {
         self.ui.run(&mut g.lvl);
         let screen = self.ui.cv.screen();
         let content = g.content(cols);
+        let end = !matches!(g.src, Source::Album(_) | Source::Moment(_) | Source::Search(_) | Source::Day(_) | Source::Folder(_));
+        let before = self.ui.scrolls.get(&g.sid).filter(|s| !s.drag && s.pos >= s.max - 30.0).map(|s| s.max);
         let mut pos = self.ui.scroll(g.sid, screen, content, false);
+        // Whoever looks at the newest photo sees the next one come in.
+        if let (Some(old), Some(s)) = (before.filter(|_| end && g.placed && !was), self.ui.scrolls.get_mut(&g.sid)) {
+            if s.max > old + 1.0 {
+                s.go(s.max);
+            }
+        }
         if was && g.settled() {
             let p = g.anchored(cols);
             if let Some(s) = self.ui.scrolls.get_mut(&g.sid) {
@@ -176,7 +184,6 @@ impl App {
         }
         if !g.placed && !g.ids.is_empty() {
             g.placed = true;
-            let end = !matches!(g.src, Source::Album(_) | Source::Moment(_) | Source::Search(_) | Source::Day(_) | Source::Folder(_));
             if let Some(s) = self.ui.scrolls.get_mut(&g.sid) {
                 s.jump(if end { f32::MAX } else { 0.0 });
                 pos = s.pos;
@@ -268,7 +275,7 @@ impl App {
                     let held = self.ui.held(&act) * 0.03;
                     let r3 = r2.inset(r2.w * held);
                     self.ui.thumb(m, r3, held * 200.0, Color::WHITE);
-                    self.ui.badges(&self.lib, m, r3);
+                    self.ui.badges(&self.lib, m, r3, self.sel.is_some());
                 }
                 if g.src == Source::Trash && cols <= 5 {
                     let left = 30 - ((self.lib.now - m.added).max(0) / DAY).min(30);

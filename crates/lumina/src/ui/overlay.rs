@@ -506,18 +506,30 @@ impl App {
         let f = p.done.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
         // Below the buttons of a slideshow.
         let low = if self.show.is_some() { 60.0 } else { 0.0 };
-        let r = rect(self.ui.cv.w / 2.0 - 135.0, self.ui.inset.top + 8.0 + low - (1.0 - t) * (90.0 + low), 270.0, 52.0);
+        // Small after a moment, so the buttons under it can be used; a tap opens it again.
+        let (since, mut wide) = self.film_wide;
+        wide.to = if self.ui.time - since < 4.0 { 1.0 } else { 0.0 };
+        self.ui.run(&mut wide);
+        self.film_wide.1 = wide;
+        let k = wide.x.clamp(0.0, 1.05);
+        let (rw, rh) = (lerp(42.0, 270.0, k), lerp(42.0, 52.0, k));
+        let r = rect((self.ui.cv.w - rw) / 2.0, self.ui.inset.top + 34.0 - rh / 2.0 + low - (1.0 - t) * (90.0 + low), rw, rh);
         self.ui.cv.backdrop();
-        let mut g = self.ui.pane(r, 26.0);
+        let mut g = self.ui.pane(r, rh / 2.0);
         g.alpha = t.min(1.0);
         self.ui.cv.glass(g);
         let l = self.ui.th.label.a(t.min(1.0));
-        self.ui.cv.ring(r.x + 28.0, r.cy(), 12.0, 3.4, 1.0, l.a(0.18));
-        self.ui.cv.ring(r.x + 28.0, r.cy(), 12.0, 3.4, f.max(0.02), self.ui.th.blue);
-        self.ui.cv.label(&format!("{} {:.0}%", tr("Saving video", "Menyimpan video"), f * 100.0), r.x + 52.0, r.cy(), 15.0, 600, l, Align::Left);
-        self.ui.cv.icon("xmark", r.right() - 26.0, r.cy(), 15.0, l);
+        let cx = r.x + lerp(21.0, 28.0, k);
+        self.ui.cv.ring(cx, r.cy(), 12.0, 3.4, 1.0, l.a(0.18));
+        self.ui.cv.ring(cx, r.cy(), 12.0, 3.4, f.max(0.02), self.ui.th.blue);
         self.ui.hit(r, What::Block);
-        self.ui.tap(rect(r.right() - 52.0, r.y, 52.0, r.h), Act::StopFilm);
+        self.ui.tap(r, Act::WideFilm);
+        if k > 0.6 {
+            let l = l.a(((k - 0.6) / 0.4).min(1.0));
+            self.ui.cv.label(&format!("{} {:.0}%", tr("Saving video", "Menyimpan video"), f * 100.0), r.x + 52.0, r.cy(), 15.0, 600, l, Align::Left);
+            self.ui.cv.icon("xmark", r.right() - 26.0, r.cy(), 15.0, l);
+            self.ui.tap(rect(r.right() - 52.0, r.y, 52.0, r.h), Act::StopFilm);
+        }
         self.ui.busy = true;
         if x.to > 0.0 || t > 0.02 {
             self.film = Some((p, x));

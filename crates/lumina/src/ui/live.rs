@@ -149,9 +149,18 @@ impl App {
         if self.reads.len() > 400 {
             self.reads.clear();
         }
+        // Recognition may already know that nothing is written there.
+        if self.lib.index.seen.get(&id).is_some_and(|f| f.v >= crate::library::Facts::NOW && f.text.is_empty()) {
+            self.reads.insert(id, Some(Rc::default()));
+            return Some(Rc::default());
+        }
+        // One at a time: leafing through photos must not fill every worker with reading.
+        if self.lib.user.no_index || self.reads.values().any(Option::is_none) {
+            return None;
+        }
         self.reads.insert(id, None);
         let plat = self.ui.plat.clone();
-        self.job(true, move || {
+        self.job(false, move || {
             let r = plat.decode(&m, 2400).map(|i| crate::ml::text::read(&i).inspect_err(|e| log::warn!("text of {}: {e:#}", m.id)).unwrap_or_default());
             Done::Read(id, r.unwrap_or_default())
         });

@@ -584,17 +584,19 @@ impl Ui {
         let bg = self.th.bg;
         self.cv.edge_blur(r, true, 2.2, bg.a(if self.th.dark { 0.38 } else { 0.42 }));
     }
-    pub fn badges(&mut self, lib: &Library, m: &Media, r: Rect) {
+    pub fn badges(&mut self, lib: &Library, m: &Media, r: Rect, picking: bool) {
         if r.w < 58.0 {
             return;
         }
         let s = (r.w / 130.0).clamp(0.75, 1.15);
         let fav = lib.is_fav(m);
-        if m.video || fav {
+        // The mark of a selection sits where the length stands.
+        let video = m.video && !picking;
+        if video || fav {
             let g = rect(r.x, r.bottom() - 30.0 * s, r.w, 30.0 * s);
             self.cv.gradient(g, 0.0, Color::BLACK.a(0.0), Color::BLACK.a(0.34), false);
         }
-        if m.video {
+        if video {
             self.cv.label(&crate::util::duration(m.dur), r.right() - 6.0 * s, r.bottom() - 11.0 * s, 12.5 * s, 600, Color::WHITE, Align::Right);
         }
         if fav {

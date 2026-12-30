@@ -28,6 +28,14 @@ impl App {
     /// Takes over what guests have changed.
     pub fn sync_shared(&mut self) {
         let hub = self.hub.clone();
+        if let Some(t) = self.net_at {
+            self.ui.busy = true;
+            if self.ui.time >= t {
+                self.net_at = None;
+                self.ui.plat.reachable(true);
+                hub.sync();
+            }
+        }
         let v = hub.ver.load(std::sync::atomic::Ordering::Relaxed);
         if hub.fresh.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.reload();
@@ -139,7 +147,7 @@ impl App {
                     st.iter_mut().filter(|n| matches!(&n.page, Page::Other(Go::Invite(x)) if *x == a) || matches!(&n.page, Page::Grid(g) if matches!(g.src, Source::Shared(x, _) if x == a))).for_each(|n| n.x.to = 0.0);
                 }
             }
-            Sh::Net => self.open_net(),
+            Sh::Net => self.net_at = Some(0.0),
             Sh::Talk => {
                 if let Some((album, media)) = self.talked() {
                     let mut x = Spring::new(0.0, 0.40, 0.90);
@@ -169,8 +177,9 @@ impl App {
         }
     }
     fn open_net(&mut self) {
-        // Asked on the page itself again, should the owner say no here.
-        self.ui.plat.reachable(true);
+        // The system's question stops all drawing: let the page arrive first.
+        // It is asked on the page itself again, should the owner say no.
+        self.net_at = Some(self.ui.time + 0.7);
         self.hub.sync();
     }
     /// The photo on screen, if it was opened from a shared album.
