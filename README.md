@@ -93,7 +93,7 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 |---|---|
 | Modes | Time-lapse, slo-mo, video, photo, portrait, panorama; hold the shutter for a film, drag it for a burst |
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
-| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), that switch is used; the rate is measured, and if it is not reached the app falls back and says so |
+| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the maker's number for 60 fps filming, without steadying), each is measured for about a second, and the first that really gives 60 is remembered. If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
 
@@ -101,6 +101,11 @@ How the preview gets to 120: the camera's thread measures how the view moved fro
 (shift, turn and size, finer than a pixel; `crates/camera/src/flow.rs`). At every refresh the nearest picture is put
 where it would have been at that moment. This costs one camera picture of delay. Things that move by
 themselves inside the view still change at the rate of the camera.
+
+Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/droid/src/rate.rs`
+watches for that and tries, one after the other, three ways a window may ask for its rate, then root
+(SurfaceFlinger's own switch for a fixed mode). What works is remembered. The root shell gives the
+screen back as soon as the app leaves the foreground, also when the app is killed.
 
 What it does not do: Cinematic and Spatial modes, Siri mode, HDR film. Slo-mo is 60 slowed down, as faster
 sessions exist only in Java. The ultrawide lens of this phone films at up to 30, and no photo can be taken while filming at 60.

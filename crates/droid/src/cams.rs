@@ -134,6 +134,8 @@ pub mod tag {
     /// the plain exposure ranges stop at 30 there. The second tag holds width, height, rate.
     pub const MTK_SIXTY: u32 = 0x8008_0002;
     pub const MTK_SIXTY_SIZES: u32 = 0x8008_0004;
+    /// Xiaomi's `com.xiaomi.sessionparams.operation`: what an app will use the camera for.
+    pub const XIAOMI_USAGE: u32 = 0x9101_00c5;
     pub const FAST: u32 = T::ACAMERA_CONTROL_AE_ANTIBANDING_MODE.0 + 35;
     macro_rules! tags { ($($n:ident = $t:ident),* $(,)?) => { $(pub const $n: u32 = T::$t.0;)* } }
     tags! {
@@ -191,6 +193,8 @@ pub struct Cam {
     pub vstab: Vec<i32>,
     /// Whether MediaTek's switch for sixty pictures a second is there, and what it says it can do.
     pub sixty: Option<Vec<i32>>,
+    /// Whether Xiaomi's number for the usage is part of the setup.
+    pub xiaomi: bool,
     pub ev: (i32, i32, f32),
     pub af: Vec<i32>,
     pub iso: (i32, i32),
@@ -239,6 +243,7 @@ impl Cam {
             fast: m.i32s(tag::FAST).chunks_exact(5).map(|c| (c[0], c[1], c[2], c[3])).collect(),
             vstab: m.i32s(tag::VSTAB),
             sixty: m.i32s(tag::SESSION_KEYS).contains(&(tag::MTK_SIXTY as i32)).then(|| m.i32s(tag::MTK_SIXTY_SIZES)),
+            xiaomi: m.i32s(tag::SESSION_KEYS).contains(&(tag::XIAOMI_USAGE as i32)),
             ev: (e.0, e.1, f(tag::EV_STEP)),
             af: m.i32s(tag::AF),
             iso: pair(m.i32s(tag::ISO)),

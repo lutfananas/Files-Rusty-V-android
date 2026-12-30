@@ -159,6 +159,34 @@ pub fn sixty(sizes: &[i32], fast: &[(i32, i32, i32, i32)], four_k: bool) -> Vec<
     v
 }
 
+/// One way of asking a phone for sixty pictures a second. Drivers say yes to several and mean only
+/// some, so the engine tries them in turn and measures.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Way {
+    /// 0: the camera itself; else one of the single cameras behind it, counted from 1.
+    pub door: usize,
+    /// The maker's number for how the camera is used, where it has one.
+    pub usage: Option<i32>,
+    /// False leaves the steadying off, whatever the owner wished.
+    pub steady: bool,
+}
+pub const PLAIN: Way = Way { door: 0, usage: None, steady: true };
+/// Xiaomi's numbers for filming with 60 pictures a second, and for filming at all.
+const XIAOMI_60: i32 = 0x803c;
+const XIAOMI_FILM: i32 = 0x8004;
+/// `doors`: how many single cameras can do it. `best`: what worked before, as text, comes first.
+pub fn ways(doors: usize, xiaomi: bool, steady: bool, best: &str) -> Vec<Way> {
+    let usages: &[Option<i32>] = if xiaomi { &[Some(XIAOMI_60), None, Some(XIAOMI_FILM)] } else { &[None] };
+    let mut v: Vec<Way> = (1..=doors).chain([0]).flat_map(|door| usages.iter().map(move |u| Way { door, usage: *u, steady: true })).collect();
+    if steady {
+        v.push(Way { door: doors.min(1), usage: None, steady: false });
+    }
+    if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
+        v[..=i].rotate_right(1);
+    }
+    v
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -229,5 +257,16 @@ pub(crate) mod tests {
         let l = [l];
         assert_eq!((range(&l, false, false).0, range(&l, false, true).0), (0.6, 1.0));
         assert_eq!(stops(&l, false, true), [1.0, 2.0, 5.0]);
+    }
+    #[test]
+    fn ways_in_order() {
+        assert_eq!(ways(0, false, false, ""), [PLAIN]);
+        let v = ways(1, true, true, "");
+        assert_eq!((v.len(), v[0]), (7, Way { door: 1, usage: Some(0x803c), steady: true }));
+        let last = *v.last().unwrap();
+        assert!(!last.steady && last.door == 1);
+        // What worked before goes first, the others keep their order.
+        let w = ways(1, true, true, &format!("{:?}", v[4]));
+        assert_eq!((w[0], w[1], w[4], w[5], w.len()), (v[4], v[0], v[3], v[5], 7));
     }
 }

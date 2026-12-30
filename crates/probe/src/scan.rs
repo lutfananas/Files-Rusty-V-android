@@ -129,6 +129,9 @@ pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<Str
     // First of all, before other apps push it out of the log: what Lumina Camera wrote.
     let own = sh.text("logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200");
     r.text("lumina-camera.txt", &own)?;
+    // How the driver took it: the sensor mode it chose, at what rate, and why.
+    let driver = sh.text("logcat -d -v time | grep -E 'MI operationMode|select size|candidate \\[|sensorMode:[0-9]+ fps|reqFps|[hH]fps|CameraDeviceClient|Camera3-Device|E/mtkcam' | grep -v processInstantResult | tail -1500");
+    r.text("lumina-driver.txt", &driver)?;
     let props = sh.text("getprop");
     r.text("system/props.txt", &props)?;
     for (name, cmd) in [

@@ -8,16 +8,19 @@ mod tape;
 use camera::App;
 use camera::rig::*;
 use droid::android_activity::AndroidApp;
+use droid::rate::{Keeper, News};
 use droid::shell::{Host, Key, Slot, run, setup};
 use droid::tilt::Tilt;
 use engine::{Engine, Msg, Shared};
 use lumina::gfx::Renderer;
 use lumina::platform::Haptic;
 use lumina::ui::Phase;
+use lumina::util::tr;
 use phone::Phone;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{Sender, channel};
 use std::thread::JoinHandle;
 
@@ -116,8 +119,12 @@ struct Camera {
     shared: Arc<Shared>,
     link: Rc<RefCell<Link>>,
     asked: bool,
+    keeper: Keeper,
 }
 impl Camera {
+    fn say(&self, t: &str) {
+        self.shared.events.lock().unwrap().push(Event::Trouble(t.into()));
+    }
     /// Finds the cameras, once they may be used.
     fn meet(&mut self) {
         if !self.link.borrow().lenses.is_empty() || !self.phone.allowed().0 {
@@ -141,6 +148,12 @@ impl Host for Camera {
     }
     fn frame(&mut self, s: Slot) -> bool {
         self.pulse.beat(&self.shared);
+        let on = droid::shell::clock() * 1e3 - (self.shared.last.load(Relaxed) as f64) < 300.0;
+        match self.keeper.watch(on) {
+            Some(News::Asking) => self.say(tr("This ROM slows the screen to 60 Hz while the camera runs. Allow root to keep 120 Hz.", "ROM ini menurunkan layar ke 60 Hz saat kamera aktif. Izinkan root agar tetap 120 Hz.")),
+            Some(News::Stuck) => self.say(tr("The screen stays at 60 Hz: root was not granted or had no effect", "Layar tetap 60 Hz: root tidak diberikan atau tidak berpengaruh")),
+            None => {}
+        }
         self.app.frame(s.w, s.h, s.scale, s.time, s.top, s.bottom, Some(s.out))
     }
     fn touch(&mut self, id: i32, ph: Phase, x: f32, y: f32, t: f64) {
@@ -170,6 +183,7 @@ impl Host for Camera {
     }
     fn paused(&mut self) {
         self.tilt.on(false);
+        self.keeper.rest();
         self.app.active(false);
     }
 }
@@ -189,13 +203,14 @@ impl Drop for Camera {
 fn android_main(droid: AndroidApp) {
     setup(c"LuminaCamera");
     let r = run(droid, |gpu, env| {
+        let keeper = Keeper::new(env.clone());
         let phone = Arc::new(Phone::new(env));
         phone.stay_awake();
         let shared = Arc::<Shared>::default();
         let link = Rc::<RefCell<Link>>::default();
         let rig = Rigged { link: link.clone(), shared: shared.clone(), phone: phone.clone() };
         let app = App::new(gpu, Box::new(rig), &["/system/fonts"]);
-        Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), phone, shared, link, asked: false }
+        Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), phone, shared, link, asked: false, keeper }
     });
     if let Err(e) = r {
         droid::log::error!("{e:#}");

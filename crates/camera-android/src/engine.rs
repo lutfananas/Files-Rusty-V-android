@@ -5,6 +5,7 @@ use crate::tape::{Pace, Spec, Tape};
 use anyhow::{Result, bail, ensure};
 use camera::dng::{self, Raw};
 use camera::flow::{Motion, Watch};
+use camera::lens::{PLAIN, Way};
 use camera::rig::*;
 use droid::cams::{self, Cam, Manager, Meta};
 use droid::log;
@@ -14,6 +15,7 @@ use ndk_sys::acamera_metadata_tag as T;
 use std::collections::VecDeque;
 use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -90,6 +92,8 @@ pub struct Shared {
     /// Held while the drawing thread reads a picture.
     using: Mutex<()>,
     pub cost: Mutex<Cost>,
+    /// When the last picture came, in milliseconds.
+    pub last: AtomicI64,
     /// Zoom by the moment of exposure.
     zooms: Mutex<VecDeque<(i64, f32)>>,
     pub light: Mutex<Light>,
@@ -265,6 +269,7 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     s.step = if s.image.is_some() && s.about.serial == c.about.serial { s.step.zip(step).map(|(a, b)| a.then(b)) } else { step };
     (s.image, s.about, s.zoom) = (Some(i), c.about, zoom);
     drop(s);
+    c.shared.last.store((start * 1e3) as i64, Relaxed);
     c.phone.wake();
     let mut k = c.shared.cost.lock().unwrap();
     (k.came, k.measuring) = (k.came + 1, k.measuring + droid::shell::clock() - start);
@@ -351,6 +356,7 @@ struct Plan {
     raw: Option<(i32, i32)>,
     film: Option<Spec>,
     live: bool,
+    way: Way,
 }
 /// The settings that need a new session when they change.
 #[derive(Clone, Debug, PartialEq)]
@@ -395,6 +401,7 @@ impl Drop for Session {
 struct Device {
     ptr: *mut sys::ACameraDevice,
     lens: usize,
+    door: usize,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -437,9 +444,9 @@ impl Request {
         // SAFETY: the value is copied. Unknown settings are refused and left alone.
         unsafe { sys::ACaptureRequest_setEntry_u8(self.0, t.0, 1, &v) };
     }
-    fn i32s(&self, t: sys::acamera_metadata_tag, v: &[i32]) {
+    fn i32s(&self, t: sys::acamera_metadata_tag, v: &[i32]) -> i32 {
         // SAFETY: as above.
-        unsafe { sys::ACaptureRequest_setEntry_i32(self.0, t.0, v.len() as u32, v.as_ptr()) };
+        unsafe { sys::ACaptureRequest_setEntry_i32(self.0, t.0, v.len() as u32, v.as_ptr()) }.0
     }
     fn f32(&self, t: sys::acamera_metadata_tag, v: f32) {
         // SAFETY: as above.
@@ -474,6 +481,14 @@ struct Before {
 pub struct Known {
     pub lens: Lens,
     pub cam: Cam,
+    /// The same lens as a camera of its own, where that one can film at 60 pictures a second.
+    pub doors: Vec<Cam>,
+}
+impl Known {
+    /// The camera behind a door of a [`Way`].
+    fn door(&self, d: usize) -> &Cam {
+        d.checked_sub(1).and_then(|d| self.doors.get(d)).unwrap_or(&self.cam)
+    }
 }
 fn films(c: &Cam) -> (Vec<Film>, Vec<Film>) {
     let (mut v, mut fast) = (vec![], vec![]);
@@ -535,6 +550,11 @@ pub fn cameras(m: &Manager) -> Vec<Known> {
         // Another door to a view that is already there.
         let same = out.iter().any(|k| k.lens.front == front && ((k.lens.base / base - 1.0).abs() < 0.2 || (k.cam.physical.contains(&id) && k.lens.range.0 <= range.0 * 1.05)));
         if same {
+            let quick = c.sixty.as_ref().is_some_and(|s| !s.is_empty());
+            if let Some(k) = out.iter_mut().find(|k| k.lens.front == front && k.cam.physical.contains(&id) && quick && (k.lens.mm / mm - 1.0).abs() < 0.03) {
+                log::info!("camera {id} is lens {} alone, with 60 pictures a second", k.lens.id);
+                k.doors.push(c);
+            }
             continue;
         }
         let (mut films, fast) = films(&c);
@@ -567,7 +587,7 @@ pub fn cameras(m: &Manager) -> Vec<Known> {
             quick_from,
         };
         log::info!("lens {id}: {} {:.0} mm base {:.2} zoom {:?} level {} caps {:?} films {:?} fast {:?} regular, {:?} fast sessions, photos {:?} raw {}", if front { "front" } else { "back" }, mm, base, range, c.level, c.caps, lens.films, lens.fast, c.fast, lens.photos, lens.raw);
-        out.push(Known { lens, cam: c });
+        out.push(Known { lens, cam: c, doors: vec![] });
     }
     out
 }
@@ -604,13 +624,21 @@ pub struct Engine {
     beats: Vec<i64>,
     /// How many plans were too slow for this setup.
     skip: usize,
+    /// Since when a session has to prove that it is quick enough.
+    proving: Option<i64>,
+    /// The way to 60 pictures a second that worked, kept from run to run.
+    best: String,
+    /// Lens and film for which none did.
+    slow: Vec<(usize, Film)>,
 }
 
 const SEC: i64 = 1_000_000;
 impl Engine {
     pub fn start(cams: Arc<Vec<Known>>, phone: Arc<Phone>, shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<std::thread::JoinHandle<()>> {
         let Some(mgr) = Manager::new() else { bail!("no camera service") };
+        let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default();
         let mut e = Engine {
+            proving: None, best, slow: vec![],
             mgr, cams, phone, shared, tx, want: None, dev: None, ses: None, setup: None, last: None, old: vec![], serial: 0, running: String::new(), sent: 0, pending: VecDeque::new(), before: None,
             seen: Seen::default(), aimed: 0, aim_at: 0, recording: None, next_lapse: 0, lapses: 0, retry: 0, fails: 0, beats: vec![], skip: 0,
         };
@@ -698,8 +726,14 @@ impl Engine {
             }
             Msg::Gone(s, e) if s == now || self.ses.is_none() => {
                 log::warn!("camera gone ({e})");
+                let proving = self.proving.take().is_some() && e > 0;
                 self.close(true);
                 self.retry = clock::us() + SEC;
+                if proving {
+                    // That way was too much for the driver. The next one, without a word.
+                    self.skip += 1;
+                    return;
+                }
                 self.trouble(if e == 0 { tr("Another app is using the camera", "Kamera sedang dipakai aplikasi lain") } else { tr("The camera stopped and is starting again", "Kamera terhenti dan sedang dimulai lagi") });
             }
             Msg::Filmed(r, uri) => match r {
@@ -723,6 +757,7 @@ impl Engine {
                 self.finish();
                 self.close(true);
             }
+            self.proving = None;
             return;
         }
         let setup = Setup::of(&w);
@@ -746,6 +781,11 @@ impl Engine {
         if self.ses.is_none() {
             return;
         }
+        if self.proving.is_some_and(|t| now - t > 4 * SEC) && self.recording.is_none() {
+            log::warn!("session {}: no pictures", self.serial);
+            self.next_way();
+            return;
+        }
         self.aim(&w, now);
         // More often than the camera takes pictures would only fill its queue.
         if now - self.sent > 14_000
@@ -767,11 +807,17 @@ impl Engine {
     /// Some drivers take a session for 60 pictures a second and then give 30. That shows in the
     /// first second; the next plan gets its turn then, before anything is recorded.
     fn pace(&mut self, time: i64) {
-        const FIRST: usize = 20;
-        const LAST: usize = 60;
+        const FIRST: usize = 12;
+        const LAST: usize = 42;
         let Some(s) = &self.ses else { return };
-        let Some(want) = s.plan.film.filter(|f| !s.plan.live && f.fps >= 50) else { return };
-        if self.beats.len() >= LAST || self.recording.is_some() || self.beats.last().is_some_and(|b| time <= *b) {
+        let Some(want) = s.plan.film.filter(|f| !s.plan.live && f.fps >= 50 && self.proving.is_some()) else { return };
+        if self.recording.is_some() {
+            // Not while filming, and not across it either.
+            self.beats.clear();
+            self.proving = Some(clock::us());
+            return;
+        }
+        if self.beats.last().is_some_and(|b| time <= *b) {
             return;
         }
         self.beats.push(time);
@@ -779,11 +825,29 @@ impl Engine {
             return;
         }
         let rate = (LAST - 1 - FIRST) as f64 * 1e9 / (time - self.beats[FIRST]) as f64;
-        log::info!("session {}: {rate:.1} pictures a second, {} wanted", self.serial, want.fps);
+        let way = format!("{:?}", s.plan.way);
+        log::info!("session {}: {rate:.1} pictures a second, {} wanted, {way}", self.serial, want.fps);
         if rate < want.fps as f64 * 0.85 {
-            self.skip += 1;
-            self.setup = None;
+            self.next_way();
+            return;
         }
+        self.proving = None;
+        if self.cam(self.setup.as_ref().map_or(0, |s| s.lens)).sixty.is_none() {
+            return;
+        }
+        // From here on this one is the first in the row.
+        self.skip = 0;
+        if self.best != way {
+            if let Err(e) = std::fs::write(self.phone.file("sixty"), &way) {
+                log::warn!("sixty: {e}");
+            }
+            self.best = way;
+        }
+    }
+    fn next_way(&mut self) {
+        (self.proving, self.setup) = (None, None);
+        self.skip += 1;
+        self.beats.clear();
     }
 
     // ------------------------------------------------------------------ sessions
@@ -825,14 +889,25 @@ impl Engine {
         if w.mode.films() {
             let mut speeds = vec![w.film.fps];
             speeds.extend([60, 30].into_iter().filter(|f| *f < w.film.fps));
+            speeds.retain(|f| !self.slow.contains(&(w.lens, Film { fps: *f, ..w.film })));
             for fps in speeds {
                 let film = Spec { w: w.film.w, h: w.film.h, fps };
                 let still = k.lens.photos.iter().map(|p| (p.0 as i32, p.1 as i32)).find(|p| p.0 <= film.w as i32 + 300);
                 let size = c.has(cams::JPEG, film.w as i32, film.h as i32).then_some((film.w as i32, film.h as i32)).or(still);
                 let size = size.filter(|_| fps < 60);
+                // Behind the maker's switch the plain ranges say nothing: every way is tried.
+                if fps == 60 && c.sixty.is_some() {
+                    for way in camera::lens::ways(k.doors.len(), c.xiaomi, w.steady && k.lens.steady, &self.best) {
+                        let c = k.door(way.door);
+                        if c.has(cams::PRIVATE, film.w as i32, film.h as i32) {
+                            v.push(Plan { view: self.view(c, 16.0 / 9.0, 1920, fps), jpeg: None, raw: None, film: Some(film), live: false, way });
+                        }
+                    }
+                    continue;
+                }
                 for (wide, jpeg) in [(1920, size), (1920, None), (1280, None), (720, None)] {
                     let view = self.view(c, 16.0 / 9.0, wide, fps);
-                    let p = Plan { view, jpeg, raw: None, film: Some(film), live: false };
+                    let p = Plan { view, jpeg, raw: None, film: Some(film), live: false, way: PLAIN };
                     if v.last().is_none_or(|l: &Plan| (l.view, l.jpeg) != (p.view, p.jpeg)) || v.last().is_some_and(|l| l.film != p.film) {
                         v.push(p);
                     }
@@ -845,16 +920,24 @@ impl Engine {
         let a = ratio(size);
         let live = c.streams.iter().filter(|s| s.0 == cams::PRIVATE && s.1 <= 1920 && (ratio((s.1, s.2)) - a).abs() < 0.03).max_by_key(|s| s.1).map(|s| Spec { w: s.1 as u32, h: s.2 as u32, fps: 30 });
         for (wide, raw, live) in [(1600, raw, live.filter(|_| w.live)), (1600, None, live.filter(|_| w.live)), (1600, raw, None), (1600, None, None), (1280, None, None), (720, None, None)] {
-            v.push(Plan { view: self.view(c, a, wide, 24), jpeg: Some(size), raw, film: live, live: live.is_some() });
+            v.push(Plan { view: self.view(c, a, wide, 24), jpeg: Some(size), raw, film: live, live: live.is_some(), way: PLAIN });
         }
         v
     }
     fn open(&mut self, w: &Want, setup: Setup) -> Result<()> {
-        if self.dev.as_ref().is_some_and(|d| d.lens != w.lens) {
-            self.close(true);
-        } else {
-            self.close(false);
+        let plans = self.plans(w);
+        // The quick plans come first; with all of them too slow, they are not tried again.
+        if let Some((f, _)) = setup.film
+            && self.skip > 0
+            && plans.get(self.skip).is_some_and(|p| p.film.is_some_and(|p| p.fps < f.fps))
+            && f.fps == 60
+        {
+            self.slow.push((w.lens, f));
+            self.skip = 0;
+            return self.open(w, setup);
         }
+        let door = plans.get(self.skip).map_or(0, |p| p.way.door);
+        self.close(self.dev.as_ref().is_some_and(|d| (d.lens, d.door) != (w.lens, door)));
         self.serial += 1;
         self.beats.clear();
         let k = self.cams.clone();
@@ -862,22 +945,22 @@ impl Engine {
         let about = About { lens: w.lens, serial: self.serial, turn: k.cam.turn, mirror: k.lens.front, base: k.lens.base };
         let c: &'static Ctx = Box::leak(Box::new(Ctx { serial: self.serial, tx: self.tx.clone(), shared: self.shared.clone(), phone: self.phone.clone(), about, watch: Default::default(), closed: RwLock::new(false) }));
         let t0 = clock::us();
-        if self.dev.is_none() {
-            let id = CString::new(k.lens.id.as_str())?;
-            let mut cb = sys::ACameraDevice_StateCallbacks { context: c as *const Ctx as *mut c_void, onDisconnected: Some(on_gone), onError: Some(on_error) };
-            let mut d = null_mut();
-            // SAFETY: the callbacks are copied by the camera service.
-            let r = unsafe { sys::ACameraManager_openCamera(self.mgr.0.as_ptr(), id.as_ptr(), &mut cb, &mut d) };
-            ensure!(r.0 == 0 && !d.is_null(), "{}", match r.0 {
-                -10010 | -10011 => tr("another app is using it", "sedang dipakai aplikasi lain").to_owned(),
-                -10012 | -10013 => tr("not allowed", "tidak diizinkan").to_owned(),
-                e => format!("{e}"),
-            });
-            self.dev = Some(Device { ptr: d, lens: w.lens });
-        }
         let mut last = anyhow::anyhow!("no way to set it up");
-        let plans = self.plans(w);
         for (i, p) in plans.into_iter().enumerate().skip(self.skip) {
+            if self.dev.as_ref().is_some_and(|d| d.door != p.way.door) {
+                self.dev = None;
+            }
+            if self.dev.is_none() {
+                match self.device(w.lens, p.way.door, c) {
+                    Ok(d) => self.dev = Some(d),
+                    Err(e) if p.way.door > 0 => {
+                        log::warn!("door {}: {e:#}", p.way.door);
+                        last = e;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             match self.build(w, &p, c) {
                 Ok(s) => {
                     log::info!("session {} lens {} plan {i}: {p:?} in {} ms", self.serial, k.lens.id, (clock::us() - t0) / 1000);
@@ -888,6 +971,11 @@ impl Engine {
                     }
                     if w.live && !p.live {
                         self.trouble(tr("Live Photo is not possible together with this setting", "Live Photo tidak bisa bersama setelan ini"));
+                    }
+                    self.proving = p.film.filter(|f| f.fps >= 50 && !p.live).map(|_| clock::us());
+                    if self.proving.is_some() {
+                        // Those before it were refused outright.
+                        self.skip = i;
                     }
                     self.ses = Some(s);
                     self.setup = Some(setup);
@@ -905,6 +993,23 @@ impl Engine {
         }
         Err(last)
     }
+    fn device(&self, lens: usize, door: usize, c: &'static Ctx) -> Result<Device> {
+        let id = CString::new(self.cams[lens].door(door).id.as_str())?;
+        let mut cb = sys::ACameraDevice_StateCallbacks { context: c as *const Ctx as *mut c_void, onDisconnected: Some(on_gone), onError: Some(on_error) };
+        let mut d = null_mut();
+        // SAFETY: the callbacks are copied by the camera service.
+        let r = unsafe { sys::ACameraManager_openCamera(self.mgr.0.as_ptr(), id.as_ptr(), &mut cb, &mut d) };
+        ensure!(r.0 == 0 && !d.is_null(), "{}", match r.0 {
+            -10010 | -10011 => tr("another app is using it", "sedang dipakai aplikasi lain").to_owned(),
+            -10012 | -10013 => tr("not allowed", "tidak diizinkan").to_owned(),
+            e => format!("{e}"),
+        });
+        Ok(Device { ptr: d, lens, door })
+    }
+    /// The camera that is open, for this lens.
+    fn cam(&self, lens: usize) -> &Cam {
+        self.cams[lens].door(self.dev.as_ref().map_or(0, |d| d.door))
+    }
     fn build(&self, w: &Want, p: &Plan, c: &'static Ctx) -> Result<Session> {
         let Some(d) = &self.dev else { bail!("closed") };
         let view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
@@ -916,13 +1021,13 @@ impl Engine {
         // The frame rate is part of the setup: many drivers plan their buffers and clocks by it.
         let first = Request::new(d, if s.tape.is_some() { 3 } else { 1 }, &[])?;
         self.dress(&first, w, &s, false);
-        if self.cams[w.lens].cam.sixty.is_some() && s.fps == 60 {
+        if s.fps == 60 {
             // SAFETY: only asks; the entry is not kept.
-            let on = unsafe {
+            let read = |t: u32| unsafe {
                 let mut e: sys::ACameraMetadata_const_entry = std::mem::zeroed();
-                sys::ACaptureRequest_getConstEntry(first.0, cams::tag::MTK_SIXTY, &mut e).0 == 0 && e.count == 1 && *e.data.i32_ == 1
+                (sys::ACaptureRequest_getConstEntry(first.0, t, &mut e).0 == 0 && e.count == 1).then(|| *e.data.i32_)
             };
-            log::info!("switch for 60 pictures a second: {}", if on { "on" } else { "refused by Android" });
+            log::info!("asking camera {} for 60 pictures a second: switch {:?}, usage {:x?}", self.cam(w.lens).id, read(cams::tag::MTK_SIXTY), read(cams::tag::XIAOMI_USAGE));
         }
         // SAFETY: container and outputs are freed again on every way out; the callbacks are copied.
         unsafe {
@@ -950,12 +1055,12 @@ impl Engine {
     // ------------------------------------------------------------------ settings
     /// Degrees a picture has to be turned clockwise to be upright, with the phone held as it is.
     fn upright(&self, w: &Want) -> i32 {
-        let c = &self.cams[w.lens].cam;
+        let c = self.cam(w.lens);
         (c.turn + if c.facing == 0 { -w.turn } else { w.turn }).rem_euclid(360)
     }
     fn dress(&self, r: &Request, w: &Want, s: &Session, still: bool) {
         let k = &self.cams[w.lens];
-        let c = &k.cam;
+        let c = self.cam(w.lens);
         let film = s.tape.is_some() && !s.plan.live;
         r.u8(T::ACAMERA_CONTROL_MODE, 1);
         if c.zoom.1 > c.zoom.0 {
@@ -982,6 +1087,12 @@ impl Engine {
         if film && c.sixty.is_some() {
             r.i32s(T(cams::tag::MTK_SIXTY), &[(s.fps == 60 && range.1 == 60) as i32]);
         }
+        if let Some(u) = s.plan.way.usage {
+            let r = r.i32s(T(cams::tag::XIAOMI_USAGE), &[u]);
+            if r != 0 {
+                log::warn!("usage {u:x} refused ({r})");
+            }
+        }
         // Where to look.
         let tapped = w.point.is_some() && k.lens.focus;
         let af = if tapped { 1 } else if film && c.af.contains(&3) { 3 } else if c.af.contains(&4) { 4 } else { c.af.first().copied().unwrap_or(0) };
@@ -1001,7 +1112,7 @@ impl Engine {
             r.u8(T::ACAMERA_LENS_OPTICAL_STABILIZATION_MODE, 1);
         }
         // Mode 2 steadies what is seen as well, so that the film looks like the screen.
-        let steady = [2, 1].into_iter().find(|m| c.vstab.contains(m)).filter(|_| film && w.steady).unwrap_or(0);
+        let steady = [2, 1].into_iter().find(|m| c.vstab.contains(m)).filter(|_| film && w.steady && s.plan.way.steady).unwrap_or(0);
         r.u8(T::ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE, steady as u8);
         if still {
             r.i32s(T::ACAMERA_JPEG_ORIENTATION, &[self.upright(w)]);
@@ -1013,7 +1124,7 @@ impl Engine {
     }
     /// A spot of the upright picture as an area of the sensor.
     fn area(&self, w: &Want, s: &Session, u: f32, v: f32) -> [i32; 5] {
-        let c = &self.cams[w.lens].cam;
+        let c = self.cam(w.lens);
         let (x, y) = camera::rig::on_sensor(u, v, c.turn, c.facing == 0);
         let (aw, ah) = (c.array.0 as f32, c.array.1 as f32);
         // The preview is cut out of the middle of the sensor.

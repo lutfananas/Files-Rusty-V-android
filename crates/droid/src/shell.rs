@@ -8,7 +8,7 @@ use lumina::gfx::Renderer;
 use lumina::ui::Phase;
 use ndk::native_window::{FrameRateCompatibility, NativeWindow};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -100,6 +100,16 @@ struct Beat {
 }
 /// Nanoseconds between two refreshes, as the system last said. It changes while an app runs.
 static PERIOD: AtomicI64 = AtomicI64::new(0);
+/// The panel's fastest mode: its number and, as bits, its rate.
+static BEST: (AtomicI32, AtomicU32) = (AtomicI32::new(0), AtomicU32::new(0));
+pub fn best() -> (i32, f32) {
+    (BEST.0.load(Relaxed), f32::from_bits(BEST.1.load(Relaxed)))
+}
+/// Pictures a second the screen shows now, and could show at most. Zero while not known.
+pub fn rates() -> (f32, f32) {
+    let p = PERIOD.load(Relaxed);
+    (if p > 0 { (1e9 / p as f64) as f32 } else { 0.0 }, best().1)
+}
 unsafe extern "C" fn on_rate(period: i64, _: *mut c_void) {
     PERIOD.store(period, Relaxed);
 }
@@ -228,6 +238,8 @@ fn dress(e: &Env) {
             }
             env.delete_local_ref(m)?;
         }
+        BEST.0.store(best.0, Relaxed);
+        BEST.1.store(best.2.to_bits(), Relaxed);
         let w = obj(env, act, "getWindow", "()Landroid/view/Window;", &[])?;
         let a = obj(env, &w, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;", &[])?;
         env.set_field(&a, "preferredDisplayModeId", "I", JValue::Int(best.0))?;

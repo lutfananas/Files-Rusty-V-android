@@ -4,6 +4,7 @@
 pub mod cams;
 pub mod jvm;
 pub mod media;
+pub mod rate;
 pub mod shell;
 pub mod tilt;
 pub use android_activity;
