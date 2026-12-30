@@ -89,24 +89,19 @@ impl Rig for Rigged {
 #[derive(Default)]
 struct Pulse {
     since: f64,
-    last: f64,
-    drawn: u32,
-    late: u32,
 }
 impl Pulse {
-    fn beat(&mut self, shared: &Shared) {
+    fn beat(&mut self, shared: &Shared, gpu: f64) {
         let now = droid::shell::clock();
-        // Later than one and a half refreshes of a screen with 120.
-        self.late += (now - self.last > 0.0125) as u32;
-        (self.last, self.drawn) = (now, self.drawn + 1);
         let secs = now - self.since;
         if secs > 10.0 {
             let c = std::mem::take(&mut *shared.cost.lock().unwrap());
+            let s = droid::shell::spent();
             if secs < 12.0 {
                 let ms = |t: f64, n: u32| t * 1000.0 / n.max(1) as f64;
-                droid::log::info!("screen: {:.1} drawn a second, {} of {} late; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each, zoom wrong by {:.3}", self.drawn as f64 / secs, self.late, self.drawn, c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen), c.wrong);
+                droid::log::info!("screen: {:.1} drawn a second, {} of {} late, processor {:.1} ms (worst {:.1}), graphics {:.1} ms, waiting {:.1} ms; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each, zoom wrong by {:.3}", s.drawn as f64 / secs, s.late, s.drawn, ms(s.cpu, s.drawn), s.worst * 1e3, gpu * 1e3, ms(s.wait, s.drawn), c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen), c.wrong);
             }
-            *self = Pulse { since: now, last: now, ..Default::default() };
+            self.since = now;
         }
     }
 }
@@ -143,11 +138,13 @@ impl Camera {
     }
 }
 impl Host for Camera {
+    // The camera's own pictures cost extra time, so now and then one takes longer than a refresh.
+    const DEEP: u32 = 3;
     fn gpu(&self) -> &Renderer {
         &self.app.gpu
     }
     fn frame(&mut self, s: Slot) -> bool {
-        self.pulse.beat(&self.shared);
+        self.pulse.beat(&self.shared, self.app.gpu.spent());
         let on = droid::shell::clock() * 1e3 - (self.shared.last.load(Relaxed) as f64) < 300.0;
         match self.keeper.watch(on) {
             Some(News::Asking) => self.say(tr("This ROM slows the screen to 60 Hz while the camera runs. Allow root to keep 120 Hz.", "ROM ini menurunkan layar ke 60 Hz saat kamera aktif. Izinkan root agar tetap 120 Hz.")),
@@ -210,6 +207,8 @@ fn android_main(droid: AndroidApp) {
         let link = Rc::<RefCell<Link>>::default();
         let rig = Rigged { link: link.clone(), shared: shared.clone(), phone: phone.clone() };
         let app = App::new(gpu, Box::new(rig), &["/system/fonts"]);
+        // After the app has started its helpers, as they take over how eager this one is.
+        droid::shell::eager(-10);
         Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), phone, shared, link, asked: false, keeper }
     });
     if let Err(e) = r {

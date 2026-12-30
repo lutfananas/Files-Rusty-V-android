@@ -93,7 +93,7 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 |---|---|
 | Modes | Time-lapse, slo-mo, video, photo, portrait, panorama; hold the shutter for a film, drag it for a burst |
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
-| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the maker's number for 60 fps filming, without steadying), each is measured for about a second, and the first that really gives 60 is remembered. If none does, the app films at 30 and says so |
+| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the maker's number for 60 fps filming, without steadying), each is measured for about a second, and the first that really gives 60 is remembered for each size. Such a session is always the first one after opening the camera, as the driver gives every later one 30; a recording waits until the session has proven itself (under a second). If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
 
@@ -107,6 +107,11 @@ Zooming: fingers, wheel and buttons only set where the zoom shall go; what is sh
 wider picture ahead of time. Drivers say which zoom a picture has, often a few pictures early or late, so
 it is measured from the pictures themselves (`flow::Watch`). In the lab, with a finger leaping ten times a second, the largest change of
 speed between two refreshes went from 10 – 19 % to about 0.5 % (`shots … zoom`).
+
+Drawing at 120: the drawing thread and the graphics chip both report their times to Android's performance
+service, and more than they took after a missed refresh, so that the clocks go up. The last part of a
+picture is drawn straight onto the screen. `adb logcat -s LuminaCamera` tells every ten seconds where the time
+went (processor, graphics chip, waiting).
 
 Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/droid/src/rate.rs`
 watches for that and tries, one after the other, three ways a window may ask for its rate, then root

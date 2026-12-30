@@ -215,17 +215,21 @@ pub struct Way {
     pub usage: Option<i32>,
     /// False leaves the steadying off, whatever the owner wished.
     pub steady: bool,
+    /// With a 4K output beside the film that nobody asks pictures of. Some drivers choose the
+    /// quick mode of the sensor only for a session that could film in 4K.
+    pub big: bool,
 }
-pub const PLAIN: Way = Way { door: 0, usage: None, steady: true };
+pub const PLAIN: Way = Way { door: 0, usage: None, steady: true, big: false };
 /// Xiaomi's numbers for filming with 60 pictures a second, and for filming at all.
 const XIAOMI_60: i32 = 0x803c;
 const XIAOMI_FILM: i32 = 0x8004;
-/// `doors`: how many single cameras can do it. `best`: what worked before, as text, comes first.
-pub fn ways(doors: usize, xiaomi: bool, steady: bool, best: &str) -> Vec<Way> {
+/// `doors`: how many single cameras can do it. `big`: a 4K output may help. `best`: what worked
+/// before, as text, comes first.
+pub fn ways(doors: usize, xiaomi: bool, steady: bool, big: bool, best: &str) -> Vec<Way> {
     let usages: &[Option<i32>] = if xiaomi { &[Some(XIAOMI_60), None, Some(XIAOMI_FILM)] } else { &[None] };
-    let mut v: Vec<Way> = (1..=doors).chain([0]).flat_map(|door| usages.iter().map(move |u| Way { door, usage: *u, steady: true })).collect();
+    let mut v: Vec<Way> = (1..=doors).chain([0]).flat_map(|door| [false, true].into_iter().filter(move |b| big || !b).flat_map(move |big| usages.iter().map(move |u| Way { door, usage: *u, steady: true, big }))).collect();
     if steady {
-        v.push(Way { door: doors.min(1), usage: None, steady: false });
+        v.push(Way { door: doors.min(1), usage: None, steady: false, big: false });
     }
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
@@ -340,13 +344,16 @@ pub(crate) mod tests {
     }
     #[test]
     fn ways_in_order() {
-        assert_eq!(ways(0, false, false, ""), [PLAIN]);
-        let v = ways(1, true, true, "");
-        assert_eq!((v.len(), v[0]), (7, Way { door: 1, usage: Some(0x803c), steady: true }));
+        assert_eq!(ways(0, false, false, false, ""), [PLAIN]);
+        let v = ways(1, true, true, false, "");
+        assert_eq!((v.len(), v[0]), (7, Way { door: 1, usage: Some(0x803c), steady: true, big: false }));
         let last = *v.last().unwrap();
         assert!(!last.steady && last.door == 1);
         // What worked before goes first, the others keep their order.
-        let w = ways(1, true, true, &format!("{:?}", v[4]));
+        let w = ways(1, true, true, false, &format!("{:?}", v[4]));
         assert_eq!((w[0], w[1], w[4], w[5], w.len()), (v[4], v[0], v[3], v[5], 7));
+        // The 4K output beside comes after the plain ones, but before another camera is opened.
+        let b = ways(1, true, true, true, "");
+        assert_eq!((b.len(), b[2].big, b[3], b[6].door), (13, false, Way { big: true, ..v[0] }, 0));
     }
 }

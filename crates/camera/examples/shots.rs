@@ -265,6 +265,22 @@ fn main() {
             (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
         }
     }
+    if go("cost") {
+        // Processor time of the drawing thread alone, at a phone's size: with and without a new picture.
+        let own = || std::fs::read_to_string("/proc/thread-self/schedstat").ok().and_then(|s| s.split(' ').next()?.parse::<f64>().ok()).unwrap_or(0.0) / 1e6;
+        (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (1 << 30, 8_333_333);
+        let mut all: Vec<f64> = (0..60)
+            .map(|_| {
+                p.t += 1.0 / 120.0;
+                let was = own();
+                p.app.frame(1268, 2756, 3.154, p.t, 44.0, 24.0, None);
+                own() - was
+            })
+            .collect();
+        all.sort_by(f64::total_cmp);
+        println!("processor for a frame: {:.2} ms, slowest {:.2} ms", all[all.len() / 2], all[all.len() - 2]);
+        (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
+    }
     if go("zoom") {
         // Two fingers in leaps, ten a second, first apart, then together again. How much larger do
         // things get from one refresh of the screen to the next, in thousandths?

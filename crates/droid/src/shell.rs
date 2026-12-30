@@ -49,6 +49,14 @@ pub fn clock() -> f64 {
     t.tv_sec as f64 + t.tv_nsec as f64 * 1e-9
 }
 
+/// How eagerly the calling thread gets a processor: -10 for the one that draws, 0 for others.
+pub fn eager(n: i32) {
+    // SAFETY: plain system call; 0 is the calling thread.
+    if unsafe { libc::setpriority(libc::PRIO_PROCESS as _, 0, n) } != 0 {
+        log::warn!("priority {n}: {}", std::io::Error::last_os_error());
+    }
+}
+
 /// The window's swapchain. Gone while the app is in the background.
 struct Screen {
     surface: wgpu::Surface<'static>,
@@ -66,7 +74,7 @@ impl Screen {
             })
         }?)
     }
-    fn new(gpu: &Renderer, surface: wgpu::Surface<'static>, window: NativeWindow) -> Result<Self> {
+    fn new(gpu: &Renderer, surface: wgpu::Surface<'static>, window: NativeWindow, deep: u32) -> Result<Self> {
         let caps = surface.get_capabilities(&gpu.adapter);
         let format = caps.formats.iter().copied().find(|f| matches!(f, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm)).or(caps.formats.first().copied()).context("no surface format")?;
         let config = wgpu::SurfaceConfiguration {
@@ -75,7 +83,7 @@ impl Screen {
             width: window.width().max(1) as u32,
             height: window.height().max(1) as u32,
             present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: deep,
             alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
             color_space: Default::default(),
@@ -138,7 +146,29 @@ struct Hint {
     session: *mut c_void,
     aim: unsafe extern "C" fn(*mut c_void, i64) -> i32,
     took: unsafe extern "C" fn(*mut c_void, i64) -> i32,
+    both: Option<Both>,
     period: f64,
+}
+/// The same with the graphics chip's share, from Android 15 on.
+struct Both {
+    work: *mut c_void,
+    /// Start, all, processor, graphics chip.
+    set: [unsafe extern "C" fn(*mut c_void, i64); 4],
+    took: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
+}
+impl Both {
+    fn new() -> Option<Self> {
+        // SAFETY: names and signatures as in <android/performance_hint.h>.
+        unsafe {
+            let f = |n: &std::ffi::CStr| Some(libc::dlsym(libc::RTLD_DEFAULT, n.as_ptr())).filter(|p| !p.is_null());
+            let set = |n| Some(std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, i64)>(f(n)?));
+            let set = [set(c"AWorkDuration_setWorkPeriodStartTimestampNanos")?, set(c"AWorkDuration_setActualTotalDurationNanos")?, set(c"AWorkDuration_setActualCpuDurationNanos")?, set(c"AWorkDuration_setActualGpuDurationNanos")?];
+            let took = std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32>(f(c"APerformanceHint_reportActualWorkDuration2")?);
+            let create: unsafe extern "C" fn() -> *mut c_void = std::mem::transmute(f(c"AWorkDuration_create")?);
+            let work = create();
+            (!work.is_null()).then_some(Both { work, set, took })
+        }
+    }
 }
 impl Hint {
     fn new(period: f64) -> Option<Self> {
@@ -154,19 +184,46 @@ impl Hint {
                 return None;
             }
             let session = create(m, &libc::gettid(), 1, (period * 0.6e9) as i64);
-            (!session.is_null()).then_some(Hint { session, aim, took, period })
+            (!session.is_null()).then(|| Hint { session, aim, took, both: Both::new(), period })
         }
     }
-    fn drew(&mut self, secs: f64, period: f64) {
+    /// `start` of the drawing, seconds it took the processor and, if known, the graphics chip.
+    fn drew(&mut self, start: f64, secs: f64, gpu: f64, period: f64) {
         // SAFETY: as in `new`; both numbers are above zero.
         unsafe {
             if period != self.period {
                 self.period = period;
                 (self.aim)(self.session, (period * 0.6e9) as i64);
             }
-            (self.took)(self.session, ((secs * 1e9) as i64).max(1));
+            let ns = |s: f64| ((s * 1e9) as i64).max(1);
+            if let Some(b) = self.both.as_ref().filter(|_| gpu > 0.0) {
+                for (set, v) in b.set.iter().zip([start, secs + gpu, secs, gpu]) {
+                    set(b.work, ns(v));
+                }
+                if (b.took)(self.session, b.work) == 0 {
+                    return;
+                }
+                self.both = None;
+            }
+            (self.took)(self.session, ns(secs.max(gpu)));
         }
     }
+}
+
+/// Where the time of the drawing thread went, in seconds since this was last taken.
+#[derive(Default, Clone, Copy)]
+pub struct Spent {
+    /// Until the screen took back a picture to draw into.
+    pub wait: f64,
+    pub cpu: f64,
+    /// Pictures drawn right after another, and how many of those missed a refresh.
+    pub drawn: u32,
+    pub late: u32,
+    pub worst: f64,
+}
+static SPENT: Mutex<Spent> = Mutex::new(Spent { wait: 0.0, cpu: 0.0, drawn: 0, late: 0, worst: 0.0 });
+pub fn spent() -> Spent {
+    std::mem::take(&mut *SPENT.lock().unwrap())
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -186,6 +243,9 @@ pub struct Slot<'a> {
     pub out: (&'a wgpu::TextureView, wgpu::TextureFormat),
 }
 pub trait Host {
+    /// Pictures that may wait for the screen. More of them forgive a slow one now and then, but
+    /// what is shown is that much older.
+    const DEEP: u32 = 2;
     fn gpu(&self) -> &Renderer;
     /// True while something moves.
     fn frame(&mut self, s: Slot) -> bool;
@@ -290,6 +350,8 @@ pub fn run<H: Host>(droid: AndroidApp, make: impl FnOnce(Renderer, Env) -> H) ->
     }
     let mut hint = Hint::new(beat.period);
     let (mut running, mut alive, mut dirty) = (false, true, true);
+    // Start of the picture before, if this one follows it without a rest.
+    let mut before = None;
     dress(&env);
     while alive {
         let wait = (screen.is_some() && running && dirty).then_some(Duration::ZERO);
@@ -330,7 +392,7 @@ pub fn run<H: Host>(droid: AndroidApp, make: impl FnOnce(Renderer, Env) -> H) ->
                 }
                 app = Some(a);
             }
-            screen = Some(Screen::new(app.as_ref().context("no app")?.gpu(), surface, window)?);
+            screen = Some(Screen::new(app.as_ref().context("no app")?.gpu(), surface, window, H::DEEP)?);
             poll_insets(&env, &insets);
             dirty = true;
         }
@@ -343,8 +405,10 @@ pub fn run<H: Host>(droid: AndroidApp, make: impl FnOnce(Renderer, Env) -> H) ->
         let scale = if short / density < 600.0 { short / 402.0 } else { density * 1.08 };
         dirty |= input(&env, a, scale);
         if !running || !dirty {
+            before = None;
             continue;
         }
+        let asked = clock();
         use wgpu::CurrentSurfaceTexture as C;
         let frame = match s.surface.get_current_texture() {
             C::Success(f) | C::Suboptimal(f) => f,
@@ -361,10 +425,24 @@ pub fn run<H: Host>(droid: AndroidApp, make: impl FnOnce(Renderer, Env) -> H) ->
         let view = frame.texture.create_view(&Default::default());
         let [t, b] = *insets.lock().unwrap();
         let start = clock();
+        // The fingers have moved on while this waited for the screen.
+        input(&env, a, scale);
         dirty = a.frame(Slot { w, h, scale, time: beat.next(start), top: (t as f32 / scale).max(14.0), bottom: b as f32 / scale, out: (&view, s.config.format) });
         a.gpu().dev.queue.present(frame);
+        let (cpu, period) = (clock() - start, beat.period);
+        let late = before.is_some_and(|b: f64| start - b > period * 1.5);
+        {
+            let mut s = SPENT.lock().unwrap();
+            (s.wait, s.cpu, s.worst) = (s.wait + start - asked, s.cpu + cpu, s.worst.max(cpu));
+            (s.drawn, s.late) = (s.drawn + 1, s.late + late as u32);
+        }
+        before = dirty.then_some(start);
         if let Some(h) = &mut hint {
-            h.drew(clock() - start, beat.period);
+            // A missed refresh is what counts in the end: then all has to run faster, whichever
+            // part of it was the slow one.
+            let least = if late { period } else { 0.0 };
+            let gpu = a.gpu().spent();
+            h.drew(start, cpu.max(least), if gpu > 0.0 { gpu.max(least) } else { 0.0 }, period);
         }
     }
     Ok(())

@@ -281,6 +281,8 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     let mut k = c.shared.cost.lock().unwrap();
     (k.came, k.measuring, k.wrong) = (k.came + 1, k.measuring + droid::shell::clock() - start, k.wrong.max(wrong));
 }
+/// For an output that is only there for show.
+unsafe extern "C" fn on_nothing(_: *mut c_void, _: *mut sys::AImageReader) {}
 unsafe extern "C" fn on_jpeg(p: *mut c_void, r: *mut sys::AImageReader) {
     let c = unsafe { ctx(p) };
     let closed = c.closed.read().unwrap();
@@ -333,8 +335,8 @@ impl Reader {
         // SAFETY: the reader is owned by the result; the listener's context is never freed.
         unsafe {
             let mut r = null_mut();
-            // 3: the processor reads it often.
-            let s = sys::AImageReader_newWithUsage(w, h, format, 3, most, &mut r);
+            // 3: the processor reads it often. Else: for the film encoder.
+            let s = sys::AImageReader_newWithUsage(w, h, format, if format == cams::PRIVATE { 1 << 16 } else { 3 }, most, &mut r);
             ensure!(s.0 == 0 && !r.is_null(), "no buffers for {w}x{h} ({})", s.0);
             let mut me = Reader(r, null_mut());
             let mut l = sys::AImageReader_ImageListener { context: c as *const Ctx as *mut c_void, onImageAvailable: Some(f) };
@@ -365,6 +367,12 @@ struct Plan {
     live: bool,
     way: Way,
 }
+impl Plan {
+    /// Has to give more pictures than the driver may be willing to.
+    fn quick(&self) -> bool {
+        !self.live && self.film.is_some_and(|f| f.fps >= 50)
+    }
+}
 /// The settings that need a new session when they change.
 #[derive(Clone, Debug, PartialEq)]
 struct Setup {
@@ -387,6 +395,8 @@ struct Session {
     jpeg: Option<Reader>,
     raw: Option<Reader>,
     tape: Option<Tape>,
+    /// Never gets a picture, see [`Way::big`].
+    _big: Option<Reader>,
     plan: Plan,
     ctx: &'static Ctx,
     /// Pictures per second.
@@ -409,6 +419,8 @@ struct Device {
     ptr: *mut sys::ACameraDevice,
     lens: usize,
     door: usize,
+    /// It has had a session already.
+    used: std::cell::Cell<bool>,
 }
 impl Drop for Device {
     fn drop(&mut self) {
@@ -633,25 +645,30 @@ pub struct Engine {
     skip: usize,
     /// Since when a session has to prove that it is quick enough.
     proving: Option<i64>,
-    /// The way to 60 pictures a second that worked, kept from run to run.
+    /// The ways to 60 pictures a second that worked, kept from run to run: a line for each size.
     best: String,
+    /// Recording was asked for, but the session is still being tried.
+    armed: Option<i64>,
     /// Lens and film for which none did.
     slow: Vec<(usize, Film)>,
 }
 
 const SEC: i64 = 1_000_000;
+const BIG: (i32, i32) = (3840, 2160);
 impl Engine {
     pub fn start(cams: Arc<Vec<Known>>, phone: Arc<Phone>, shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<std::thread::JoinHandle<()>> {
         let Some(mgr) = Manager::new() else { bail!("no camera service") };
         let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default();
         let mut e = Engine {
-            proving: None, best, slow: vec![],
+            proving: None, best, armed: None, slow: vec![],
             mgr, cams, phone, shared, tx, want: None, dev: None, ses: None, setup: None, last: None, old: vec![], serial: 0, running: String::new(), sent: 0, pending: VecDeque::new(), before: None,
             seen: Seen::default(), aimed: 0, aim_at: 0, recording: None, next_lapse: 0, lapses: 0, retry: 0, fails: 0, beats: vec![], skip: 0,
         };
         Ok(std::thread::Builder::new().name("camera".into()).spawn(move || e.run(&rx))?)
     }
     fn run(&mut self, rx: &Receiver<Msg>) {
+        // Its helpers, which measure the pictures, start with the same.
+        droid::shell::eager(-4);
         loop {
             let first = rx.recv_timeout(Duration::from_millis(if self.pending.is_empty() && self.old.is_empty() && self.recording.is_none() { 200 } else { 12 }));
             if matches!(first, Err(RecvTimeoutError::Disconnected)) {
@@ -764,7 +781,7 @@ impl Engine {
                 self.finish();
                 self.close(true);
             }
-            self.proving = None;
+            (self.proving, self.armed) = (None, None);
             return;
         }
         let setup = Setup::of(&w);
@@ -793,6 +810,12 @@ impl Engine {
             self.next_way();
             return;
         }
+        if self.armed.is_some_and(|t| self.proving.is_none() || now - t > 3 * SEC)
+            && let Err(e) = self.record()
+        {
+            log::error!("camera: {e:#}");
+            self.trouble(&format!("{e}"));
+        }
         self.aim(&w, now);
         // More often than the camera takes pictures would only fill its queue.
         if now - self.sent > 14_000
@@ -815,9 +838,9 @@ impl Engine {
     /// first second; the next plan gets its turn then, before anything is recorded.
     fn pace(&mut self, time: i64) {
         const FIRST: usize = 12;
-        const LAST: usize = 42;
+        const LAST: usize = 32;
         let Some(s) = &self.ses else { return };
-        let Some(want) = s.plan.film.filter(|f| !s.plan.live && f.fps >= 50 && self.proving.is_some()) else { return };
+        let Some(want) = s.plan.film.filter(|_| s.plan.quick() && self.proving.is_some()) else { return };
         if self.recording.is_some() {
             // Not while filming, and not across it either.
             self.beats.clear();
@@ -844,12 +867,19 @@ impl Engine {
         }
         // From here on this one is the first in the row.
         self.skip = 0;
-        if self.best != way {
-            if let Err(e) = std::fs::write(self.phone.file("sixty"), &way) {
+        if self.best(want.w) != way {
+            let size = format!("{} ", want.w);
+            let mut lines: Vec<String> = self.best.lines().filter(|l| l.contains("big") && !l.starts_with(&size)).map(str::to_owned).collect();
+            lines.push(size + &way);
+            self.best = lines.join("\n");
+            if let Err(e) = std::fs::write(self.phone.file("sixty"), &self.best) {
                 log::warn!("sixty: {e}");
             }
-            self.best = way;
         }
+    }
+    /// What worked for films this wide.
+    fn best(&self, wide: u32) -> &str {
+        self.best.lines().find_map(|l| l.split_once(' ').filter(|l| l.0.parse() == Ok(wide))).map_or("", |l| l.1)
     }
     fn next_way(&mut self) {
         (self.proving, self.setup) = (None, None);
@@ -904,7 +934,8 @@ impl Engine {
                 let size = size.filter(|_| fps < 60);
                 // Behind the maker's switch the plain ranges say nothing: every way is tried.
                 if fps == 60 && c.sixty.is_some() {
-                    for way in camera::lens::ways(k.doors.len(), c.xiaomi, w.steady && k.lens.steady, &self.best) {
+                    let big = film.w < BIG.0 as u32 && c.has(cams::PRIVATE, BIG.0, BIG.1);
+                    for way in camera::lens::ways(k.doors.len(), c.xiaomi, w.steady && k.lens.steady, big, self.best(film.w)) {
                         let c = k.door(way.door);
                         if c.has(cams::PRIVATE, film.w as i32, film.h as i32) {
                             v.push(Plan { view: self.view(c, 16.0 / 9.0, 1920, fps), jpeg: None, raw: None, film: Some(film), live: false, way });
@@ -943,8 +974,10 @@ impl Engine {
             self.skip = 0;
             return self.open(w, setup);
         }
-        let door = plans.get(self.skip).map_or(0, |p| p.way.door);
-        self.close(self.dev.as_ref().is_some_and(|d| (d.lens, d.door) != (w.lens, door)));
+        // Seen on a MediaTek phone: only the first session after opening gets the quick mode of the
+        // sensor. Every later one runs at 30, whatever it asks for.
+        let (door, quick) = plans.get(self.skip).map_or((0, false), |p| (p.way.door, p.quick()));
+        self.close(self.dev.as_ref().is_some_and(|d| (d.lens, d.door) != (w.lens, door) || quick && d.used.get()));
         self.serial += 1;
         self.beats.clear();
         let k = self.cams.clone();
@@ -954,7 +987,7 @@ impl Engine {
         let t0 = clock::us();
         let mut last = anyhow::anyhow!("no way to set it up");
         for (i, p) in plans.into_iter().enumerate().skip(self.skip) {
-            if self.dev.as_ref().is_some_and(|d| d.door != p.way.door) {
+            if self.dev.as_ref().is_some_and(|d| d.door != p.way.door || p.quick() && d.used.get()) {
                 self.dev = None;
             }
             if self.dev.is_none() {
@@ -979,7 +1012,7 @@ impl Engine {
                     if w.live && !p.live {
                         self.trouble(tr("Live Photo is not possible together with this setting", "Live Photo tidak bisa bersama setelan ini"));
                     }
-                    self.proving = p.film.filter(|f| f.fps >= 50 && !p.live).map(|_| clock::us());
+                    self.proving = p.quick().then(clock::us);
                     if self.proving.is_some() {
                         // Those before it were refused outright.
                         self.skip = i;
@@ -1011,7 +1044,7 @@ impl Engine {
             -10012 | -10013 => tr("not allowed", "tidak diizinkan").to_owned(),
             e => format!("{e}"),
         });
-        Ok(Device { ptr: d, lens, door })
+        Ok(Device { ptr: d, lens, door, used: Default::default() })
     }
     /// The camera that is open, for this lens.
     fn cam(&self, lens: usize) -> &Cam {
@@ -1019,12 +1052,22 @@ impl Engine {
     }
     fn build(&self, w: &Want, p: &Plan, c: &'static Ctx) -> Result<Session> {
         let Some(d) = &self.dev else { bail!("closed") };
-        let view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
+        let mut view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
         let jpeg = p.jpeg.map(|s| Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live { 2 } else { 10 }, c, on_jpeg)).transpose()?;
         let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 2, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
-        let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
-        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr())].into_iter().flatten().collect();
+        let big = p.way.big.then(|| Reader::new(cams::PRIVATE, BIG, 2, c, on_nothing)).transpose()?;
+        // Android hands the outputs to the driver in the order of their addresses. Where it matters
+        // most, the preview goes first each time, as in the session that is known to be quick.
+        let mut others = vec![];
+        while let Some(t) = tape.as_ref().filter(|t| p.quick() && view.1 > t.window.ptr().as_ptr() && others.len() < 12) {
+            let next = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
+            log::debug!("preview at {:?}, film at {:?}", next.1, t.window.ptr());
+            others.push(std::mem::replace(&mut view, next));
+        }
+        drop(others);
+        let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, _big: big, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
+        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr()), s._big.as_ref().map(|r| r.1)].into_iter().flatten().collect();
         // The frame rate is part of the setup: many drivers plan their buffers and clocks by it.
         let first = Request::new(d, if s.tape.is_some() { 3 } else { 1 }, &[])?;
         self.dress(&first, w, &s, false);
@@ -1034,7 +1077,7 @@ impl Engine {
                 let mut e: sys::ACameraMetadata_const_entry = std::mem::zeroed();
                 (sys::ACaptureRequest_getConstEntry(first.0, t, &mut e).0 == 0 && e.count == 1).then(|| *e.data.i32_)
             };
-            log::info!("asking camera {} for 60 pictures a second: switch {:?}, usage {:x?}", self.cam(w.lens).id, read(cams::tag::MTK_SIXTY), read(cams::tag::XIAOMI_USAGE));
+            log::info!("asking camera {} for 60 pictures a second: switch {:?}, usage {:x?}, first session {}, preview first {}", self.cam(w.lens).id, read(cams::tag::MTK_SIXTY), read(cams::tag::XIAOMI_USAGE), !d.used.get(), all.iter().min() == Some(&s.view.1));
         }
         // SAFETY: container and outputs are freed again on every way out; the callbacks are copied.
         unsafe {
@@ -1046,6 +1089,7 @@ impl Engine {
                 sys::ACaptureSessionOutputContainer_add(box_, o);
                 outs.push(o);
             }
+            d.used.set(true);
             let ok = sys::ACameraDevice_isSessionConfigurationSupported(d.ptr, box_).0;
             let cb = sys::ACameraCaptureSession_stateCallbacks { context: c as *const Ctx as *mut c_void, onClosed: Some(on_state), onReady: Some(on_state), onActive: Some(on_state) };
             // -10009 is a clear no; others only mean that the driver cannot tell beforehand.
@@ -1348,6 +1392,13 @@ impl Engine {
         if self.setup.as_ref() != Some(&Setup::of(&w)) {
             self.tick();
         }
+        // Still finding out whether this session is quick enough: a film begun now might get half
+        // the pictures, all the way through. It takes less than a second, and never more than three.
+        let now = clock::us();
+        if self.proving.is_some() && now - *self.armed.get_or_insert(now) < 3 * SEC {
+            return Ok(());
+        }
+        self.armed = None;
         let turn = self.upright(&w);
         let film = self.ses.as_ref().filter(|s| !s.plan.live).and_then(|s| s.tape.as_ref()).map(|t| (t.spec, t.mime));
         let Some((spec, mime)) = film else { bail!("{}", tr("The camera is not ready yet", "Kamera belum siap")) };
@@ -1367,6 +1418,7 @@ impl Engine {
         Ok(())
     }
     fn finish(&mut self) {
+        self.armed = None;
         let Some((uri, _)) = self.recording.take() else {
             // Let go before it began.
             return;

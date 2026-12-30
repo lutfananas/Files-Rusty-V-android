@@ -6,6 +6,7 @@ pub use text::Layout;
 use text::{ATLAS, COLOR_ATLAS, TextEngine};
 
 use bytemuck::{Pod, Zeroable};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -728,6 +729,7 @@ struct Targets {
 }
 
 pub struct Renderer {
+    clocking: Option<Clocking>,
     pub dev: Device,
     pub adapter: wgpu::Adapter,
     tiers: [Tier; 2],
@@ -825,7 +827,57 @@ pub fn instance() -> wgpu::Instance {
     wgpu::Instance::new(d)
 }
 
+/// Measures how long the graphics chip works on a picture, one at a time.
+struct Clocking {
+    set: wgpu::QuerySet,
+    own: wgpu::Buffer,
+    read: wgpu::Buffer,
+    /// Nanoseconds per tick.
+    tick: f64,
+    busy: Arc<AtomicBool>,
+    /// Seconds, evened out, as bits.
+    spent: Arc<AtomicU64>,
+}
+impl Clocking {
+    fn new(d: &Device) -> Option<Self> {
+        if !d.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let buf = |usage| d.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Some(Clocking {
+            set: d.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 }),
+            own: d.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
+            read: buf(wgpu::BufferUsages::MAP_READ),
+            tick: d.queue.get_timestamp_period() as f64,
+            busy: Default::default(),
+            spent: Default::default(),
+        })
+    }
+    /// After the picture was handed in.
+    fn collect(&self) {
+        let (busy, spent, read, tick) = (self.busy.clone(), self.spent.clone(), self.read.clone(), self.tick);
+        self.read.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            if r.is_ok() {
+                if let Ok(v) = read.slice(..).get_mapped_range() {
+                    let t: [u64; 2] = bytemuck::pod_read_unaligned(&v);
+                    let s = t[1].saturating_sub(t[0]) as f64 * tick * 1e-9;
+                    let was = f64::from_bits(spent.load(Relaxed));
+                    if s < 1.0 {
+                        spent.store((if was > 0.0 { was + (s - was) * 0.2 } else { s }).to_bits(), Relaxed);
+                    }
+                }
+                read.unmap();
+            }
+            busy.store(false, Relaxed);
+        });
+    }
+}
+
 impl Renderer {
+    /// Seconds the graphics chip lately needed for a picture; 0 while not known.
+    pub fn spent(&self) -> f64 {
+        self.clocking.as_ref().map_or(0.0, |c| f64::from_bits(c.spent.load(Relaxed)))
+    }
     pub fn new(inst: &wgpu::Instance, surface: Option<&wgpu::Surface>) -> anyhow::Result<Self> {
         let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -843,7 +895,7 @@ impl Renderer {
         limits.max_inter_stage_shader_variables = have.max_inter_stage_shader_variables;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: None,
-            required_features: wgpu::Features::empty(),
+            required_features: adapter.features() & wgpu::Features::TIMESTAMP_QUERY,
             required_limits: limits.clone(),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
@@ -896,6 +948,7 @@ impl Renderer {
         let globals = dev.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let dummy = dev.upload(&Image { w: 1, h: 1, px: vec![255; 4] });
         Renderer {
+            clocking: Clocking::new(&dev),
             tiers: [Tier::new(&dev.device, THUMB_S, layers), Tier::new(&dev.device, THUMB_L, layers.min(CAP_L))],
             quad_buf: vbuf(&dev.device, 112 * 4096),
             glass_buf: vbuf(&dev.device, 96 * 64),
@@ -1049,18 +1102,41 @@ impl Renderer {
         let t = self.targets.as_ref().unwrap();
         let set = if wide { self.wide.get().unwrap() } else { &*self.set };
         let mut enc = self.dev.device.create_command_encoder(&Default::default());
-        fn pass<'a>(enc: &'a mut wgpu::CommandEncoder, v: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) -> wgpu::RenderPass<'a> {
+        // The first pass notes when it begins, the last one when it ends.
+        let clocking = self.clocking.as_ref().filter(|c| out.is_some() && !c.busy.swap(true, Relaxed));
+        let stamp = |first: bool, last: bool| clocking.filter(|_| first || last).map(|c| wgpu::RenderPassTimestampWrites { query_set: &c.set, beginning_of_pass_write_index: first.then_some(0), end_of_pass_write_index: last.then_some(1) });
+        fn pass<'a>(enc: &'a mut wgpu::CommandEncoder, v: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, stamp: Option<wgpu::RenderPassTimestampWrites>) -> wgpu::RenderPass<'a> {
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+                timestamp_writes: stamp,
                 ..Default::default()
             })
         }
         let c = clear.0.map(|v| v as f64);
         let mut load = wgpu::LoadOp::Clear(wgpu::Color { r: c[0], g: c[1], b: c[2], a: 1.0 });
         let mut i = 0;
+        if let Some((_, fmt)) = out
+            && self.blit.as_ref().is_none_or(|b| b.0 != fmt)
+        {
+            let p = pipeline(&self.dev.device, PipeDesc { layouts: &[Some(&self.src_layout)], shader: &self.blur_shader, vs: "blit_vs", fs: "blit_fs", format: fmt, blend: false, vec4s: 0, strip: false });
+            self.blit = Some((fmt, p));
+        }
+        // What comes after the last look behind the glass goes onto the screen itself, if that
+        // takes the same pixels. It saves the chip from moving a whole screen in and out twice.
+        let last = cv.cmds.iter().rposition(|c| matches!(c, Cmd::Backdrop)).map_or(0, |n| n + 1);
+        let direct = out.filter(|o| !wide && o.1 == SCENE).map(|o| o.0);
         loop {
             {
-                let mut p = pass(&mut enc, &t.scene, load);
+                let onto = direct.filter(|_| i >= last);
+                let mut p = match onto {
+                    Some(v) if i > 0 => pass(&mut enc, v, wgpu::LoadOp::Clear(wgpu::Color::BLACK), stamp(false, true)),
+                    _ => pass(&mut enc, onto.unwrap_or(&t.scene), load, stamp(i == 0, onto.is_some())),
+                };
+                if onto.is_some() && i > 0 {
+                    p.set_pipeline(&self.blit.as_ref().unwrap().1);
+                    p.set_bind_group(0, &t.blit, &[]);
+                    p.draw(0..3, 0..1);
+                }
                 while i < cv.cmds.len() {
                     match &cv.cmds[i] {
                         Cmd::Quads { range, tex } => {
@@ -1095,28 +1171,80 @@ impl Renderer {
             i += 1;
             load = wgpu::LoadOp::Load;
             for m in 0..MIPS as usize {
-                let mut p = pass(&mut enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+                let mut p = pass(&mut enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK), None);
                 p.set_pipeline(&set.down);
                 p.set_bind_group(0, &t.down[m], &[]);
                 p.draw(0..3, 0..1);
             }
         }
-        if let Some((view, fmt)) = out {
-            if self.blit.as_ref().is_none_or(|b| b.0 != fmt) {
-                let p = pipeline(&self.dev.device, PipeDesc { layouts: &[Some(&self.src_layout)], shader: &self.blur_shader, vs: "blit_vs", fs: "blit_fs", format: fmt, blend: false, vec4s: 0, strip: false });
-                self.blit = Some((fmt, p));
-            }
-            let mut p = pass(&mut enc, view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+        if let Some((view, _)) = out.filter(|_| direct.is_none()) {
+            let mut p = pass(&mut enc, view, wgpu::LoadOp::Clear(wgpu::Color::BLACK), stamp(false, true));
             p.set_pipeline(&self.blit.as_ref().unwrap().1);
             p.set_bind_group(0, &t.blit, &[]);
             p.draw(0..3, 0..1);
         }
+        if let Some(c) = clocking {
+            enc.resolve_query_set(&c.set, 0..2, &c.own, 0);
+            enc.copy_buffer_to_buffer(&c.own, 0, &c.read, 0, 16);
+        }
         self.dev.queue.submit([enc.finish()]);
+        if let Some(c) = clocking {
+            c.collect();
+        }
     }
 
     /// Copies the last frame back; used by the lab for screenshots.
     pub fn screenshot(&self) -> anyhow::Result<Image> {
         let t = self.targets.as_ref().ok_or_else(|| anyhow::anyhow!("nothing drawn yet"))?;
         self.dev.read(&t.scene_tex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_graphics_chip_is_timed() {
+        let mut g = Renderer::new(&instance(), None).unwrap();
+        let mut cv = Canvas::new(&[]);
+        let t = g.dev.texture(320, 640, wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let v = t.create_view(&Default::default());
+        for _ in 0..200 {
+            cv.begin(320, 640, 1.0);
+            g.render(&mut cv, 320, 640, Color::BLACK, [0.0, -1.0, 1.0], Some((&v, t.format())));
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            if g.spent() > 0.0 {
+                break;
+            }
+        }
+        let on = g.clocking.is_some();
+        assert!(!on || g.spent() > 1e-6 && g.spent() < 0.5, "{}", g.spent());
+        println!("timed: {on}, {:.2} ms", g.spent() * 1e3);
+    }
+    #[test]
+    fn straight_to_the_screen_looks_the_same() {
+        let mut g = Renderer::new(&instance(), None).unwrap();
+        let mut cv = Canvas::new(&[]);
+        let t = g.dev.texture(320, 640, SCENE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let v = t.create_view(&Default::default());
+        for looks in 0..3 {
+            let mut draw = |out: Option<(&wgpu::TextureView, wgpu::TextureFormat)>| {
+                cv.begin(320, 640, 1.0);
+                for n in 0..=looks {
+                    let k = n as f32 * 60.0;
+                    cv.fill(rect(20.0 + k, 30.0 + k, 150.0, 200.0), Color([0.2 + 0.3 * n as f32, 0.5, 0.9, 0.8]));
+                    if n < looks {
+                        cv.backdrop();
+                    }
+                    cv.glass(Glass::new(rect(60.0 + k, 90.0, 120.0, 90.0), 30.0, Color([0.1, 0.1, 0.1, 0.4])));
+                }
+                g.render(&mut cv, 320, 640, Color([0.1, 0.2, 0.0, 1.0]), [0.0, -1.0, 1.0], out);
+                g.dev.read(if out.is_some() { &t } else { &g.targets.as_ref().unwrap().scene_tex }).unwrap()
+            };
+            let (a, b) = (draw(None), draw(Some((&v, SCENE))));
+            let most = a.px.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(most <= 1, "{looks}: {most}");
+            assert!(a.px.chunks(4).any(|p| p[2] > 150));
+        }
     }
 }
