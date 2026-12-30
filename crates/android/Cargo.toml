@@ -9,6 +9,7 @@ crate-type = ["cdylib"]
 
 [target.'cfg(target_os = "android")'.dependencies]
 lumina.workspace = true
+droid.workspace = true
 anyhow.workspace = true
 log.workspace = true
 wgpu.workspace = true

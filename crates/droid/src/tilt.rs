@@ -1,5 +1,4 @@
-//! How the phone is held, for the light on the glass edges.
-use android_activity::AndroidApp;
+//! How the phone is held: for the light on glass edges, and for the camera's level.
 use ndk_sys as sys;
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -7,6 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 const GRAVITY: c_int = 9;
 static X: AtomicU32 = AtomicU32::new(0);
 static Y: AtomicU32 = AtomicU32::new(0);
+static Z: AtomicU32 = AtomicU32::new(0);
 static SEEN: AtomicU32 = AtomicU32::new(0);
 
 pub struct Tilt {
@@ -24,6 +24,7 @@ unsafe extern "C" fn read(_: c_int, _: c_int, data: *mut c_void) -> c_int {
             let v = e.__bindgen_anon_1.__bindgen_anon_1.acceleration.__bindgen_anon_1.__bindgen_anon_1;
             X.store(v.x.to_bits(), Relaxed);
             Y.store(v.y.to_bits(), Relaxed);
+            Z.store(v.z.to_bits(), Relaxed);
             SEEN.store(1, Relaxed);
         }
     }
@@ -31,10 +32,10 @@ unsafe extern "C" fn read(_: c_int, _: c_int, data: *mut c_void) -> c_int {
 }
 
 impl Tilt {
-    pub fn new(_: &AndroidApp) -> Self {
+    pub fn new(package: &std::ffi::CStr) -> Self {
         // SAFETY: plain sensor setup; the queue stays on this thread's looper and `slot` is never freed.
         unsafe {
-            let mgr = sys::ASensorManager_getInstanceForPackage(c"app.lumina.photos".as_ptr());
+            let mgr = sys::ASensorManager_getInstanceForPackage(package.as_ptr());
             let sensor = sys::ASensorManager_getDefaultSensor(mgr, GRAVITY);
             let slot: &'static mut *mut sys::ASensorEventQueue = Box::leak(Box::new(std::ptr::null_mut()));
             let looper = sys::ALooper_forThread();
@@ -57,6 +58,10 @@ impl Tilt {
                 sys::ASensorEventQueue_disableSensor(self.queue, self.sensor);
             }
         }
+    }
+    /// Where gravity pulls, in m/s², once the sensor has spoken.
+    pub fn gravity() -> Option<[f32; 3]> {
+        (SEEN.load(Relaxed) == 1).then(|| [&X, &Y, &Z].map(|v| f32::from_bits(v.load(Relaxed))))
     }
     /// A new light direction, only when it moved enough to see: a resting phone draws nothing.
     pub fn changed(&self, now: [f32; 2]) -> Option<[f32; 2]> {

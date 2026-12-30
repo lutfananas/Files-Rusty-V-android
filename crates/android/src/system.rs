@@ -1,6 +1,7 @@
 //! `Platform` on Android: MediaStore, permissions, sharing, the keyboard and the device lock.
 use crate::jvm::{Env, Jvm, Obj, call, new, obj, service, sobj, str, strings, text};
 use crate::film;
+use droid::media::{IMAGES, VIDEOS, clear, insert_row, open_fd, parse, publish, put, resolver};
 use crate::video::Clip;
 use android_activity::{AndroidApp, AndroidAppWaker, WindowManagerFlags};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -13,14 +14,12 @@ use lumina::util::tr;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 const PACKAGE: &str = "app.lumina.photos";
-const IMAGES: &str = "content://media/external/images/media";
-const VIDEOS: &str = "content://media/external/video/media";
 const PERMS: [&str; 4] = ["android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", "android.permission.ACCESS_MEDIA_LOCATION"];
 const GRANT_READ: i32 = 1;
 
@@ -54,33 +53,9 @@ fn uri<'a>(env: &mut Env<'a>, m: &Media) -> Result<Obj<'a>> {
     let s = str(env, &format!("{}/{}", if m.video { VIDEOS } else { IMAGES }, m.id))?;
     sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
 }
-pub fn parse<'a>(env: &mut Env<'a>, s: &str) -> Result<Obj<'a>> {
-    let s = crate::jvm::str(env, s)?;
-    sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
-}
-pub fn resolver<'a>(env: &mut Env<'a>, act: &Obj) -> Result<Obj<'a>> {
-    obj(env, act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])
-}
 fn granted(env: &mut Env, act: &Obj, perm: &str) -> Result<bool> {
     let p = str(env, perm)?;
     Ok(call(env, act, "checkSelfPermission", "(Ljava/lang/String;)I", &[(&p).into()])?.i()? == 0)
-}
-pub fn clear(env: &mut Env) {
-    let _ = env.exception_clear();
-}
-pub fn open_fd(env: &mut Env, act: &Obj, u: &Obj, mode: &str) -> Result<File> {
-    let r = resolver(env, act)?;
-    let mode = str(env, mode)?;
-    let p = obj(env, &r, "openFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;", &[u.into(), (&mode).into()])?;
-    ensure!(!p.is_null(), "no descriptor");
-    let fd = call(env, &p, "detachFd", "()I", &[])?.i()?;
-    // SAFETY: detachFd hands the descriptor over to us.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-fn put(env: &mut Env, v: &Obj, key: &str, val: &str) -> Result<()> {
-    let (k, s) = (str(env, key)?, str(env, val)?);
-    call(env, v, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[(&k).into(), (&s).into()])?;
-    Ok(())
 }
 fn intent<'a>(env: &mut Env<'a>, action: &str) -> Result<Obj<'a>> {
     let a = str(env, action)?;
@@ -231,31 +206,6 @@ fn pixels(env: &mut Env, b: &Obj) -> Option<Image> {
     Some(img)
 }
 
-/// A new, still hidden item in the library.
-pub fn insert_row<'a>(env: &mut Env<'a>, act: &Obj, video: bool, name: &str, mime: &str, taken: i64) -> Result<Obj<'a>> {
-    let r = resolver(env, act)?;
-    let v = new(env, "android/content/ContentValues", "()V", &[])?;
-    put(env, &v, "_display_name", name)?;
-    put(env, &v, "mime_type", mime)?;
-    put(env, &v, "relative_path", "DCIM/Lumina/")?;
-    put(env, &v, "is_pending", "1")?;
-    if taken > 0 {
-        put(env, &v, "datetaken", &taken.to_string())?;
-    }
-    let base = parse(env, if video { VIDEOS } else { IMAGES })?;
-    let u = obj(env, &r, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", &[(&base).into(), (&v).into()])?;
-    ensure!(!u.is_null(), "MediaStore refused the new file");
-    Ok(u)
-}
-/// The finished item shows up for everyone. Returns its id.
-pub fn publish(env: &mut Env, act: &Obj, u: &Obj) -> Result<u64> {
-    let r = resolver(env, act)?;
-    let v = new(env, "android/content/ContentValues", "()V", &[])?;
-    put(env, &v, "is_pending", "0")?;
-    call(env, &r, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Landroid/os/Bundle;)I", &[u.into(), (&v).into(), (&JObject::null()).into()])?;
-    let id = env.call_static_method("android/content/ContentUris", "parseId", "(Landroid/net/Uri;)J", &[u.into()])?.j()?;
-    Ok(id as u64)
-}
 
 impl System {
     pub fn new(app: AndroidApp) -> Result<Self> {

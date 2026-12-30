@@ -1,0 +1,1326 @@
+//! State of the camera app: settings, touches, and what happens when the shutter is pressed.
+use crate::eyes::{Eyes, Keep};
+use crate::feed::{self, Feed};
+use crate::flow::{self, Motion, Still};
+use crate::lens::{self, Zoom};
+use crate::rig::*;
+use crate::still::{Cut, Pano};
+use crate::work::{Done, Job, Worker};
+use lumina::edit::Recipe;
+use lumina::edit::look::{LOOKS, Look};
+use lumina::gfx::*;
+use lumina::platform::Haptic;
+use lumina::ui::{Phase, Spring, Tracker};
+use lumina::util::tr;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize, Hash)]
+pub enum Tool {
+    Flash,
+    Live,
+    Timer,
+    Exposure,
+    Styles,
+    Aspect,
+    Night,
+    Format,
+    Grid,
+    Level,
+    Size,
+    Steady,
+    Depth,
+    Settings,
+}
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub flash: Flash,
+    pub live: bool,
+    /// 0: 4:3, 1: 16:9, 2: square.
+    pub aspect: u8,
+    pub timer: u8,
+    pub night: bool,
+    pub raw: bool,
+    pub grid: bool,
+    pub level: bool,
+    pub codes: bool,
+    pub mirror: bool,
+    pub sound: bool,
+    pub steady: bool,
+    pub keep: bool,
+    pub mode: Mode,
+    pub film: Film,
+    pub slow: Film,
+    pub photo: usize,
+    pub depth: f32,
+    pub look: String,
+    pub tone: f32,
+    pub color: f32,
+    pub amount: f32,
+    pub pins: Vec<Tool>,
+    pub film_pins: Vec<Tool>,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            flash: Flash::Auto,
+            live: false,
+            aspect: 0,
+            timer: 0,
+            night: true,
+            raw: false,
+            grid: false,
+            level: true,
+            codes: true,
+            mirror: true,
+            sound: true,
+            steady: true,
+            keep: false,
+            mode: Mode::Photo,
+            film: Film { w: 3840, h: 2160, fps: 60 },
+            slow: Film { w: 1920, h: 1080, fps: 240 },
+            photo: 0,
+            depth: 0.6,
+            look: String::new(),
+            tone: 0.0,
+            color: 0.0,
+            amount: 1.0,
+            pins: vec![Tool::Flash, Tool::Live],
+            film_pins: vec![Tool::Flash, Tool::Size],
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Act {
+    Flip,
+    Gallery,
+    Panel,
+    PanelBack,
+    PanelEdit,
+    PanelReset,
+    Tool(Tool),
+    /// One choice of the tool that is open.
+    Choice(Tool, usize),
+    Look(usize),
+    Code,
+    Settings(bool),
+    Row(usize),
+    Still,
+    Pause,
+    Unlock,
+    Nothing,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Slider {
+    Exposure,
+    Tone,
+    Depth,
+    Looks,
+    Sheet,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Zone {
+    Act(Act),
+    Zoom,
+    Shutter,
+    Modes,
+    Slide(Slider),
+    View,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Hand {
+    Act(Act, Rect),
+    /// The stop under the finger, and whether the wheel is out.
+    Zoom { stop: Option<f32>, open: bool },
+    Shutter { film: bool, burst: bool, locked: bool },
+    Modes { base: f32, moved: bool },
+    Slide(Slider, f32),
+    View { kind: View },
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum View {
+    Fresh,
+    Modes,
+    Panel,
+    Sun(f32),
+    Held,
+}
+pub(crate) struct Touch {
+    pub hand: Hand,
+    pub id: i32,
+    pub x0: f32,
+    pub y0: f32,
+    pub x: f32,
+    pub y: f32,
+    /// The first frame that knew of it: time only counts while the finger is seen to rest.
+    pub t0: f64,
+    pub track: Tracker,
+}
+pub(crate) struct Focus {
+    pub x: f32,
+    pub y: f32,
+    pub born: f64,
+    pub used: f64,
+    pub n: u32,
+}
+/// A preview picture on the graphics chip and the zoom it was taken with.
+pub(crate) struct Shown {
+    pub tex: Arc<Tex>,
+    pub zoom: f32,
+    /// How the view moved since it was taken.
+    pub moved: Motion,
+}
+
+pub struct App {
+    pub gpu: Renderer,
+    pub cv: Canvas,
+    pub rig: Box<dyn Rig>,
+    pub prefs: Prefs,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) lenses: Vec<Lens>,
+    pub(crate) lens: usize,
+    pub(crate) front: bool,
+    pub(crate) mode: Mode,
+    pub zoom: Zoom,
+    /// How far (in doublings) the screen is behind `zoom` because no picture shows that much yet.
+    behind: f32,
+    /// When the phone came to lie level.
+    pub(crate) level_at: f64,
+    back_taken: bool,
+    pub(crate) stops: Vec<f32>,
+    feed: Feed,
+    path: flow::Path,
+    pub(crate) cur: Option<Shown>,
+    /// The picture on the other side of the moment, seen where `cur` leaves the edges bare.
+    pub(crate) under: Option<Shown>,
+    pub(crate) old: Option<Shown>,
+    pub(crate) fade: Spring,
+    serial: u32,
+    pub(crate) small: Option<Image>,
+    pub(crate) tuned: Option<Arc<PhotoTex>>,
+    small_at: f64,
+    pub(crate) veil: Spring,
+    pub(crate) veil_tex: Option<Arc<Tex>>,
+    veil_since: f64,
+    pub(crate) looks: HashMap<String, wgpu::TextureView>,
+    // -- motion
+    pub(crate) view_y: Spring,
+    pub(crate) view_h: Spring,
+    pub(crate) wheel: Spring,
+    pub(crate) wheel_until: f64,
+    pub(crate) mode_x: Spring,
+    pub(crate) mode_open: Spring,
+    pub(crate) mode_until: f64,
+    pub(crate) panel: Spring,
+    pub(crate) tool: Option<Tool>,
+    pub(crate) tool_in: Spring,
+    pub(crate) editing: bool,
+    pub(crate) sheet: Spring,
+    pub(crate) sheet_y: f32,
+    pub(crate) sheet_span: f32,
+    pub(crate) looks_x: f32,
+    pub(crate) looks_span: f32,
+    pub(crate) press: Spring,
+    pub(crate) rolling: Spring,
+    pub(crate) blink: Spring,
+    pub(crate) spin: Spring,
+    pub(crate) tilt: Spring,
+    pub(crate) thumb_in: Spring,
+    pub(crate) pressed: Option<Act>,
+    // -- state
+    pub turn: i32,
+    pub(crate) level: Option<f32>,
+    was_level: bool,
+    pub(crate) ev: f32,
+    pub(crate) focus: Option<Focus>,
+    pub(crate) lock: bool,
+    pub(crate) recording: bool,
+    pub(crate) paused: bool,
+    pub(crate) since: f64,
+    pub(crate) length: f64,
+    pub(crate) torch: bool,
+    asked: bool,
+    quick: Option<Mode>,
+    pub(crate) countdown: Option<f64>,
+    ticked: i32,
+    pub(crate) busy: Option<(f64, f32)>,
+    pub(crate) burst: u32,
+    waiting: u32,
+    pub(crate) saving: u32,
+    pub(crate) pano: Option<Arc<std::sync::Mutex<Pano>>>,
+    pub(crate) thumb: Option<Arc<Tex>>,
+    last_uri: Option<String>,
+    pub(crate) toast: Option<(String, f64)>,
+    pub(crate) hits: Vec<(Rect, Zone)>,
+    pub(crate) touch: Option<Touch>,
+    second: Option<(i32, f32, f32)>,
+    pinch: Option<f32>,
+    pub(crate) view: Rect,
+    /// Where the whole preview picture lies, beyond the edges of `view` too.
+    pub(crate) picture: Rect,
+    pub(crate) now: f64,
+    pub(crate) on: bool,
+    worker: Worker,
+    eyes: Eyes,
+}
+
+/// The names of the modes as they stand in the pill.
+pub(crate) fn mode_name(m: Mode) -> &'static str {
+    match m {
+        Mode::TimeLapse => tr("TIME-LAPSE", "SELANG WAKTU"),
+        Mode::SloMo => tr("SLO-MO", "SLO-MO"),
+        Mode::Video => tr("VIDEO", "VIDEO"),
+        Mode::Photo => tr("PHOTO", "FOTO"),
+        Mode::Portrait => tr("PORTRAIT", "POTRET"),
+        Mode::Pano => tr("PANO", "PANO"),
+    }
+}
+
+impl App {
+    pub fn new(gpu: Renderer, rig: Box<dyn Rig>, fonts: &[&str]) -> Self {
+        let store = rig.store();
+        let prefs: Prefs = store.load("prefs").and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default();
+        let mode = if prefs.keep { prefs.mode } else { Mode::Photo };
+        let s = Spring::new;
+        let last = crate::work::last(&*store);
+        let dev = gpu.dev.clone();
+        let mut a = App {
+            feed: Feed::new(&gpu.dev),
+            cv: Canvas::new(fonts),
+            worker: Worker::new(dev, store.clone()),
+            eyes: Eyes::new(store.clone()),
+            thumb: last.as_ref().map(|l| gpu.dev.upload_mips(&l.0, 4)),
+            last_uri: last.map(|l| l.1),
+            gpu,
+            rig,
+            prefs,
+            store,
+            lenses: vec![],
+            lens: 0,
+            front: false,
+            mode,
+            zoom: Zoom::new((1.0, 1.0)),
+            behind: 0.0,
+            level_at: 0.0,
+            back_taken: false,
+            stops: vec![1.0],
+            path: Default::default(),
+            under: None,
+            cur: None,
+            old: None,
+            fade: s(0.0, 0.28, 1.0),
+            serial: 0,
+            small: None,
+            tuned: None,
+            small_at: 0.0,
+            veil: s(1.0, 0.34, 1.0),
+            veil_tex: None,
+            veil_since: 0.0,
+            looks: HashMap::new(),
+            view_y: s(0.0, 0.42, 0.95),
+            view_h: s(0.0, 0.42, 0.95),
+            wheel: s(0.0, 0.34, 0.9),
+            wheel_until: 0.0,
+            mode_x: s(MODES.iter().position(|m| *m == mode).unwrap_or(3) as f32, 0.38, 0.86),
+            mode_open: s(0.0, 0.4, 0.9),
+            mode_until: 0.0,
+            panel: s(0.0, 0.4, 0.86),
+            tool: None,
+            tool_in: s(0.0, 0.34, 0.92),
+            editing: false,
+            sheet: s(0.0, 0.45, 1.0),
+            sheet_y: 0.0,
+            sheet_span: 0.0,
+            looks_x: 0.0,
+            looks_span: 0.0,
+            press: s(0.0, 0.26, 0.72),
+            rolling: s(0.0, 0.36, 0.82),
+            blink: s(0.0, 0.16, 1.0),
+            spin: s(0.0, 0.42, 0.85),
+            tilt: s(0.0, 0.12, 1.0),
+            thumb_in: s(1.0, 0.4, 0.62),
+            pressed: None,
+            turn: 0,
+            level: None,
+            was_level: false,
+            ev: 0.0,
+            focus: None,
+            lock: false,
+            recording: false,
+            paused: false,
+            since: 0.0,
+            length: 0.0,
+            torch: false,
+            asked: false,
+            quick: None,
+            countdown: None,
+            ticked: 0,
+            busy: None,
+            burst: 0,
+            waiting: 0,
+            saving: 0,
+            pano: None,
+            toast: None,
+            hits: vec![],
+            touch: None,
+            second: None,
+            pinch: None,
+            view: Rect::default(),
+            picture: Rect::default(),
+            now: 0.0,
+            on: true,
+        };
+        a.meet();
+        a
+    }
+    /// Learns which lenses there are, also after the owner allowed the camera.
+    pub fn meet(&mut self) {
+        self.lenses = self.rig.lenses();
+        self.sides();
+    }
+    fn sides(&mut self) {
+        self.stops = lens::stops(&self.lenses, self.front, self.quick_film());
+        self.lens = lens::pick(&self.lenses, self.front, 1.0, self.lens);
+        self.zoom.limits(self.reach());
+        self.zoom.jump(1.0);
+    }
+    pub(crate) fn reach(&self) -> (f32, f32) {
+        lens::range(&self.lenses, self.front, self.quick_film())
+    }
+    pub(crate) fn quick_film(&self) -> bool {
+        self.mode.films() && self.mode != Mode::TimeLapse && self.film().fps > 30
+    }
+    pub(crate) fn lens_now(&self) -> Option<&Lens> {
+        self.lenses.get(self.lens)
+    }
+    fn keep(&self) {
+        if let Ok(d) = serde_json::to_vec(&self.prefs) {
+            self.store.keep("prefs", &d);
+        }
+    }
+    pub fn active(&mut self, on: bool) {
+        self.on = on;
+        if on {
+            self.veil.snap(1.0);
+            self.veil_since = self.now;
+        } else {
+            if self.recording {
+                self.rig.send(Cmd::Record(false));
+            }
+            self.touch = None;
+            self.countdown = None;
+            self.keep();
+        }
+        let w = self.want();
+        self.rig.want(&w);
+    }
+    /// Width by height of what gets saved, upright.
+    pub(crate) fn aspect(&self) -> f32 {
+        match (self.mode, self.prefs.aspect) {
+            (m, _) if m.films() => 9.0 / 16.0,
+            (Mode::Photo, 1) => 9.0 / 16.0,
+            (Mode::Photo, 2) => 1.0,
+            _ => 0.75,
+        }
+    }
+    /// What this lens can really film, nearest to what was chosen.
+    pub(crate) fn film(&self) -> Film {
+        let Some(l) = self.lens_now() else { return self.prefs.film };
+        let (want, all) = if self.mode == Mode::SloMo { (self.prefs.slow, &l.fast) } else { (self.prefs.film, &l.films) };
+        let all = if all.is_empty() { &l.films } else { all };
+        let far = |f: &&Film| (f.h.abs_diff(want.h) * 1000 + f.fps.abs_diff(want.fps), u32::MAX - f.fps);
+        all.iter().min_by_key(far).copied().unwrap_or(want)
+    }
+    pub(crate) fn films(&self) -> Vec<Film> {
+        let Some(l) = self.lens_now() else { return vec![] };
+        if self.mode == Mode::SloMo && !l.fast.is_empty() { l.fast.clone() } else { l.films.clone() }
+    }
+    fn want(&self) -> Want {
+        let moving = self.zoom.moving();
+        let film = self.film();
+        let shown = self.zoom.now();
+        // A film shows what the camera takes in, so there it has to be exact.
+        let exact = self.recording || self.asked;
+        let zoom = self.lens_now().map_or(shown, |l| lens::ask(l, shown, self.zoom.goal(), moving, exact));
+        Want {
+            on: self.on && !self.lenses.is_empty(),
+            lens: self.lens,
+            mode: self.mode,
+            film: if self.mode == Mode::TimeLapse { Film { fps: 30, ..film } } else { film },
+            photo: self.prefs.photo,
+            raw: self.prefs.raw && self.mode == Mode::Photo && self.lens_now().is_some_and(|l| l.raw),
+            live: self.prefs.live && self.mode == Mode::Photo,
+            steady: self.prefs.steady,
+            zoom,
+            ev: self.ev,
+            flash: if self.night() > 0 { Flash::Off } else { self.prefs.flash },
+            torch: self.torch && self.mode.films(),
+            point: self.focus.as_ref().map(|f| { let p = self.picture; (((f.x - p.x) / p.w.max(1.0)).clamp(0.0, 1.0), ((f.y - p.y) / p.h.max(1.0)).clamp(0.0, 1.0), f.n) }),
+            lock: self.lock,
+            turn: self.turn,
+            mirror: self.front && self.prefs.mirror,
+            sound: true,
+        }
+    }
+    /// How many exposures a night shot takes; 0 when it is bright enough.
+    pub(crate) fn night(&self) -> u32 {
+        let l = self.rig.light();
+        let dark = l.iso * l.seconds;
+        if self.mode != Mode::Photo || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
+    }
+    pub(crate) fn recipe(&self) -> Recipe {
+        let p = &self.prefs;
+        let mut r = Recipe::default();
+        if !self.mode.films() {
+            (r.look, r.tone, r.color, r.look_amount) = (p.look.clone(), p.tone, p.color, p.amount);
+        }
+        if self.mode == Mode::Portrait {
+            r.blur = p.depth;
+        }
+        r
+    }
+    pub(crate) fn say(&mut self, t: impl Into<String>) {
+        self.toast = Some((t.into(), self.now));
+    }
+    pub(crate) fn tick(&self) {
+        self.rig.haptic(Haptic::Tick);
+    }
+
+    // ------------------------------------------------------------------ every frame
+    /// One displayed frame. True while something moves.
+    pub fn frame(&mut self, w: u32, h: u32, scale: f32, time: f64, top: f32, bottom: f32, out: Option<(&wgpu::TextureView, wgpu::TextureFormat)>) -> bool {
+        let dt = (time - self.now).clamp(0.0, 0.05) as f32;
+        self.now = time;
+        self.events();
+        self.hold();
+        let was = self.zoom.now();
+        // The mode and the film decide how wide it goes.
+        let stops = lens::stops(&self.lenses, self.front, self.quick_film());
+        if stops != self.stops {
+            self.stops = stops.clone();
+            self.zoom.limits(self.reach());
+        }
+        let moving = self.zoom.step(dt, &stops);
+        self.ticks(was);
+        if !self.recording && !self.lenses.is_empty() {
+            let l = lens::pick(&self.lenses, self.front, self.zoom.now(), self.lens);
+            if l != self.lens {
+                self.lens = l;
+                self.torch = false;
+            }
+        }
+        let w_ = self.want();
+        self.rig.want(&w_);
+        self.look();
+        // A wider lens takes a moment to open. What is on screen waits, then catches up smoothly.
+        self.behind *= (-dt / 0.075).exp();
+        if self.behind < 0.002 {
+            self.behind = 0.0;
+        }
+        if let Some(c) = &self.cur {
+            self.behind = self.behind.max(c.zoom.log2() - self.zoom.s.x).min(3.0);
+        }
+        self.gravity();
+        let mut busy = moving | self.path.moving() | (self.behind > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some();
+        for s in [&mut self.fade, &mut self.veil, &mut self.view_y, &mut self.view_h, &mut self.wheel, &mut self.mode_x, &mut self.mode_open, &mut self.panel, &mut self.tool_in, &mut self.sheet, &mut self.press, &mut self.rolling, &mut self.blink, &mut self.spin, &mut self.tilt, &mut self.thumb_in] {
+            busy |= s.step(dt);
+        }
+        if self.fade.x <= 0.0 {
+            self.old = None;
+        }
+        if self.blink.x > 0.9 {
+            self.blink.to = 0.0;
+        }
+        self.cv.begin(w, h, scale);
+        self.draw(top, bottom);
+        self.gpu.render(&mut self.cv, w, h, Color::BLACK, [0.0, -1.0, 1.0], out);
+        busy
+    }
+    /// The zoom on screen.
+    pub(crate) fn seen(&self) -> f32 {
+        (self.zoom.s.x + self.behind).exp2()
+    }
+    /// The wheel clicks as it turns, and harder at a lens.
+    fn ticks(&mut self, was: f32) {
+        let (a, b) = (was.log2(), self.zoom.s.x);
+        if a == b || self.wheel.x < 0.4 {
+            return;
+        }
+        if self.stops.iter().any(|s| { let s = s.log2(); (a < s && b >= s) || (a > s && b <= s) }) {
+            self.rig.haptic(Haptic::Tap);
+        } else if (a * 10.0).floor() != (b * 10.0).floor() {
+            self.tick();
+        }
+    }
+    fn events(&mut self) {
+        for e in self.rig.events() {
+            match e {
+                Event::Exposed => {
+                    self.blink.to = 1.0;
+                    if self.prefs.sound && !self.recording {
+                        self.rig.sound(0);
+                    }
+                }
+                Event::Shot(s) => {
+                    self.waiting = self.waiting.saturating_sub(1);
+                    self.busy = None;
+                    self.saving += 1;
+                    let mut shot = s;
+                    if self.recording {
+                        shot.film = None;
+                    }
+                    let night = shot.jpegs.len() > 1;
+                    let job = Job::Shot { shot, recipe: self.recipe(), cut: Cut { aspect: self.aspect(), zoom: 1.0 }, night };
+                    self.worker.give(job);
+                    if matches!(&self.touch, Some(Touch { hand: Hand::Shutter { burst: true, .. }, .. })) {
+                        self.burst += 1;
+                        self.tick();
+                        self.fire(1);
+                    }
+                }
+                Event::Recording => {
+                    (self.recording, self.paused, self.since, self.length) = (true, false, self.now, 0.0);
+                    self.rolling.to = 1.0;
+                    self.rig.haptic(Haptic::Success);
+                }
+                Event::Filmed(uri) => {
+                    (self.recording, self.asked, self.paused) = (false, false, false);
+                    self.rolling.to = 0.0;
+                    if self.prefs.sound {
+                        self.rig.sound(2);
+                    }
+                    if let Some(u) = uri {
+                        if let Some(i) = &self.small {
+                            crate::work::remember(&*self.store, i, &u);
+                        }
+                        self.last_uri = Some(u);
+                        self.picture_in();
+                    }
+                    if let Some(m) = self.quick.take() {
+                        self.set_mode(m);
+                    }
+                }
+                Event::Trouble(t) => {
+                    log::warn!("trouble: {t}");
+                    self.say(t);
+                    (self.busy, self.waiting, self.asked, self.recording) = (None, 0, false, false);
+                    self.rolling.to = 0.0;
+                    if let Some(m) = self.quick.take() {
+                        self.set_mode(m);
+                    }
+                }
+            }
+        }
+        for d in self.worker.done() {
+            self.saving = self.saving.saturating_sub(1);
+            match d {
+                Done::Saved(img, uri) => {
+                    self.thumb = Some(self.gpu.dev.upload_mips(&img, 4));
+                    self.last_uri = Some(uri);
+                }
+                Done::Failed(t) => self.say(t),
+            }
+        }
+    }
+    /// The preview as it is now becomes the little picture in the corner, at once.
+    fn picture_in(&mut self) {
+        if let Some(i) = &self.small {
+            self.thumb = Some(self.gpu.dev.upload_mips(i, 4));
+            self.thumb_in.snap(0.55);
+            self.thumb_in.to = 1.0;
+        }
+    }
+    /// Takes the newest preview picture.
+    fn look(&mut self) {
+        let recipe = self.recipe();
+        let deep = self.mode == Mode::Portrait;
+        let (feed, dev) = (&mut self.feed, &self.gpu.dev);
+        let (mut serial, mut small) = (0, None);
+        let due = self.now - self.small_at > if deep { 0.12 } else { 0.3 };
+        let pano = self.pano.clone();
+        let eyes = &self.eyes;
+        let known = self.serial;
+        let mut new = None;
+        self.rig.frame(&mut |f| {
+            let Some(tex) = feed.show(dev, f) else { return };
+            new = Some(Still { tex, zoom: f.zoom, time: f.time as f64 * 1e-9, step: f.step });
+            serial = f.serial;
+            if due || f.serial != known {
+                small = Some(feed::small(f, 256));
+                eyes.show(f);
+            }
+            if let Some(p) = &pano {
+                eyes.sweep(f, p);
+            }
+        });
+        if let Some(n) = new {
+            if serial != self.serial {
+                // Another session: what was shown so far melts into it.
+                self.path.clear();
+                self.old = self.cur.take().filter(|_| self.veil.x < 0.5);
+                self.fade.snap(if self.old.is_some() { 1.0 } else { 0.0 });
+                self.fade.to = 0.0;
+                self.serial = serial;
+                self.veil.to = 0.0;
+                self.tuned = None;
+            }
+            self.path.add(n, self.now);
+            if self.now - self.veil_since > 0.6 {
+                self.veil.to = 0.0;
+            }
+        }
+        if let Some((a, b)) = self.path.at(self.now) {
+            let shown = |(s, moved): (Still, Motion)| Shown { tex: s.tex, zoom: s.zoom, moved };
+            (self.cur, self.under) = (Some(shown(a)), b.map(shown));
+        }
+        if let Some(i) = small {
+            self.small_at = self.now;
+            if self.veil.x < 0.02 || self.veil_tex.is_none() {
+                self.veil_tex = Some(self.gpu.dev.upload_soft(&i.fit_within(40)));
+            }
+            if !recipe.plain_colors() || deep {
+                let look = self.lut(&recipe);
+                let mut t = self.gpu.dev.photo_tex(&i, &look);
+                if deep && let Some(n) = self.eyes.near() {
+                    t = self.gpu.dev.with_near(&t, n.w, n.h, &n.v);
+                }
+                self.tuned = Some(t);
+            } else {
+                self.tuned = None;
+            }
+            self.small = Some(i);
+        }
+        self.eyes.wish(deep, self.prefs.codes && self.mode == Mode::Photo);
+    }
+    pub(crate) fn lut(&mut self, r: &Recipe) -> wgpu::TextureView {
+        let key = format!("{} {:.2} {:.2}", r.look, r.tone, r.color);
+        if self.looks.len() > 60 {
+            self.looks.clear();
+        }
+        self.looks.entry(key).or_insert_with(|| self.gpu.dev.lut(&r.look().bake(r.tone, r.color))).clone()
+    }
+    /// The code in view, with its place in the picture.
+    pub(crate) fn code(&self) -> Option<Keep> {
+        self.eyes.code()
+    }
+    pub(crate) fn subject(&self) -> Option<f32> {
+        self.eyes.near().map(|n| n.pivot)
+    }
+    fn gravity(&mut self) {
+        let [x, y, z] = self.rig.gravity();
+        let flat = (x * x + y * y).sqrt() < 3.0;
+        if flat {
+            self.level = None;
+            return;
+        }
+        // 0 upright, clockwise.
+        let a = (-x).atan2(y).to_degrees();
+        let off = |t: i32| { let d = (a - t as f32).rem_euclid(360.0); d.min(360.0 - d) };
+        if off(self.turn) > 55.0
+            && let Some(t) = [0, 90, 180, 270].into_iter().find(|t| off(*t) < 40.0)
+        {
+            self.turn = t;
+            // Icons turn against the phone, the short way.
+            let goal = -(t as f32).to_radians();
+            let full = std::f32::consts::TAU;
+            self.spin.to = goal + ((self.spin.x - goal) / full).round() * full;
+        }
+        let _ = z;
+        let d = (a - self.turn as f32 + 180.0).rem_euclid(360.0) - 180.0;
+        self.level = Some(d);
+        self.tilt.to = d;
+        let is = d.abs() < 0.7;
+        if is && !self.was_level && self.prefs.level && d.abs() < 10.0 && !self.mode.films() {
+            self.tick();
+        }
+        let was = self.was_level;
+        self.was_level = if was { d.abs() < 1.6 } else { is };
+        if self.was_level && !was {
+            self.level_at = self.now;
+        } else if !self.was_level {
+            self.level_at = f64::MAX;
+        }
+    }
+
+    // ------------------------------------------------------------------ shutter
+    pub(crate) fn veil_on(&mut self) {
+        self.veil.to = 1.0;
+        self.veil_since = self.now;
+    }
+    pub fn set_mode(&mut self, m: Mode) {
+        if self.recording || m == self.mode {
+            return;
+        }
+        let i = MODES.iter().position(|x| *x == m).unwrap_or(3);
+        self.mode_x.to = i as f32;
+        self.mode = m;
+        self.prefs.mode = m;
+        (self.torch, self.focus, self.lock, self.ev) = (false, None, false, 0.0);
+        self.pano = None;
+        self.tool = None;
+        self.veil_on();
+        self.tick();
+    }
+    fn fire(&mut self, n: u32) {
+        self.waiting += 1;
+        let w = self.want();
+        self.rig.want(&w);
+        self.rig.send(Cmd::Shoot(n));
+    }
+    /// The shutter was pressed and let go.
+    pub fn shoot(&mut self) {
+        if self.lenses.is_empty() {
+            return;
+        }
+        if self.mode.films() {
+            if self.recording {
+                self.rig.send(Cmd::Record(false));
+            } else if !self.asked {
+                self.asked = true;
+                if self.prefs.sound {
+                    self.rig.sound(1);
+                }
+                // The camera has to know the mode before it is told to film.
+                let w = self.want();
+                self.rig.want(&w);
+                self.rig.send(Cmd::Record(true));
+            }
+            return;
+        }
+        if self.mode == Mode::Pano {
+            match self.pano.take() {
+                Some(p) => {
+                    self.saving += 1;
+                    self.worker.give(Job::Pano(p, self.recipe()));
+                    self.picture_in();
+                }
+                None => self.pano = Some(Arc::default()),
+            }
+            self.rig.haptic(Haptic::Tap);
+            return;
+        }
+        if self.countdown.take().is_some() {
+            return;
+        }
+        if self.prefs.timer > 0 {
+            self.countdown = Some(self.now + self.prefs.timer as f64);
+            self.ticked = 0;
+            return;
+        }
+        self.snap();
+    }
+    fn snap(&mut self) {
+        if self.waiting > 2 || self.busy.is_some() {
+            return;
+        }
+        let n = self.night();
+        if n > 0 {
+            self.busy = Some((self.now, n as f32 * self.rig.light().seconds.max(0.066) + 0.5));
+        }
+        self.rig.haptic(Haptic::Tap);
+        self.fire(n.max(1));
+        self.picture_in();
+    }
+    /// Things that happen by waiting: long presses, the timer, wheels that close.
+    fn hold(&mut self) {
+        let now = self.now;
+        if let Some(end) = self.countdown {
+            let left = (end - now).ceil() as i32;
+            if left <= 0 {
+                self.countdown = None;
+                self.snap();
+            } else if left != self.ticked {
+                self.ticked = left;
+                self.rig.sound(3);
+                self.tick();
+            }
+        }
+        if let Some(t) = &mut self.touch {
+            let still = (t.x - t.x0).hypot(t.y - t.y0) < 9.0;
+            if t.t0.is_nan() {
+                t.t0 = now;
+            }
+            let held = now - t.t0;
+            match &mut t.hand {
+                Hand::Zoom { open, .. } if !*open && held > 0.22 => {
+                    *open = true;
+                    self.zoom.grab();
+                    self.wheel.to = 1.0;
+                    self.rig.haptic(Haptic::Tap);
+                }
+                Hand::Shutter { film, burst, .. } if !*film && !*burst && held > 0.38 && self.mode == Mode::Photo && self.prefs.timer == 0 => {
+                    *film = true;
+                    self.quick = Some(self.mode);
+                    self.set_mode(Mode::Video);
+                    self.shoot();
+                }
+                Hand::View { kind: kind @ View::Fresh } if still && held > 0.55 => {
+                    *kind = View::Held;
+                    let (x, y) = (t.x0, t.y0);
+                    self.lock = true;
+                    self.point(x, y);
+                    self.rig.haptic(Haptic::Success);
+                }
+                _ => {}
+            }
+        }
+        if self.zoom.moving() && self.wheel.to > 0.0 {
+            self.wheel_until = now + 0.9;
+        }
+        if self.wheel.to > 0.0 && now > self.wheel_until && !self.zoom.held {
+            self.wheel.to = 0.0;
+        }
+        if self.mode_open.to > 0.0 && now > self.mode_until && !matches!(&self.touch, Some(Touch { hand: Hand::Modes { .. } | Hand::View { kind: View::Modes }, .. })) {
+            self.mode_open.to = 0.0;
+        }
+        if let Some(f) = &self.focus
+            && !self.lock
+            && now - f.used > 6.0
+        {
+            self.focus = None;
+            self.ev = if self.tool == Some(Tool::Exposure) { self.ev } else { 0.0 };
+        }
+        if self.toast.as_ref().is_some_and(|t| now - t.1 > 3.2) {
+            self.toast = None;
+        }
+        if self.recording && !self.paused {
+            self.length += (now - self.since).clamp(0.0, 1.0);
+        }
+        self.since = now;
+        if let Some(p) = &self.pano
+            && p.lock().unwrap().progress() >= 1.0
+        {
+            self.shoot();
+        }
+    }
+    fn point(&mut self, x: f32, y: f32) {
+        let n = self.focus.as_ref().map_or(1, |f| f.n + 1);
+        self.focus = Some(Focus { x, y, born: self.now, used: self.now, n });
+    }
+
+    // ------------------------------------------------------------------ touch
+    pub fn touch(&mut self, id: i32, ph: Phase, x: f32, y: f32, t: f64) {
+        match ph {
+            Phase::Down => {
+                if let Some(a) = &self.touch {
+                    // The second finger on the picture zooms.
+                    if self.second.is_none() && matches!(a.hand, Hand::View { .. }) {
+                        self.second = Some((id, x, y));
+                        self.pinch = Some((a.x - x).hypot(a.y - y).max(20.0));
+                        self.zoom.grab();
+                        self.wheel_until = self.now + 0.9;
+                    }
+                    return;
+                }
+                let Some((r, z)) = self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).copied() else { return };
+                let hand = match z {
+                    Zone::Act(a) => {
+                        self.pressed = Some(a);
+                        Hand::Act(a, r)
+                    }
+                    Zone::Zoom => {
+                        let open = self.wheel.to > 0.0;
+                        if open {
+                            self.zoom.grab();
+                        }
+                        Hand::Zoom { stop: self.stop_at(x), open }
+                    }
+                    Zone::Shutter => {
+                        self.press.to = 1.0;
+                        self.burst = 0;
+                        Hand::Shutter { film: false, burst: false, locked: false }
+                    }
+                    Zone::Modes => Hand::Modes { base: self.mode_x.x, moved: false },
+                    Zone::Slide(s) => {
+                        let h = Hand::Slide(s, self.slide_from(s));
+                        self.slide(s, self.slide_from(s), x, y, x, y);
+                        h
+                    }
+                    Zone::View => Hand::View { kind: View::Fresh },
+                };
+                let mut track = Tracker::default();
+                track.push(t, x, y);
+                self.touch = Some(Touch { hand, id, x0: x, y0: y, x, y, t0: f64::NAN, track });
+            }
+            Phase::Move => {
+                if let Some(s) = &mut self.second
+                    && s.0 == id
+                {
+                    (s.1, s.2) = (x, y);
+                }
+                let Some(a) = &mut self.touch else { return };
+                if a.id == id {
+                    (a.x, a.y) = (x, y);
+                    a.track.push(t, x, y);
+                }
+                if let (Some(s), Some(d)) = (self.second, self.pinch) {
+                    let k = (a.x - s.1).hypot(a.y - s.2) / d;
+                    self.zoom.pinch(k);
+                    self.wheel_until = self.now + 0.9;
+                    return;
+                }
+                if a.id == id {
+                    self.drag();
+                }
+            }
+            Phase::Up | Phase::Cancel => {
+                if self.second.is_some() {
+                    // Both hands off: what is left of the touch does nothing more.
+                    (self.second, self.pinch, self.touch) = (None, None, None);
+                    self.zoom.release(0.0);
+                    return;
+                }
+                if self.touch.as_ref().is_some_and(|a| a.id == id) {
+                    let mut a = self.touch.take().unwrap();
+                    if ph == Phase::Up {
+                        (a.x, a.y) = (x, y);
+                    }
+                    self.lift(a, ph == Phase::Up, t);
+                }
+            }
+        }
+    }
+    fn drag(&mut self) {
+        let Some(a) = &mut self.touch else { return };
+        let (x, y, dx, dy) = (a.x, a.y, a.x - a.x0, a.y - a.y0);
+        match &mut a.hand {
+            Hand::Zoom { open, .. } => {
+                if !*open && dx.abs() > 7.0 {
+                    *open = true;
+                    self.zoom.grab();
+                    self.wheel.to = 1.0;
+                    // It starts turning under the finger, without a jump.
+                    a.x0 = a.x;
+                }
+                if *open {
+                    let d = a.x - a.x0;
+                    let stops = self.stops.clone();
+                    self.zoom.turn(d, &stops);
+                }
+            }
+            Hand::Shutter { film, burst, locked } => {
+                if *film && dx > 60.0 {
+                    *locked = true;
+                } else if !*film && !*burst && dx < -34.0 && matches!(self.mode, Mode::Photo | Mode::Portrait) {
+                    *burst = true;
+                    self.fire(1);
+                }
+            }
+            Hand::Modes { base, moved } => {
+                if !self.recording {
+                    *moved |= dx.abs() > 6.0;
+                    if *moved {
+                        let v = (*base - dx / 84.0).clamp(-0.3, MODES.len() as f32 - 0.7);
+                        self.mode_x.snap(v);
+                        self.mode_open.to = 1.0;
+                    }
+                }
+            }
+            Hand::Slide(s, from) => {
+                let (s, from, x0, y0) = (*s, *from, a.x0, a.y0);
+                self.slide(s, from, x0, y0, x, y);
+            }
+            Hand::View { kind } => match kind {
+                View::Fresh => {
+                    if self.focus.is_some() && dy.abs() > 8.0 && dy.abs() > dx.abs() && self.panel.to == 0.0 {
+                        *kind = View::Sun(self.ev);
+                        a.y0 = y;
+                    } else if dx.abs() > 14.0 && dx.abs() > dy.abs() * 1.3 && !self.recording {
+                        *kind = View::Modes;
+                        self.mode_open.to = 1.0;
+                        self.mode_until = self.now + 0.8;
+                    } else if dy.abs() > 22.0 && dy.abs() > dx.abs() * 1.3 {
+                        *kind = View::Panel;
+                        let up = dy < 0.0;
+                        self.open_panel(up);
+                    }
+                }
+                View::Sun(from) => {
+                    let ev = *from - dy / 90.0;
+                    self.set_ev(ev);
+                    if let Some(f) = &mut self.focus {
+                        f.used = self.now;
+                    }
+                }
+                _ => {}
+            },
+            Hand::Act(..) => {}
+        }
+    }
+    fn lift(&mut self, a: Touch, up: bool, t: f64) {
+        let (dx, dy) = (a.x - a.x0, a.y - a.y0);
+        self.press.to = 0.0;
+        self.pressed = None;
+        match a.hand {
+            Hand::Act(act, r) if up && r.inset(-14.0).contains(a.x, a.y) => self.act(act),
+            Hand::Zoom { open: true, .. } => {
+                self.zoom.release(if up { a.track.velocity(t).0 } else { 0.0 });
+                self.wheel_until = self.now + 0.9;
+            }
+            Hand::Zoom { stop, .. } if up => {
+                if let Some(z) = stop {
+                    // A second tap on the main lens goes on to what lies between.
+                    self.zoom.go(z);
+                    self.tick();
+                }
+            }
+            Hand::Shutter { film, burst, locked } => {
+                if film {
+                    if !locked {
+                        self.rig.send(Cmd::Record(false));
+                    }
+                } else if burst {
+                    self.say(format!("{} {}", self.burst.max(1), tr("photos", "foto")));
+                } else if up {
+                    self.shoot();
+                }
+            }
+            Hand::Modes { moved, .. } if !self.recording => {
+                let i = if moved {
+                    let v = a.track.velocity(t).0;
+                    self.mode_x.x - v / 900.0
+                } else {
+                    self.mode_at(a.x)
+                };
+                let i = i.round().clamp(0.0, MODES.len() as f32 - 1.0);
+                self.mode_x.to = i;
+                self.mode_until = self.now + 0.9;
+                self.set_mode(MODES[i as usize]);
+            }
+            Hand::View { kind: View::Modes } if up => {
+                let i = MODES.iter().position(|m| *m == self.mode).unwrap_or(3) as i32;
+                if dx.abs() > 40.0 || a.track.velocity(t).0.abs() > 300.0 {
+                    self.set_mode(MODES[(i - dx.signum() as i32).clamp(0, MODES.len() as i32 - 1) as usize]);
+                }
+                self.mode_until = self.now + 0.9;
+            }
+            Hand::View { kind: View::Fresh } if up && dx.hypot(dy) < 12.0 => {
+                if self.panel.to > 0.0 {
+                    self.open_panel(false);
+                } else if self.mode != Mode::Pano {
+                    self.lock = false;
+                    self.ev = 0.0;
+                    self.point(a.x, a.y);
+                    self.tick();
+                }
+            }
+            _ => {}
+        }
+    }
+    pub(crate) fn open_panel(&mut self, on: bool) {
+        self.panel.to = on as u8 as f32;
+        if !on {
+            self.tool = None;
+            self.editing = false;
+        }
+    }
+    pub(crate) fn set_ev(&mut self, v: f32) {
+        let (a, b) = self.lens_now().map_or((-2.0, 2.0), |l| (l.ev.0.max(-2.0), l.ev.1.min(2.0)));
+        let v = v.clamp(a, b);
+        if v == 0.0 && self.ev != 0.0 {
+            self.tick();
+        }
+        self.ev = v;
+    }
+    fn slide_from(&self, s: Slider) -> f32 {
+        match s {
+            Slider::Exposure => self.ev,
+            Slider::Depth => self.prefs.depth,
+            Slider::Looks => self.looks_x,
+            Slider::Sheet => self.sheet_y,
+            Slider::Tone => 0.0,
+        }
+    }
+    fn slide(&mut self, s: Slider, from: f32, x0: f32, y0: f32, x: f32, y: f32) {
+        match s {
+            Slider::Exposure => {
+                let v = from - (x - x0) / 60.0;
+                self.set_ev(if v.abs() < 0.06 { 0.0 } else { v });
+            }
+            Slider::Depth => self.prefs.depth = (from - (x - x0) / 260.0).clamp(0.05, 1.0),
+            Slider::Looks => self.looks_x = (from + x0 - x).clamp(0.0, self.looks_span),
+            Slider::Sheet => {
+                let y = from + y0 - y;
+                self.sheet_y = y.clamp(0.0, self.sheet_span);
+                if y < -90.0 {
+                    self.sheet.to = 0.0;
+                }
+            }
+            Slider::Tone => {
+                if let Some((r, _)) = self.hits.iter().find(|h| h.1 == Zone::Slide(Slider::Tone)) {
+                    let q = |v: f32| if v.abs() < 0.07 { 0.0 } else { v.clamp(-1.0, 1.0) };
+                    let (c, t) = (q((x - r.cx()) / r.w * 2.0), q((r.cy() - y) / r.h * 2.0));
+                    if (c == 0.0 && self.prefs.color != 0.0) || (t == 0.0 && self.prefs.tone != 0.0) {
+                        self.tick();
+                    }
+                    (self.prefs.color, self.prefs.tone) = (c, t);
+                    self.small_at = 0.0;
+                }
+            }
+        }
+    }
+    pub(crate) fn act(&mut self, a: Act) {
+        match a {
+            Act::Flip => {
+                if self.recording || lens::side(&self.lenses, !self.front).next().is_none() {
+                    return;
+                }
+                self.front = !self.front;
+                self.veil.snap(self.veil.x.max(0.6));
+                self.veil_on();
+                (self.focus, self.lock, self.ev, self.torch) = (None, false, 0.0, false);
+                self.sides();
+                self.tick();
+            }
+            Act::Gallery => self.rig.open(self.last_uri.as_deref()),
+            Act::Panel => {
+                let on = self.panel.to == 0.0;
+                self.open_panel(on);
+                self.tick();
+            }
+            Act::PanelBack => {
+                self.tool = None;
+                self.keep();
+            }
+            Act::PanelEdit => self.editing = !self.editing,
+            Act::PanelReset => {
+                let d = Prefs::default();
+                (self.prefs.pins, self.prefs.film_pins) = (d.pins, d.film_pins);
+                self.keep();
+            }
+            Act::Tool(t) if self.editing => {
+                let film = self.mode.films();
+                let p = if film { &mut self.prefs.film_pins } else { &mut self.prefs.pins };
+                match p.iter().position(|x| *x == t) {
+                    Some(i) => {
+                        p.remove(i);
+                    }
+                    None if p.len() < 5 => p.push(t),
+                    None => self.say(tr("Five at most", "Paling banyak lima")),
+                }
+                self.tick();
+                self.keep();
+            }
+            Act::Tool(t) => self.use_tool(t),
+            Act::Choice(t, i) => self.choose(t, i),
+            Act::Look(i) => {
+                self.prefs.look = LOOKS.get(i.wrapping_sub(1)).map_or(String::new(), |l| l.id.into());
+                if i == 0 {
+                    (self.prefs.tone, self.prefs.color) = (0.0, 0.0);
+                }
+                self.small_at = 0.0;
+                self.tick();
+                self.keep();
+            }
+            Act::Code => {
+                if let Some(k) = self.code() {
+                    self.rig.link(&k.text);
+                }
+            }
+            Act::Settings(on) => {
+                self.sheet.to = on as u8 as f32;
+                self.sheet_y = 0.0;
+                self.open_panel(false);
+                self.keep();
+            }
+            Act::Row(i) => {
+                self.row(i);
+                self.tick();
+                self.keep();
+            }
+            // A photo while filming.
+            Act::Still => {
+                self.fire(1);
+                self.rig.haptic(Haptic::Tap);
+            }
+            Act::Pause => {
+                self.paused = !self.paused;
+                self.rig.send(Cmd::Pause(self.paused));
+                self.rig.haptic(Haptic::Tap);
+            }
+            Act::Unlock => (self.lock, self.focus, self.ev) = (false, None, 0.0),
+            Act::Nothing => {}
+        }
+    }
+    fn use_tool(&mut self, t: Tool) {
+        self.tick();
+        let p = &mut self.prefs;
+        match t {
+            Tool::Live => p.live = !p.live,
+            Tool::Grid => p.grid = !p.grid,
+            Tool::Level => p.level = !p.level,
+            Tool::Steady => p.steady = !p.steady,
+            Tool::Night => p.night = !p.night,
+            Tool::Format => p.raw = !p.raw,
+            Tool::Flash if self.mode.films() => self.torch = !self.torch,
+            Tool::Settings => return self.act(Act::Settings(true)),
+            // From the top bar the panel opens right at the tool.
+            _ => {
+                self.panel.to = 1.0;
+                self.tool = Some(t);
+                self.tool_in.snap(0.0);
+                self.tool_in.to = 1.0;
+            }
+        }
+        if t == Tool::Live {
+            self.say(if self.prefs.live { tr("Live On", "Live Aktif") } else { tr("Live Off", "Live Nonaktif") });
+        }
+        self.keep();
+    }
+    fn choose(&mut self, t: Tool, i: usize) {
+        match t {
+            Tool::Flash => self.prefs.flash = [Flash::Auto, Flash::On, Flash::Off][i.min(2)],
+            Tool::Timer => self.prefs.timer = [0, 3, 5, 10][i.min(3)],
+            Tool::Aspect => self.prefs.aspect = i as u8,
+            Tool::Size => {
+                if let Some(f) = self.films().get(i).copied() {
+                    if self.mode == Mode::SloMo { self.prefs.slow = f } else { self.prefs.film = f }
+                    self.veil_on();
+                }
+            }
+            _ => {}
+        }
+        self.tick();
+        self.keep();
+    }
+    /// The whole list, for the row of round samples: 0 is none.
+    pub(crate) fn look_at(i: usize) -> Option<&'static Look> {
+        LOOKS.get(i.wrapping_sub(1))
+    }
+    /// The back gesture closes what is open. False when there is nothing left to close.
+    pub fn back(&mut self) -> bool {
+        if self.sheet.to > 0.0 {
+            self.act(Act::Settings(false));
+        } else if self.tool.is_some() {
+            self.act(Act::PanelBack);
+        } else if self.panel.to > 0.0 {
+            self.open_panel(false);
+        } else if self.countdown.take().is_some() || self.pano.take().is_some() {
+        } else if self.recording {
+            self.rig.send(Cmd::Record(false));
+        } else {
+            return false;
+        }
+        true
+    }
+    /// The back key: true when it was for the app. Pressing and letting go get the same answer.
+    pub fn back_key(&mut self, down: bool) -> bool {
+        if down {
+            self.back_taken = self.back();
+        }
+        self.back_taken
+    }
+    /// For the lab: does what a button does, wherever it is.
+    pub fn act_for_tests(&mut self, a: Act) {
+        self.act(a);
+    }
+    pub fn trouble(&mut self, t: &str) {
+        self.say(t);
+    }
+    pub fn moving(&self) -> bool {
+        self.zoom.moving()
+    }
+}

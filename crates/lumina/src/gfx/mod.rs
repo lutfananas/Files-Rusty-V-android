@@ -309,6 +309,8 @@ struct State {
     alpha: f32,
     clip: [f32; 4], // device pixels
     clip_r: f32,
+    /// Turned about this point (device pixels) by this angle; not for glass and photos.
+    turn: [f32; 3],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -341,7 +343,7 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(font_dirs: &[&str]) -> Self {
-        let st = State { s: 1.0, tx: 0.0, ty: 0.0, alpha: 1.0, clip: [0.0; 4], clip_r: 0.0 };
+        let st = State { s: 1.0, tx: 0.0, ty: 0.0, alpha: 1.0, clip: [0.0; 4], clip_r: 0.0, turn: [0.0; 3] };
         Canvas { scale: 1.0, w: 0.0, h: 0.0, text: TextEngine::new(font_dirs), quads: vec![], glasses: vec![], photos: vec![], cmds: vec![], st, stack: vec![] }
     }
     pub fn begin(&mut self, w_px: u32, h_px: u32, scale: f32) {
@@ -353,7 +355,7 @@ impl Canvas {
         self.photos.clear();
         self.cmds.clear();
         self.stack.clear();
-        self.st = State { s: 1.0, tx: 0.0, ty: 0.0, alpha: 1.0, clip: [-9.0, -9.0, w_px as f32 + 18.0, h_px as f32 + 18.0], clip_r: 0.0 };
+        self.st = State { s: 1.0, tx: 0.0, ty: 0.0, alpha: 1.0, clip: [-9.0, -9.0, w_px as f32 + 18.0, h_px as f32 + 18.0], clip_r: 0.0, turn: [0.0; 3] };
         self.text.begin_frame();
     }
     pub fn screen(&self) -> Rect {
@@ -377,6 +379,11 @@ impl Canvas {
         self.st.tx += x * self.st.s;
         self.st.ty += y * self.st.s;
     }
+    /// Turns shapes, text and icons drawn from here on about a point, clockwise.
+    pub fn turn(&mut self, x: f32, y: f32, angle: f32) {
+        let p = self.px(rect(x, y, 0.0, 0.0));
+        self.st.turn = [p[0], p[1], angle];
+    }
     pub fn fade(&mut self, a: f32) {
         self.st.alpha *= a.clamp(0.0, 1.0);
     }
@@ -398,9 +405,17 @@ impl Canvas {
     }
 
     // -- primitives -----------------------------------------------------------
-    fn push(&mut self, q: Quad, tex: Option<Arc<Tex>>) {
+    fn push(&mut self, mut q: Quad, tex: Option<Arc<Tex>>) {
         if q.extra[2] <= 0.002 {
             return;
+        }
+        if self.st.turn[2] != 0.0 {
+            let [x, y, a] = self.st.turn;
+            let (dx, dy) = (q.rect[0] + q.rect[2] / 2.0 - x, q.rect[1] + q.rect[3] / 2.0 - y);
+            let (s, c) = a.sin_cos();
+            q.rect[0] = x + dx * c - dy * s - q.rect[2] / 2.0;
+            q.rect[1] = y + dx * s + dy * c - q.rect[3] / 2.0;
+            q.extra[0] += a;
         }
         let (r, c, m) = (q.rect, q.clip, q.extra[1] * 2.0 + if q.extra[0] != 0.0 { q.rect[2] + q.rect[3] } else { 0.0 });
         if r[0] - m > c[0] + c[2] || r[1] - m > c[1] + c[3] || r[0] + r[2] + m < c[0] || r[1] + r[3] + m < c[1] {

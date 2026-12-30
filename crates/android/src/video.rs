@@ -1,7 +1,7 @@
 //! Video: the system's MediaPlayer decodes and plays the sound, its pictures come back as pixels.
 use crate::film::{Extractor, open_track};
 use crate::jvm::{Env, Jvm, Obj, call, new, obj, service, str};
-use crate::system::parse;
+use droid::media::parse;
 use android_activity::AndroidAppWaker;
 use anyhow::Result;
 use jni::objects::{JObject, JValue};

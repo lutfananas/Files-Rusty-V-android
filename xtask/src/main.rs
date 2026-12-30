@@ -1,4 +1,4 @@
-//! Builds the APK without Gradle:  cargo xtask apk [arm64|x86_64]...  (default arm64)
+//! Builds the APK without Gradle:  cargo xtask apk [photos|camera|probe] [arm64|x86_64]...  (default photos, arm64)
 use anyhow::{Context, Result, bail, ensure};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,6 +7,13 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 const MIN_SDK: u32 = 31;
 const TARGET_SDK: u32 = 37;
+
+/// Name on the command line, package, library, folder, finished file.
+const APPS: [(&str, &str, &str, &str, &str); 3] = [
+    ("photos", "lumina-android", "liblumina_android.so", "crates/android", "Lumina.apk"),
+    ("camera", "camera-android", "libcamera_android.so", "crates/camera-android", "LuminaCamera.apk"),
+    ("probe", "probe", "libprobe.so", "crates/probe", "LuminaProbe.apk"),
+];
 
 fn run(c: &mut Command) -> Result<()> {
     let s = c.status().with_context(|| format!("cannot start {:?}", c.get_program()))?;
@@ -22,9 +29,11 @@ fn newest(dir: &Path) -> Result<PathBuf> {
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) != Some("apk") {
-        bail!("usage: cargo xtask apk [arm64|x86_64]...");
+        bail!("usage: cargo xtask apk [photos|camera|probe] [arm64|x86_64]...");
     }
-    let mut abis: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+    let named = args.get(1).and_then(|a| APPS.iter().find(|p| p.0 == a));
+    let (_, package, lib, folder, file) = *named.unwrap_or(&APPS[0]);
+    let mut abis: Vec<&str> = args[1 + named.is_some() as usize..].iter().map(String::as_str).collect();
     if abis.is_empty() {
         abis.push("arm64");
     }
@@ -47,7 +56,7 @@ fn main() -> Result<()> {
         let clang = host.join(format!("bin/{triple}{MIN_SDK}-clang"));
         let var = triple.replace('-', "_");
         let mut c = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
-        c.current_dir(root).args(["build", "--release", "-p", "lumina-android", "--target", triple]);
+        c.current_dir(root).args(["build", "--release", "-p", package, "--lib", "--target", triple]);
         c.env(format!("CARGO_TARGET_{}_LINKER", var.to_uppercase()), &clang);
         c.env(format!("CC_{var}"), &clang).env(format!("AR_{var}"), host.join("bin/llvm-ar"));
         if *abi == "arm64" {
@@ -55,11 +64,11 @@ fn main() -> Result<()> {
             c.env(format!("CARGO_TARGET_{}_RUSTFLAGS", var.to_uppercase()), "-C link-arg=-Wl,-z,max-page-size=16384");
         }
         run(&mut c)?;
-        libs.push((format!("lib/{dir}/liblumina_android.so"), root.join(format!("target/{triple}/release/liblumina_android.so"))));
+        libs.push((format!("lib/{dir}/{lib}"), root.join(format!("target/{triple}/release/{lib}"))));
     }
 
-    let (res, raw, zipped, signed) = (out.join("res.zip"), out.join("raw.apk"), out.join("unsigned.apk"), out.join("Lumina.apk"));
-    let app = root.join("crates/android");
+    let (res, raw, zipped, signed) = (out.join("res.zip"), out.join("raw.apk"), out.join("unsigned.apk"), out.join(file));
+    let app = root.join(folder);
     run(Command::new(tools.join("aapt2")).arg("compile").arg("--dir").arg(app.join("res")).arg("-o").arg(&res))?;
     let version = env!("CARGO_PKG_VERSION");
     let code = version.split('.').filter_map(|n| n.parse::<u32>().ok()).fold(0, |a, n| a * 100 + n);

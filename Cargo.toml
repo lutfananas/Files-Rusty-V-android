@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/lumina", "crates/lab", "crates/android", "xtask"]
-default-members = ["crates/lumina", "crates/lab"]
+members = ["crates/lumina", "crates/lab", "crates/android", "crates/droid", "crates/probe", "crates/camera", "crates/camera-android", "xtask"]
+default-members = ["crates/lumina", "crates/lab", "crates/camera"]
 
 
 [workspace.package]
@@ -10,6 +10,7 @@ edition = "2024"
 
 [workspace.dependencies]
 lumina = { path = "crates/lumina" }
+droid = { path = "crates/droid" }
 anyhow = "1"
 log = "0.4"
 wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }

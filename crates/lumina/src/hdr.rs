@@ -304,6 +304,35 @@ fn map_jpeg(m: &Map) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Turns a finished JPEG into a Live Photo without touching its picture: the note goes in
+/// front, the video behind.
+pub fn attach(jpeg: &[u8], film: &[u8], us: i64) -> Result<Vec<u8>> {
+    ensure!(jpeg.starts_with(&[0xFF, 0xD8]), "not a JPEG");
+    let note = xmp(&format!(
+        "<rdf:Description rdf:about=\"\" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" xmlns:GCamera=\"http://ns.google.com/photos/1.0/camera/\" GCamera:MotionPhoto=\"1\" GCamera:MotionPhotoVersion=\"1\" GCamera:MotionPhotoPresentationTimestampUs=\"{us}\"><Container:Directory><rdf:Seq><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"image/jpeg\" Item:Semantic=\"Primary\" Item:Padding=\"0\"/></rdf:li><rdf:li rdf:parseType=\"Resource\"><Container:Item Item:Mime=\"video/mp4\" Item:Semantic=\"MotionPhoto\" Item:Length=\"{}\" Item:Padding=\"0\"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description>",
+        film.len()
+    ));
+    // Behind the camera data, which readers expect first; another note of this kind goes.
+    let mut at = 2;
+    let mut out = jpeg[..2].to_vec();
+    while let Some([0xFF, m @ (0xE0 | 0xE1), a, b]) = jpeg.get(at..at + 4) {
+        let end = at + 2 + u16::from_be_bytes([*a, *b]) as usize;
+        let Some(s) = jpeg.get(at..end) else { break };
+        if *m == 0xE1 && !s[4..].starts_with(b"Exif") {
+            at = end;
+            continue;
+        }
+        out.extend_from_slice(s);
+        at = end;
+    }
+    out.extend([0xFF, 0xE1]);
+    out.extend((note.len() as u16 + 2).to_be_bytes());
+    out.extend_from_slice(&note);
+    out.extend_from_slice(&jpeg[at..]);
+    out.extend_from_slice(film);
+    Ok(out)
+}
+
 /// One file with everything: the picture, its camera data, its light beyond white and the
 /// video that makes it a Live Photo (and at which microsecond of it the picture was taken).
 pub fn file(img: &Image, exif: Option<&[u8]>, map: Option<&Map>, film: Option<(&[u8], i64)>) -> Result<Vec<u8>> {
@@ -390,6 +419,18 @@ mod tests {
         let x = from_xmp(&m[s.iter().find(|s| s.0 == 0xE1).unwrap().1.clone()]).unwrap();
         let i = from_iso(m[s.iter().find(|s| s.0 == 0xE2).unwrap().1.clone()].strip_prefix(ISO).unwrap()).unwrap();
         assert!((x.max[0] - i.max[0]).abs() < 1e-4 && x.cap == i.cap && x.off == i.off && x.gamma == i.gamma);
+    }
+    #[test]
+    fn a_finished_picture_takes_a_film() {
+        let img = picture(64, 48, |x, _| (x * 4) as u8);
+        let plain = crate::meta::jpeg(&img, 90, None).unwrap();
+        let film = b"\0\0\0\x18ftypisom and the rest".to_vec();
+        let d = attach(&plain, &film, 5).unwrap();
+        assert_eq!(crate::meta::motion(&d), Some(film.len() as u64));
+        assert_eq!(crate::meta::unjpeg(&d).unwrap().px, crate::meta::unjpeg(&plain).unwrap().px);
+        for n in 0..plain.len().min(400) {
+            let _ = attach(&plain[..n], &film, 5);
+        }
     }
     #[test]
     fn notes_of_other_cameras_are_understood() {

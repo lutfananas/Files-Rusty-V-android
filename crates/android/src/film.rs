@@ -1,6 +1,6 @@
 //! Reading and writing videos with the phone's own codecs.
 use crate::jvm::{Env, Jvm, Obj, call, new, obj, sobj, str};
-use crate::system::{clear, insert_row, open_fd, parse, publish, resolver};
+use droid::media::{clear, insert_row, open_fd, parse, publish, resolver};
 use crate::video::convert;
 use anyhow::{Context, Result, anyhow, ensure};
 use jni::objects::{GlobalRef, JByteBuffer, JObject, JObjectArray, JValue};

@@ -1,0 +1,18 @@
+[package]
+name = "probe"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+zip = { version = "8", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+droid.workspace = true
+lumina.workspace = true
+log.workspace = true
+jni = "0.21"
+ndk-sys = "0.6"

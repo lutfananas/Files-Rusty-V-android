@@ -1,15 +1,15 @@
 //! Lumina Photos on Android: a NativeActivity whose every line is Rust.
 #![cfg(target_os = "android")]
 mod film;
-mod jvm;
 mod system;
-mod tilt;
 mod video;
 mod wide;
 
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use android_activity::{AndroidApp, AndroidAppWaker, InputStatus, MainEvent, PollEvent};
 use anyhow::{Context, Result};
+use droid::jvm;
+use droid::tilt::Tilt;
 use lumina::gfx::Renderer;
 use lumina::ui::{App, Phase};
 use ndk::native_window::{FrameRateCompatibility, NativeWindow};
@@ -141,7 +141,7 @@ fn run(droid: AndroidApp) -> Result<()> {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::GL;
     let inst = wgpu::Instance::new(desc);
-    let mut tilt = tilt::Tilt::new(&droid);
+    let mut tilt = Tilt::new(c"app.lumina.photos");
     let mut app: Option<App> = None;
     let mut screen: Option<Screen> = None;
     let mut wide: Option<wide::Wide> = None;

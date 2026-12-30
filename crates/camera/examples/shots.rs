@@ -1,0 +1,371 @@
+//! Runs the camera with a pretend phone and draws what it shows:
+//! shots PHOTO.jpg OUT_DIR   (the photo stands in for the world)
+use camera::rig::*;
+use camera::{Act, App, Tool, feed};
+use lumina::gfx::{Image, Renderer, instance};
+use lumina::platform::Haptic;
+use lumina::ui::Phase;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Files(Mutex<HashMap<String, Vec<u8>>>);
+impl Store for Files {
+    fn save(&self, data: &[u8], name: &str, _: &str, _: i64) -> anyhow::Result<String> {
+        println!("  saved {name}: {} kB, motion {:?}", data.len() / 1000, lumina::meta::motion(data));
+        self.0.lock().unwrap().insert(name.into(), data.into());
+        Ok(name.into())
+    }
+    fn load(&self, _: &str) -> Option<Vec<u8>> {
+        None
+    }
+    fn keep(&self, _: &str, _: &[u8]) {}
+    fn wake(&self) {}
+}
+struct World {
+    img: Image,
+    lenses: Vec<Lens>,
+    want: Option<Want>,
+    /// Zooms on their way through the camera, as in a real one.
+    pipe: VecDeque<f32>,
+    serial: u32,
+    /// Frames until a new session gives pictures.
+    dark: u32,
+    n: u32,
+    events: Vec<Event>,
+    light: Light,
+    gravity: [f32; 3],
+    store: Arc<Files>,
+    pan: f32,
+    least: f32,
+    watch: camera::flow::Watch,
+    /// Refreshes of the screen for one picture of the camera.
+    every: u32,
+    /// Nanoseconds between two of these refreshes, and since the start.
+    tick: i64,
+    time: i64,
+}
+struct Fake(Rc<RefCell<World>>);
+/// What a lens sees: the middle of the world, cut by its zoom.
+fn see(w: &World, zoom: f32, a: f32, tall: u32) -> Image {
+    let base = w.lenses.iter().map(|l| l.range.0).fold(1.0, f32::min);
+    let k = zoom / base;
+    let (iw, ih) = (w.img.w as f32, w.img.h as f32);
+    let (cw, ch) = if iw / ih > a { (ih * a / k, ih / k) } else { (iw / k, iw / a / k) };
+    let x = ((iw - cw) / 2.0 + w.pan).clamp(0.0, iw - cw);
+    w.img.crop(x as u32, ((ih - ch) / 2.0) as u32, cw as u32, ch as u32).resized((tall as f32 * a) as u32 & !1, tall)
+}
+impl Rig for Fake {
+    fn lenses(&self) -> Vec<Lens> {
+        self.0.borrow().lenses.clone()
+    }
+    fn want(&mut self, w: &Want) {
+        let mut s = self.0.borrow_mut();
+        let new = s.want.as_ref().is_none_or(|o| (o.lens, o.mode.films(), o.film) != (w.lens, w.mode.films(), w.film));
+        if new {
+            s.serial += 1;
+            s.dark = 9;
+            s.pipe.clear();
+        }
+        s.want = Some(w.clone());
+    }
+    fn send(&mut self, c: Cmd) {
+        let mut s = self.0.borrow_mut();
+        match c {
+            Cmd::Shoot(n) => {
+                s.events.push(Event::Exposed);
+                let i = see(&s, s.want.as_ref().unwrap().zoom, 0.75, 1024);
+                let j = lumina::meta::jpeg(&i, 92, None).unwrap();
+                let film = s.want.as_ref().unwrap().live.then(|| (b"\0\0\0\x18ftypisom0000".to_vec(), 1));
+                s.events.push(Event::Shot(Shot { jpegs: vec![j; n as usize], raw: None, film, taken: 1_798_650_902_123 }));
+            }
+            Cmd::Record(true) => s.events.push(Event::Recording),
+            Cmd::Record(false) => s.events.push(Event::Filmed(None)),
+            Cmd::Pause(_) => {}
+        }
+    }
+    fn events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.0.borrow_mut().events)
+    }
+    fn frame(&mut self, show: &mut dyn FnMut(&Frame)) -> bool {
+        let mut s = self.0.borrow_mut();
+        s.n += 1;
+        s.time += s.tick;
+        let Some(w) = s.want.clone() else { return false };
+        if s.dark > 0 {
+            s.dark -= 1;
+            return false;
+        }
+        // 30 pictures a second on a screen of 60.
+        if s.n % s.every != 0 {
+            return false;
+        }
+        s.pipe.push_back(w.zoom);
+        let zoom = if s.pipe.len() > 4 { s.pipe.pop_front().unwrap() } else { s.pipe[0] };
+        let front = s.lenses[w.lens].front;
+        let (turn, mirror) = if front { (270, true) } else { (90, false) };
+        let i = see(&s, zoom, if w.mode.films() { 0.5625 } else { 0.75 }, 960);
+        let (fw, fh, y, c) = feed::nv12(&i, turn, mirror);
+        s.least = s.least.min(zoom);
+        let mut f = Frame { w: fw, h: fh, y: &y, y_row: fw as usize, u: &c, v: &c[1..], c_row: fw as usize, c_step: 2, turn, mirror, lens: w.lens, serial: s.serial, zoom, time: s.time, step: None };
+        f.step = s.watch.see(&f);
+        show(&f);
+        true
+    }
+    fn light(&self) -> Light {
+        self.0.borrow().light
+    }
+    fn gravity(&self) -> [f32; 3] {
+        self.0.borrow().gravity
+    }
+    fn haptic(&self, _: Haptic) {}
+    fn store(&self) -> Arc<dyn Store> {
+        self.0.borrow().store.clone()
+    }
+    fn open(&self, u: Option<&str>) {
+        println!("  open {u:?}");
+    }
+    fn link(&self, t: &str) {
+        println!("  link {t}");
+    }
+}
+
+struct Phone {
+    app: App,
+    t: f64,
+    out: String,
+    world: Rc<RefCell<World>>,
+}
+const S: f32 = 2.0;
+impl Phone {
+    fn run(&mut self, secs: f64) {
+        let end = self.t + secs;
+        while self.t < end {
+            self.t += 1.0 / 60.0;
+            self.app.frame(402, 874, 1.0, self.t, 44.0, 24.0, None);
+        }
+    }
+    fn at(&mut self, ph: Phase, x: f32, y: f32) {
+        self.app.touch(0, ph, x, y, self.t);
+    }
+    fn tap(&mut self, x: f32, y: f32) {
+        self.at(Phase::Down, x, y);
+        self.run(0.05);
+        self.at(Phase::Up, x, y);
+        self.run(0.6);
+    }
+    fn drag(&mut self, a: (f32, f32), b: (f32, f32), secs: f64) {
+        self.at(Phase::Down, a.0, a.1);
+        let n = (secs * 60.0) as i32;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            self.at(Phase::Move, a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            self.run(1.0 / 60.0);
+        }
+    }
+    fn shot(&mut self, name: &str) {
+        // Only what is looked at is drawn at full size.
+        self.app.frame((402.0 * S) as u32, (874.0 * S) as u32, S, self.t, 44.0, 24.0, None);
+        let i = self.app.gpu.screenshot().unwrap();
+        std::fs::write(format!("{}/{name}.png", self.out), lumina::meta::png(&i).unwrap()).unwrap();
+        println!("{name}  zoom {:.2}", self.app.zoom.now());
+    }
+}
+fn lens(id: &str, front: bool, base: f32, range: (f32, f32)) -> Lens {
+    let f = |w, h, fps| Film { w, h, fps };
+    Lens {
+        id: id.into(),
+        front,
+        mm: 26.0 * base,
+        base,
+        range,
+        flash: !front,
+        ev: (-2.0, 2.0),
+        raw: true,
+        focus: true,
+        close: false,
+        films: vec![f(3840, 2160, 60), f(3840, 2160, 30), f(1920, 1080, 60), f(1920, 1080, 30)],
+        fast: vec![f(1920, 1080, 120)],
+        photos: vec![(4096, 3072), (8192, 6144)],
+        steady: true,
+        quick_from: base,
+    }
+}
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let img = lumina::meta::unjpeg(&std::fs::read(&a[1]).unwrap()).unwrap();
+    std::fs::create_dir_all(&a[2]).unwrap();
+    let store = Arc::new(Files::default());
+    let world = Rc::new(RefCell::new(World {
+        img,
+        lenses: vec![lens("0", false, 1.0, (1.0, 10.0)), lens("1", true, 1.0, (1.0, 4.0)), lens("2", false, 0.58, (0.58, 5.8))],
+        want: None,
+        pipe: VecDeque::new(),
+        serial: 0,
+        dark: 0,
+        n: 0,
+        events: vec![],
+        light: Light { iso: 200.0, seconds: 0.01, focused: true },
+        gravity: [0.0, 9.8, 0.0],
+        store: store.clone(),
+        pan: 0.0,
+        least: 99.0,
+        watch: Default::default(),
+        every: 2,
+        tick: 16_666_667,
+        time: 0,
+    }));
+    let gpu = Renderer::new(&instance(), None).unwrap();
+    let app = App::new(gpu, Box::new(Fake(world.clone())), &["/usr/share/fonts"]);
+    let mut p = Phone { app, t: 1.0, out: a[2].clone(), world };
+    let want: Vec<&str> = a.iter().skip(3).map(String::as_str).collect();
+    let go = |n: &str| want.is_empty() || want.contains(&n);
+    p.run(1.2);
+    if go("smooth") {
+        // A screen of 120 and a camera of 30, panned steadily: how far does the screen move at each refresh?
+        for (name, style) in [("plain", None), ("style", Some(24))] {
+            if let Some(l) = style {
+                p.app.act_for_tests(Act::Look(l));
+                p.run(0.6);
+            }
+            let mut luma = None;
+            let mut steps = vec![];
+            (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (4, 8_333_333);
+            for i in 0..150 {
+                p.t += 1.0 / 120.0;
+                p.world.borrow_mut().pan += 4.0;
+                p.app.frame(402, 874, 1.0, p.t, 44.0, 24.0, None);
+                if i < 110 {
+                    continue;
+                }
+                let s = p.app.gpu.screenshot().unwrap().crop(0, 170, 400, 300);
+                if i % 13 == 0 {
+                    std::fs::write(format!("{}/smooth_{name}_{i}.png", p.out), lumina::meta::png(&s).unwrap()).unwrap();
+                }
+                let (w, h, y, c) = feed::nv12(&s, 0, false);
+                let l = camera::flow::Luma::of(&Frame { w, h, y: &y, y_row: w as usize, u: &c, v: &c[1..], c_row: w as usize, c_step: 2, turn: 0, mirror: false, lens: 0, serial: 0, zoom: 1.0, time: 0, step: None });
+                if let Some(o) = luma.replace(l) {
+                    steps.push(camera::flow::measure(&o, 1.0, luma.as_ref().unwrap(), 1.0, Default::default()).map_or(f32::NAN, |m| m.x * h as f32));
+                }
+            }
+            println!("{name}: {}", steps.iter().map(|s| format!("{s:.2}")).collect::<Vec<_>>().join(" "));
+            p.world.borrow_mut().pan = 0.0;
+            (p.world.borrow_mut().every, p.world.borrow_mut().tick) = (2, 16_666_667);
+        }
+    }
+    if go("photo") {
+        p.shot("photo");
+        // The wheel comes out of the lens button and turns with the finger.
+        p.drag((201.0, 594.0), (150.0, 594.0), 0.25);
+        p.shot("wheel");
+        p.at(Phase::Move, 262.0, 594.0);
+        p.run(0.1);
+        p.shot("wheel_wide");
+        p.run(0.5);
+        p.shot("wheel_wide2");
+        p.at(Phase::Up, 262.0, 594.0);
+        p.run(1.6);
+        p.tap(245.0, 594.0);
+        p.shot("two");
+    }
+    if go("panel") {
+        p.tap(309.0, 736.0);
+        p.shot("panel");
+        p.tap(44.0, 407.0);
+        p.shot("panel_edit");
+        p.tap(44.0, 407.0);
+        p.app.act_for_tests(Act::Tool(Tool::Size));
+        p.run(0.5);
+        p.shot("panel_b");
+        p.app.back();
+        p.app.act_for_tests(Act::Tool(Tool::Styles));
+        p.run(0.6);
+        p.app.act_for_tests(Act::Look(24));
+        p.run(0.5);
+        p.shot("styles");
+        p.app.back();
+        p.app.back();
+        p.app.act_for_tests(Act::Tool(Tool::Exposure));
+        p.run(0.6);
+        p.shot("exposure");
+        p.app.back();
+        p.app.back();
+        p.app.act_for_tests(Act::Look(0));
+        p.run(0.5);
+    }
+    if go("focus") {
+        p.app.prefs.grid = true;
+        p.world.borrow_mut().gravity = [0.6, 9.7, 0.0];
+        p.tap(250.0, 300.0);
+        p.shot("focus");
+        p.world.borrow_mut().gravity = [-9.8, 0.0, 0.0];
+        p.run(0.8);
+        p.shot("sideways");
+        p.world.borrow_mut().gravity = [0.0, 9.8, 0.0];
+        p.app.prefs.grid = false;
+        p.run(0.8);
+    }
+    if go("modes") {
+        p.drag((201.0, 810.0), (240.0, 810.0), 0.2);
+        p.shot("modes");
+        p.at(Phase::Up, 240.0, 810.0);
+        p.run(1.6);
+        p.shot("video");
+        p.tap(201.0, 736.0);
+        p.run(2.0);
+        p.shot("filming");
+        p.tap(201.0, 736.0);
+        p.app.set_mode(Mode::Pano);
+        p.run(1.2);
+        p.tap(201.0, 736.0);
+        for _ in 0..90 {
+            p.world.borrow_mut().pan += 5.0;
+            p.run(1.0 / 60.0);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        p.shot("pano");
+        p.tap(201.0, 736.0);
+        p.world.borrow_mut().pan = 0.0;
+        p.app.set_mode(Mode::Portrait);
+        p.run(1.0);
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        p.run(1.0);
+        p.shot("portrait");
+        p.app.set_mode(Mode::Photo);
+        p.run(1.0);
+    }
+    if go("save") {
+        // Plain, square with a style, night, live.
+        p.tap(201.0, 736.0);
+        p.app.prefs.aspect = 2;
+        p.app.prefs.look = "kyoto".into();
+        p.run(0.5);
+        p.shot("square");
+        p.tap(201.0, 736.0);
+        p.app.prefs.aspect = 0;
+        p.app.prefs.look = String::new();
+        p.app.prefs.live = true;
+        p.tap(201.0, 736.0);
+        p.world.borrow_mut().light = Light { iso: 3200.0, seconds: 0.05, focused: true };
+        p.run(0.4);
+        p.shot("night");
+        p.tap(201.0, 736.0);
+        p.app.act_for_tests(Act::Settings(true));
+        p.run(0.8);
+        p.shot("settings");
+        p.app.back();
+        p.app.act_for_tests(Act::Flip);
+        p.run(1.2);
+        p.shot("front");
+        for _ in 0..60 {
+            p.run(0.05);
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for (n, d) in store.0.lock().unwrap().iter() {
+            std::fs::write(format!("{}/{n}", p.out), d).unwrap();
+        }
+    }
+}
+

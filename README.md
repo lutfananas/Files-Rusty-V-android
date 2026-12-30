@@ -68,12 +68,48 @@ Recognition (people, things, text, documents, duplicates) and place names work o
 | `crates/lumina` | Everything that is not Android: renderer (`gfx`), photo engine (`edit`), recognition (`ml`), library, interface (`ui`) |
 | `crates/android` | The activity, MediaStore, video, keyboard, lock and sensors |
 | `crates/lab` | Runs the app on a pretend phone from a touch script and saves screenshots; also contact sheets of all looks |
-| `xtask` | Builds and signs the APK |
+| `crates/droid` | What the apps share on Android: window and frames, JNI, camera list, MediaStore, sensors |
+| `crates/camera`, `crates/camera-android` | Lumina Camera: what does not depend on the phone, and what does |
+| `crates/probe` | Lumina Probe |
+| `xtask` | Builds and signs the APKs |
 
 ```sh
 cargo test -p lumina
 cargo run -p lumina-lab -- app <folder of JPEGs> <script>   # script commands: crates/lab/src/phone.rs
 ```
+
+## Lumina Camera
+
+A camera modelled on the Camera app of iOS 27, in Rust like the gallery: Camera2 through the NDK,
+the preview drawn with wgpu, films encoded with `AMediaCodec`. Fitted to the POCO X8 Pro.
+
+```sh
+cargo xtask apk camera          # target/apk/LuminaCamera.apk
+cargo test -p camera
+cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pretend phone, as pictures and numbers
+```
+
+| | |
+|---|---|
+| Modes | Time-lapse, slo-mo, video, photo, portrait, panorama; hold the shutter for a film, drag it for a burst |
+| Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
+| Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), that switch is used; the rate is measured, and if it is not reached the app falls back and says so |
+| Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
+| Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
+
+How the preview gets to 120: the camera's thread measures how the view moved from picture to picture
+(shift, turn and size, finer than a pixel; `crates/camera/src/flow.rs`). At every refresh the nearest picture is put
+where it would have been at that moment. This costs one camera picture of delay. Things that move by
+themselves inside the view still change at the rate of the camera.
+
+What it does not do: Cinematic and Spatial modes, Siri mode, HDR film. Slo-mo is 60 slowed down, as faster
+sessions exist only in Java. The ultrawide lens of this phone films at up to 30, and no photo can be taken while filming at 60.
+
+## Lumina Probe
+
+`cargo xtask apk probe` builds an app that writes down what a phone's cameras can do: Camera2 characteristics
+with the maker's own keys, encoders and, with root, the HAL, JAR and configuration files. The report is a ZIP
+in Download; nothing is sent anywhere.
 
 ## Licences
 
