@@ -1,0 +1,4 @@
+assets/places.tsv is derived from the GeoNames geographical database
+(https://www.geonames.org), licensed under Creative Commons Attribution 4.0
+(https://creativecommons.org/licenses/by/4.0/). Changes: reduced to place name,
+region and coordinates rounded to 0.01 degree.

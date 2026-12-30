@@ -28,7 +28,7 @@ impl Rng {
     }
 }
 
-fn halve(p: &Plane, hole: &[bool]) -> (Plane, Vec<bool>) {
+fn halve(p: &Plane, hole: &[bool], keep: bool) -> (Plane, Vec<bool>) {
     let (w, h) = ((p.w / 2).max(1), (p.h / 2).max(1));
     let mut px = Vec::with_capacity((w * h) as usize);
     let mut ho = Vec::with_capacity((w * h) as usize);
@@ -38,7 +38,7 @@ fn halve(p: &Plane, hole: &[bool]) -> (Plane, Vec<bool>) {
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                 let i = ((y * 2 + dy).min(p.h - 1) * p.w + (x * 2 + dx).min(p.w - 1)) as usize;
                 any |= hole[i];
-                if !hole[i] {
+                if keep || !hole[i] {
                     n += 1.0;
                     for c in 0..3 {
                         s[c] += p.px[i][c];
@@ -50,6 +50,69 @@ fn halve(p: &Plane, hole: &[bool]) -> (Plane, Vec<bool>) {
         }
     }
     (Plane { w, h, px }, ho)
+}
+
+/// Seamless-cloning step: the colour error along the rim is spread smoothly over the
+/// filled area (Laplace equation, successive over-relaxation), so no edge remains.
+fn blend_rim(p: &mut Plane, hole: &[bool]) {
+    let (w, h) = (p.w, p.h);
+    let mut d = vec![[0.0f32; 3]; hole.len()];
+    let mut fixed = vec![false; hole.len()];
+    let near = |x: i32, y: i32| [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)].into_iter().filter(move |n| n.0 >= 0 && n.1 >= 0 && n.0 < w && n.1 < h);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if !hole[i] {
+                continue;
+            }
+            let (mut s, mut n) = ([0.0; 3], 0.0);
+            for (u, v) in near(x, y).filter(|n| !hole[(n.1 * w + n.0) as usize]) {
+                n += 1.0;
+                for c in 0..3 {
+                    s[c] += p.at(u, v)[c] - p.px[i][c];
+                }
+            }
+            if n > 0.0 {
+                // A big step is a real edge in the picture; do not smear it.
+                d[i] = s.map(|v: f32| (v / n).clamp(-0.14, 0.14));
+                fixed[i] = true;
+            }
+        }
+    }
+    for _ in 0..160 {
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) as usize;
+                if !hole[i] {
+                    continue;
+                }
+                let (mut s, mut n) = ([0.0; 3], 0.0);
+                for (u, v) in near(x, y) {
+                    let j = (v * w + u) as usize;
+                    if hole[j] {
+                        n += 1.0;
+                        for c in 0..3 {
+                            s[c] += d[j][c];
+                        }
+                    }
+                }
+                if n > 0.0 {
+                    // Rim values only soften along the rim; inside follows its neighbours.
+                    let k = if fixed[i] { 0.25 } else { 1.8 };
+                    for c in 0..3 {
+                        d[i][c] += (s[c] / n - d[i][c]) * k * if fixed[i] { 0.02 } else { 1.0 };
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..hole.len() {
+        if hole[i] {
+            for c in 0..3 {
+                p.px[i][c] = (p.px[i][c] + d[i][c]).clamp(0.0, 1.0);
+            }
+        }
+    }
 }
 
 /// Rough first guess: grow colours inwards from the rim, one ring at a time.
@@ -229,6 +292,10 @@ fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rn
 
 /// Replaces the pixels where `mask` (same size, 0..=255) is set.
 pub fn fill(img: &mut Image, mask: &[u8]) {
+    fill_from(img, mask, false)
+}
+/// With `keep`, what is already in the hole serves as the first guess.
+fn fill_from(img: &mut Image, mask: &[u8], keep: bool) {
     let (w, h) = (img.w as i32, img.h as i32);
     let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
     for y in 0..h {
@@ -264,7 +331,7 @@ pub fn fill(img: &mut Image, mask: &[u8]) {
     let mut levels = vec![(base, hole)];
     while levels.last().unwrap().0.w.min(levels.last().unwrap().0.h) > 44 {
         let (p, h) = levels.last().unwrap();
-        levels.push(halve(p, h));
+        levels.push(halve(p, h, keep));
     }
     let mut rng = Rng(0x9E3779B9);
     let mut field: Option<(Field, i32)> = None;
@@ -272,6 +339,7 @@ pub fn fill(img: &mut Image, mask: &[u8]) {
     let mut done = None;
     while let Some((mut p, h)) = levels.pop() {
         match &coarse {
+            None if keep => {}
             None => onion(&mut p, &h),
             Some(c) => {
                 for i in 0..h.len() {
@@ -286,9 +354,10 @@ pub fn fill(img: &mut Image, mask: &[u8]) {
         let f = solve(&mut p, &h, field.as_ref().map(|f| (&f.0, f.1)), &mut rng, em);
         field = f.map(|f| (f, p.w));
         coarse = Some(p.clone());
-        done = Some(p);
+        done = Some((p, h));
     }
-    let low = done.unwrap();
+    let (mut low, low_hole) = done.unwrap();
+    blend_rim(&mut low, &low_hole);
     // Full resolution: low-frequency colour from the solution, texture copied through the offsets.
     let src = img.clone();
     let lowv = |u: f32, v: f32| {
@@ -350,7 +419,7 @@ pub fn extend(img: &Image, by: [f32; 4]) -> Image {
             mask[row + l as usize..row + (l + w) as usize].fill(0);
         }
     }
-    fill(&mut out, &mask);
+    fill_from(&mut out, &mask, true);
     out
 }
 fn mirror(i: i32, n: i32) -> u32 {

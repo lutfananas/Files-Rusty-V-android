@@ -74,6 +74,41 @@ fn main() -> Result<()> {
             }
             save(arg(2), &sheet(&out, 7))?;
         }
+        // ml <photo>...: labels, faces, timing; subject cut-outs go to /tmp-like dir given by LAB_OUT
+        "ml" => {
+            let mut people = lumina::ml::People::default();
+            for p in &args[1..] {
+                let img = open(p)?.fit_within(800);
+                let t = std::time::Instant::now();
+                let mut f = lumina::ml::analyse(&img);
+                f.faces.iter_mut().for_each(|x| people.assign(x));
+                let l: Vec<_> = f.labels.iter().map(|l| lumina::ml::label_name(*l)).chain(f.labels.iter().filter(|l| **l >= 1000).map(|l| lumina::ml::label_words(*l))).collect();
+                println!("{} {:?} faces {:?} doc {} sharp {:.2} {:?}", p.rsplit('/').next().unwrap(), l, f.faces.iter().map(|x| x.person).collect::<Vec<_>>(), f.doc, f.sharp, t.elapsed());
+            }
+        }
+        "cut" => {
+            let t = std::time::Instant::now();
+            let mut c = lumina::ml::cut_out(&open(arg(1))?.fit_within(800))?;
+            println!("{:?}", t.elapsed());
+            c.px.chunks_exact_mut(4).for_each(|p| (0..3).for_each(|i| p[i] = ((p[i] as u32 * p[3] as u32 + [40, 160, 90][i] * (255 - p[3] as u32)) / 255) as u8));
+            save(arg(2), &c)?;
+        }
+        // heal <photo> <out> x y w h (fractions), extend <photo> <out>
+        "heal" => {
+            let mut img = open(arg(1))?;
+            let v: Vec<f32> = args[3..7].iter().map(|s| s.parse().unwrap()).collect();
+            let s = edit::Stroke { tool: 3, color: [0.0; 4], width: v[2], pts: vec![[v[0], v[1]], [v[0], v[1] + v[3]]] };
+            let t = std::time::Instant::now();
+            img = edit::run_op(img, &edit::PixelOp::Heal(s));
+            println!("{:?}", t.elapsed());
+            save(arg(2), &img)?;
+        }
+        "extend" => {
+            let t = std::time::Instant::now();
+            let img = edit::fill::extend(&open(arg(1))?, [0.2, 0.1, 0.2, 0.1]);
+            println!("{:?}", t.elapsed());
+            save(arg(2), &img)?;
+        }
         c => anyhow::bail!("unknown command {c:?}"),
     }
     Ok(())
