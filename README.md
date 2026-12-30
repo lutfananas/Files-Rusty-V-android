@@ -33,7 +33,7 @@ with the same key. To use your own, set `LUMINA_KEYSTORE` and `LUMINA_KEYSTORE_P
 | Styles | 36 looks (14 styles, 9 classics, 13 film looks) with intensity, plus a tone and colour pad |
 | Crop | Straighten, vertical and horizontal perspective, aspect ratios, rotate, mirror, extend the canvas |
 | Clean Up, Markup | Brush away objects; pen, highlighter and pencil |
-| Safety | Originals are never overwritten. An edit is saved as a new JPEG in `DCIM/Lumina`, can be reopened with all its sliders, and can be reverted. The Hidden album is behind the phone's lock |
+| Safety | Originals are never overwritten. An edit is saved as a new JPEG in `DCIM/Lumina`, can be reopened with all its sliders, and can be reverted. Deleting or restoring an edited photo takes its original along. Hidden and Recently Deleted are behind the phone's lock |
 
 Recognition (people, things, documents, duplicates) and place names work offline, on the phone.
 
@@ -41,7 +41,7 @@ Recognition (people, things, documents, duplicates) and place names work offline
 
 - **Clean Up and Extend are not generative AI.** They rebuild the area from the rest of the picture
   (PatchMatch). That works well on sky, water, grass and walls, and poorly where something new
-  would have to be invented, such as half a face.
+  would have to be invented, such as an object that the edge of the picture cuts off.
 - No Spatial Reframing, no iCloud, no shared albums, no music in memories.
 - HDR photos are shown and saved in standard range. Edits are saved at up to 8192 pixels on the
   long side.
@@ -64,5 +64,5 @@ cargo run -p lumina-lab -- app <folder of JPEGs> <script>   # script commands: c
 
 ## Licences
 
-The code is MIT. Inter (OFL), Framework7 Icons (MIT), YuNet (MIT), SFace, MobileNetV2 and U²-Net
+Inter (OFL), Framework7 Icons (MIT), YuNet (MIT), SFace, MobileNetV2 and U²-Net
 (Apache 2.0) keep their own licences, see `licenses/`. Place names © [GeoNames](https://www.geonames.org), CC BY 4.0.
