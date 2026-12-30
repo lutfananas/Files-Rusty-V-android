@@ -144,8 +144,9 @@ impl Iris {
         });
         self.coming = Some((size, rx));
     }
-    pub fn waiting(&self) -> bool {
-        self.coming.is_some()
+    /// Nothing can be seen of what is behind the blades.
+    pub fn hides(&self) -> bool {
+        self.skin.is_some() && self.now.is_some_and(|p| p.shut >= 1.0)
     }
     /// Over the picture and within it.
     pub fn draw(&self, cv: &mut Canvas, view: Rect) {
@@ -165,7 +166,7 @@ impl Iris {
             let (y0, y1) = if low { (cy, view.bottom()) } else { (view.y, cy) };
             cv.save();
             cv.clip(rect(x0, y0, x1 - x0, y1 - y0), 0.0);
-            for k in 0..8 {
+            for k in seen(out) {
                 let a = turn + ((first(turn, part) + k) % 8) as f32 * FRAC_PI_4;
                 let (s, c) = a.sin_cos();
                 let (x, y) = ((BOX[0] + BOX[2]) / 2.0, (BOX[1] + BOX[3]) / 2.0 + out);
@@ -181,12 +182,17 @@ impl Iris {
         cv.restore();
     }
 }
+/// Which of the blades, in the order of painting, a quarter of the view can show at all. Around the
+/// last speck of light, when they are this far `out`, all of them can.
+fn seen(out: f32) -> std::ops::Range<usize> {
+    if out > 0.0 && out < 0.12 { 0..8 } else { 1..7 }
+}
 /// Each blade lies on the one before, the first on the last: no order of painting does that at
 /// once. In a quarter of the view, though, the place where the order breaks can be on the far side.
 /// This is the blade to begin with there.
 fn first(turn: f32, part: usize) -> usize {
     let mid = [-135f32, -45.0, 135.0, 45.0][part].to_radians();
-    ((mid - turn) / FRAC_PI_4 + 2.7).round().rem_euclid(8.0) as usize
+    ((mid - turn) / FRAC_PI_4 + 2.6).round().rem_euclid(8.0) as usize
 }
 /// Distance to the edge that shows and to the whole outline; negative within.
 fn blade_at(x: f32, y: f32) -> (f32, f32) {
@@ -306,6 +312,39 @@ mod tests {
         assert!(!i.busy() && i.now.is_none() && !i.step(0.3, 1.0 / 120.0));
         assert!(i.start(false));
     }
+    #[test]
+    fn blades_that_are_left_out_would_not_be_seen() {
+        for step in 0..=120 {
+            let shut = step as f32 / 120.0;
+            let (turn, out) = ((TURN * shut).to_radians(), AWAY * (1.0 - shut));
+            let (mut used, mut shadow) = ([0u32; 8], [0u32; 8]);
+            for i in 0..9000 {
+                let (a, r) = (i as f32 * 2.399_963, (i as f32 / 9000.0).sqrt());
+                if out == 0.0 && r < 0.06 {
+                    // Shut, all edges and shadows meet in the middle: dark on dark.
+                    continue;
+                }
+                let (x, y) = (a.cos() * r, a.sin() * r);
+                let part = (x >= 0.0) as usize + 2 * (y >= 0.0) as usize;
+                let c = covers(x, y, turn, out);
+                for k in 0..8 {
+                    let n = (first(turn, part) + k) % 8;
+                    let (s, co) = (turn + n as f32 * FRAC_PI_4).sin_cos();
+                    let (lx, ly) = (x * co + y * s, y * co - x * s - out);
+                    if c[(n + 1) % 8] {
+                        continue;
+                    }
+                    if c[n] {
+                        used[k] += 1;
+                    } else if blade_at(lx, ly).0 < SOFT && ly < DEEP && lx > -TAIL && lx < LONG && !c[(n + 2) % 8] {
+                        shadow[k] += 1;
+                    }
+                }
+            }
+            // No blade that is left out, and as good as nothing of their shadows.
+            assert!((0..8).all(|k| seen(out).contains(&k) || used[k] == 0 && shadow[k] < 2), "{shut}: {used:?} {shadow:?}");
+        }
+    }
     /// Which blade covers the point, for all eight.
     fn covers(x: f32, y: f32, turn: f32, out: f32) -> [bool; 8] {
         std::array::from_fn(|i| {
@@ -334,7 +373,7 @@ mod tests {
                 }
                 assert!(shut > 0.0, "open, nothing is in the way");
                 let first = first(turn, (x >= 0.0) as usize + 2 * (y >= 0.0) as usize);
-                let top = (0..8).map(|k| (first + k) % 8).rfind(|k| c[*k]).unwrap();
+                let top = seen(out).map(|k| (first + k) % 8).rfind(|k| c[*k]).unwrap();
                 assert!(!c[(top + 1) % 8], "{shut}: {x} {y}");
             }
         }

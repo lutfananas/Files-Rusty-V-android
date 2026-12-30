@@ -344,7 +344,9 @@ impl App {
         self.cv.save();
         self.cv.clip(v, radius);
         let r = self.recipe();
-        if let Some(s) = self.cur.take() {
+        if self.iris.hides() {
+            // It would be painted over at once.
+        } else if let Some(s) = self.cur.take() {
             let under = self.under.take();
             let pair = under.is_some();
             self.picture = self.cover(&s, false);
