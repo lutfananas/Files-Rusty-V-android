@@ -25,6 +25,7 @@ pub struct Viewer {
     heart: Option<(f64, bool)>,
     lift: Lift,
     lift_x: Spring,
+    scene: Option<Scene>,
     strip: f32,      // position in photos, follows `i`
     scrubbing: bool,
     muted: bool,
@@ -40,6 +41,15 @@ enum Lift {
     None,
     Finding(u64, f64),
     Up(Arc<Tex>),
+}
+/// A photo with depth: the camera sways a little and follows the tilt of the phone.
+struct Scene {
+    id: u64,
+    pic: Option<(Arc<PhotoTex>, f32)>,
+    x: Spring,
+    cam: [Spring; 2],
+    rest: [f32; 2],
+    t: f32,
 }
 const GAP: f32 = 24.0;
 
@@ -70,6 +80,7 @@ impl Viewer {
             base: Rect::default(),
             axis: None,
             pending_tap: None,
+            scene: None,
             video: None,
             heart: None,
             lift: Lift::None,
@@ -381,6 +392,27 @@ impl Viewer {
                     p.v.mute(self.muted);
                 }
             }
+            Act::Scene => {
+                let Some(m) = self.id().and_then(|i| a.lib.get(i)).filter(|m| !m.video).cloned() else { return };
+                a.ui.haptic(Haptic::Tap);
+                if let Some(s) = self.scene.as_mut().filter(|s| s.id == m.id) {
+                    s.x.to = 1.0 - s.x.to;
+                    return;
+                }
+                let cam = Spring::new(0.0, 0.7, 1.0);
+                self.scene = Some(Scene { id: m.id, pic: None, x: Spring::new(0.0, 0.7, 1.0), cam: [cam; 2], rest: a.ui.light, t: 0.0 });
+                self.scene.as_mut().unwrap().x.to = 1.0;
+                self.reset_zoom();
+                let (plat, dev) = (a.ui.plat.clone(), a.ui.gpu.dev.clone());
+                a.job(true, move || {
+                    let r = plat.decode(&m, 2048).and_then(|img| {
+                        let n = crate::ml::depth::near(&img).inspect_err(|e| log::error!("depth: {e:#}")).ok()?;
+                        let t = dev.photo_tex(&img, &dev.lut(&crate::edit::look::NEUTRAL.bake(0.0, 0.0)));
+                        Some((dev.with_near(&t, n.w, n.h, &n.v), n.pivot))
+                    });
+                    Done::Scene(m.id, r)
+                });
+            }
             Act::Rate(n) => {
                 if let Some(id) = self.id() {
                     let r = &mut a.lib.user.rating;
@@ -427,6 +459,18 @@ impl Viewer {
             }
             _ => {}
         }
+    }
+    pub fn deepened(&mut self, a: &mut App, id: u64, t: Option<(Arc<PhotoTex>, f32)>) {
+        let Some(s) = self.scene.as_mut().filter(|s| s.id == id) else { return };
+        if t.is_none() {
+            a.say(tr("This photo has no depth to work with", "Kedalaman foto ini tidak terbaca"));
+            self.scene = None;
+            return;
+        }
+        a.ui.haptic(Haptic::Success);
+        s.pic = t;
+        s.x.snap(0.0);
+        s.x.to = 1.0;
     }
     pub fn lifted(&mut self, a: &mut App, id: u64, t: Option<Arc<Tex>>) {
         if !matches!(self.lift, Lift::Finding(i, _) if i == id) {
@@ -526,14 +570,16 @@ impl Viewer {
                 }
             }
         }
-        let finding = matches!(self.lift, Lift::Finding(..));
+        let finding = matches!(self.lift, Lift::Finding(..)) || self.scene.as_ref().is_some_and(|s| s.pic.is_none());
         let lx = self.lift_x.x;
         let dim = if lx > 0.0 { Color::WHITE.mix(Color::hex(0x7a7a7a), lx.min(1.0)) } else { Color::WHITE };
         self.still(a, &m, r, radius, self.zoom.x > 1.6, dim);
+        self.draw_scene(a, id, r, closing);
         if m.video {
             self.draw_video(a, &m, r, radius);
         }
-        if let (Lift::Finding(_, t0), true) = (&self.lift, finding) {
+        if finding {
+            let t0 = if let Lift::Finding(_, t0) = &self.lift { *t0 } else { 0.0 };
             // A soft band of light sweeps over while the subject is being found.
             let p = ((now - t0) / 1.1).fract() as f32;
             let bw = r.w * 0.5;
@@ -607,6 +653,41 @@ impl Viewer {
         self.axis == Some(true)
     }
 
+    fn draw_scene(&mut self, a: &mut App, id: u64, r: Rect, closing: bool) {
+        if closing || self.info.to > 0.5 || self.lift_x.x > 0.0 || self.x.x != 0.0 {
+            // Anything else on the photo flattens it first.
+            self.scene.as_mut().iter_mut().for_each(|s| s.x.to = 0.0);
+        }
+        let Some(s) = self.scene.as_mut() else { return };
+        if s.id != id {
+            self.scene = None;
+            return;
+        }
+        a.ui.run(&mut s.x);
+        let Some((tex, pivot)) = &s.pic else { return };
+        if s.x.x <= 0.001 {
+            if s.x.to == 0.0 {
+                self.scene = None;
+            }
+            return;
+        }
+        s.t += a.ui.dt;
+        // The way the phone is held now slowly becomes the new resting position.
+        let (l, k) = (a.ui.light, 1.0 - (-a.ui.dt * 0.35).exp());
+        for i in 0..2 {
+            s.rest[i] += (l[i] - s.rest[i]) * k;
+            let sway = [(s.t * 0.9).sin() * 0.020, (s.t * 0.63).sin() * 0.009][i];
+            s.cam[i].to = (sway + (l[i] - s.rest[i]) * 0.10).clamp(-0.045, 0.045);
+            s.cam[i].step(a.ui.dt);
+        }
+        let e = ease(s.x.t());
+        let mut p = PhotoParams { cam: [s.cam[0].x * e, s.cam[1].x * e, 0.05 * e, *pivot], ..Default::default() };
+        // Slightly closer, so the rim never shows.
+        let z = 1.0 / (1.0 + 0.055 * e);
+        p.h = [[z, 0.0, (1.0 - z) / 2.0], [0.0, z, (1.0 - z) / 2.0], [0.0, 0.0, 1.0]];
+        a.ui.cv.photo(tex, r, 0.0, &p);
+        a.ui.busy = true;
+    }
     fn draw_video(&mut self, a: &mut App, m: &Media, r: Rect, radius: f32) {
         let ready = self.open.x > 0.98 && self.open.to == 1.0 && self.x.x.abs() < 0.5 && !self.scrubbing;
         if self.video.as_ref().is_none_or(|p| p.id != m.id) {
@@ -654,6 +735,10 @@ impl Viewer {
         a.ui.cv.translate(0.0, -slide);
         a.ui.round_icon(38.0, top + 28.0, 44.0, "chevron_left", 20.0, l, Act::Close);
         a.ui.round_icon(s.w - 38.0, top + 28.0, 44.0, "ellipsis", 22.0, l, Act::Menu(M::Viewer));
+        if !m.video {
+            let on = self.scene.as_ref().is_some_and(|s| s.x.to > 0.5);
+            a.ui.round_icon(s.w - 38.0, top + 82.0, 40.0, "cube", 20.0, if on { a.ui.th.blue } else { l }, Act::Scene);
+        }
         // Date over place, or date over time.
         let when = util::friendly(m.taken, a.lib.now, a.lib.offset);
         let (hh, mm) = util::clock(m.taken, a.lib.offset);

@@ -19,6 +19,7 @@ pub enum Done {
     Source(u64, Option<editor::Loaded>),
     Healed(u64, Image, crate::edit::PixelOp),
     Lift(u64, Option<Arc<Tex>>),
+    Scene(u64, Option<(Arc<PhotoTex>, f32)>),
     /// How close things are in a photo with these changes to its pixels.
     Near(u64, Vec<edit::PixelOp>, Option<ml::depth::Near>),
 }
@@ -158,6 +159,12 @@ impl App {
                     if let Some(mut e) = self.editor.take() {
                         e.healed(self, id, img, op);
                         self.editor = Some(e);
+                    }
+                }
+                Done::Scene(id, t) => {
+                    if let Some(mut v) = self.viewer.take() {
+                        v.deepened(self, id, t);
+                        self.viewer = Some(v);
                     }
                 }
                 Done::Near(id, ops, n) => {

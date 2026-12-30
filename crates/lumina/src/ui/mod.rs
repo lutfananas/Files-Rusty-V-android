@@ -53,6 +53,8 @@ pub enum Act {
     Info,
     Play,
     Mute,
+    /// The photo gains depth and moves with the phone.
+    Scene,
     Rate(u8),
     Ask(Ask),
     Map,
@@ -886,7 +888,7 @@ impl App {
                     self.reveal(id);
                 }
             }
-            Act::ViewTap | Act::ViewHold | Act::Info | Act::Play | Act::Mute | Act::Rate(_) | Act::Map | Act::DropWord(_) | Act::Dismiss => {
+            Act::ViewTap | Act::ViewHold | Act::Info | Act::Play | Act::Mute | Act::Scene | Act::Rate(_) | Act::Map | Act::DropWord(_) | Act::Dismiss => {
                 if let Some(mut v) = self.viewer.take() {
                     v.act(self, a);
                     self.viewer = Some(v);
