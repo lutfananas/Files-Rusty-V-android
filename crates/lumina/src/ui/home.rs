@@ -610,7 +610,7 @@ impl App {
         if self.section_title(id, title, y, Some(Go::People)) {
             if v.is_empty() {
                 let d = self.ui.th.dim;
-                let t = if self.indexer.left() > 0 { self.index_text() } else { tr("People appear here once they are in a few photos.", "Orang akan muncul di sini setelah ada di beberapa foto.").into() };
+                let t = if self.lib.user.no_index { tr("Photo Recognition is off. Turn it on in Settings to find people.", "Pengenalan Foto mati. Nyalakan di Setelan untuk menemukan orang.").into() } else if self.indexer.left() > 0 { self.index_text() } else { tr("People appear here once they are in a few photos.", "Orang akan muncul di sini setelah ada di beberapa foto.").into() };
                 let w = self.ui.cv.w;
                 used += 14.0 + self.ui.cv.paragraph(&t, rect(PAD, y + 44.0, w - 40.0, 60.0), 14.5, 400, d, Align::Left, 3);
             } else {

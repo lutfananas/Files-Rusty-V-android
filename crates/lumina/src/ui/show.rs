@@ -592,8 +592,8 @@ fn film(plat: &Arc<dyn Platform>, mut gpu: Renderer, fonts: &[&'static str], pla
         st.cv.begin(w, h, scale);
         plan.frame(&mut st, i, t - from, i + 1 < plan.items.len());
         plan.titles(&mut st.cv, t, 120.0, 0.0);
-        // In from black, and out to it.
-        let dark = (1.0 - t / 0.5).max(1.0 - (total - t) / 1.2).clamp(0.0, 1.0);
+        // Out to black. The first frame stays bright: galleries show it as the cover.
+        let dark = (1.0 - (total - t) / 1.2).clamp(0.0, 1.0);
         let s = st.cv.screen();
         st.cv.fill(s, Color::BLACK.a(dark));
         gpu.render(&mut st.cv, w, h, Color::BLACK, [0.0, 0.0, 1.0], None);
