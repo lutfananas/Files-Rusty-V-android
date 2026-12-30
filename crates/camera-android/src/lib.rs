@@ -8,11 +8,12 @@ mod tape;
 use camera::App;
 use camera::rig::*;
 use droid::android_activity::AndroidApp;
-use droid::rate::{Keeper, News};
-use droid::shell::{Host, Key, Slot, run, setup};
+use camera::hold::{Do, Hold};
+use droid::rate::{Held, prefer};
+use droid::shell::{Env, Host, Key, Slot, run, setup};
 use droid::tilt::Tilt;
 use engine::{Engine, Msg, Shared};
-use lumina::gfx::Renderer;
+use lumina::gfx::{Renderer, Tex};
 use lumina::platform::Haptic;
 use lumina::ui::Phase;
 use lumina::util::tr;
@@ -58,7 +59,7 @@ impl Rig for Rigged {
     fn events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.shared.events.lock().unwrap())
     }
-    fn frame(&mut self, show: &mut dyn FnMut(&Frame)) -> bool {
+    fn frame(&mut self, show: &mut dyn FnMut(&Frame, Option<Arc<Tex>>)) -> bool {
         self.shared.show(show)
     }
     fn light(&self) -> Light {
@@ -91,18 +92,102 @@ struct Pulse {
     since: f64,
 }
 impl Pulse {
-    fn beat(&mut self, shared: &Shared, gpu: f64) {
+    /// True if the app is behind the screen.
+    fn beat(&mut self, shared: &Shared, gpu: f64) -> bool {
         let now = droid::shell::clock();
         let secs = now - self.since;
+        let mut behind = false;
         if secs > 10.0 {
             let c = std::mem::take(&mut *shared.cost.lock().unwrap());
             let s = droid::shell::spent();
             if secs < 12.0 {
+                behind = c.seen > 200 && s.late * 20 > s.drawn;
                 let ms = |t: f64, n: u32| t * 1000.0 / n.max(1) as f64;
-                droid::log::info!("screen: {:.1} drawn a second, {} of {} late, processor {:.1} ms (worst {:.1}), graphics {:.1} ms, waiting {:.1} ms; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each, zoom wrong by {:.3}", s.drawn as f64 / secs, s.late, s.drawn, ms(s.cpu, s.drawn), s.worst * 1e3, gpu * 1e3, ms(s.wait, s.drawn), c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen), c.wrong);
+                droid::log::info!("screen: {:.1} drawn a second, {} of {} late, processor {:.1} ms (worst {:.1}; handing in {:.1}, showing {:.1}), graphics {:.1} ms, waiting {:.1} ms; camera: {:.1} pictures, {:.1} ms to measure, {} shown, {:.1} ms each, {:.1} to bring over, zoom wrong by {:.3}", s.drawn as f64 / secs, s.late, s.drawn, ms(s.cpu, s.drawn), s.worst * 1e3, ms(s.hand, s.drawn), ms(s.show, s.drawn), gpu * 1e3, ms(s.wait, s.drawn), c.came as f64 / secs, ms(c.measuring, c.came), c.seen, ms(c.showing, c.seen), ms(c.bringing, c.came), c.wrong);
             }
             self.since = now;
         }
+        behind
+    }
+}
+
+/// Keeps the screen at its fastest, see [`Hold`].
+struct Keeper {
+    env: Env,
+    file: Option<std::path::PathBuf>,
+    hold: Hold,
+    root: Option<Held>,
+    /// Whether the owner has let this app have root: `None` as long as nobody asked.
+    trust: Option<bool>,
+}
+impl Keeper {
+    fn new(env: Env) -> Self {
+        let file = env.droid.internal_data_path().map(|d| d.join("screen"));
+        let kept = file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let trust = env.droid.internal_data_path().and_then(|d| std::fs::read_to_string(d.join("root")).ok()).map(|s| s == "1").or((kept == camera::hold::ROOT).then_some(true));
+        Keeper { env, file, hold: Hold::new(kept), root: None, trust }
+    }
+    /// The answer came.
+    fn trusted(&mut self, yes: bool) {
+        if self.trust != Some(yes) {
+            self.trust = Some(yes);
+            if let Some(d) = self.env.droid.internal_data_path() {
+                let _ = std::fs::write(d.join("root"), if yes { "1" } else { "0" });
+            }
+        }
+    }
+    /// The screen is fast and the app does not keep up: root can keep the clocks from going down.
+    fn hurry(&mut self) -> Option<&'static str> {
+        if self.root.is_some() || self.trust.is_some() {
+            return None;
+        }
+        self.root = Some(Held::new());
+        Some(tr("Allow root to keep the view at 120 pictures a second", "Izinkan root agar tampilan tetap 120 gambar per detik"))
+    }
+    /// With every picture drawn; the text is for the owner.
+    fn watch(&mut self, on: bool) -> Option<&'static str> {
+        let (now, best) = droid::shell::rates();
+        if best < 100.0 {
+            return None;
+        }
+        match self.root.as_ref().map(|r| (r.granted(), r.alive())) {
+            None if on && self.trust == Some(true) => self.root = Some(Held::new()),
+            // While the owner makes up their mind there is nothing to do but wait.
+            Some((false, true)) => return None,
+            Some((yes, _)) => self.trusted(yes),
+            None => {}
+        }
+        let d = self.hold.step(droid::shell::clock(), on, now > best * 0.9)?;
+        droid::log::info!("screen: at {now:.0} of {best:.0}: {d:?}");
+        match d {
+            Do::Ask(way, n) => prefer(&self.env, way, n),
+            Do::Root(new) => {
+                if !self.root.as_ref().is_some_and(|r| r.again(1)) {
+                    self.root = Some(Held::new());
+                }
+                let new = new && self.trust.is_none();
+                return new.then(|| tr("This ROM slows the screen to 60 Hz while the camera runs. Allow root to keep 120 Hz.", "ROM ini menurunkan layar ke 60 Hz saat kamera aktif. Izinkan root agar tetap 120 Hz."));
+            }
+            Do::Again(n) => {
+                prefer(&self.env, 1, n);
+                if !self.root.as_ref().is_some_and(|r| r.again(n)) {
+                    self.root = None;
+                    self.hold.refuse();
+                    return Some(tr("The screen stays at 60 Hz: root was not granted or had no effect", "Layar tetap 60 Hz: root tidak diberikan atau tidak berpengaruh"));
+                }
+            }
+            Do::Keep(way) => {
+                if let Some(f) = &self.file {
+                    let _ = std::fs::write(f, way.to_string());
+                }
+            }
+        }
+        None
+    }
+    /// The system gets its screen back at once.
+    fn rest(&mut self) {
+        self.root = None;
+        self.hold.rest();
     }
 }
 
@@ -144,12 +229,14 @@ impl Host for Camera {
         &self.app.gpu
     }
     fn frame(&mut self, s: Slot) -> bool {
-        self.pulse.beat(&self.shared, self.app.gpu.spent());
+        if self.pulse.beat(&self.shared, self.app.gpu.spent())
+            && let Some(t) = self.keeper.hurry()
+        {
+            self.say(t);
+        }
         let on = droid::shell::clock() * 1e3 - (self.shared.last.load(Relaxed) as f64) < 300.0;
-        match self.keeper.watch(on) {
-            Some(News::Asking) => self.say(tr("This ROM slows the screen to 60 Hz while the camera runs. Allow root to keep 120 Hz.", "ROM ini menurunkan layar ke 60 Hz saat kamera aktif. Izinkan root agar tetap 120 Hz.")),
-            Some(News::Stuck) => self.say(tr("The screen stays at 60 Hz: root was not granted or had no effect", "Layar tetap 60 Hz: root tidak diberikan atau tidak berpengaruh")),
-            None => {}
+        if let Some(t) = self.keeper.watch(on) {
+            self.say(t);
         }
         self.app.frame(s.w, s.h, s.scale, s.time, s.top, s.bottom, Some(s.out))
     }
@@ -206,9 +293,14 @@ fn android_main(droid: AndroidApp) {
         let shared = Arc::<Shared>::default();
         let link = Rc::<RefCell<Link>>::default();
         let rig = Rigged { link: link.clone(), shared: shared.clone(), phone: phone.clone() };
-        let app = App::new(gpu, Box::new(rig), &["/system/fonts"]);
+        let feed = camera::feed::Feed::new(&gpu.dev);
+        let mut app = App::new(gpu, Box::new(rig), &["/system/fonts"]);
+        let _ = shared.feed.set((app.gpu.dev.clone(), std::sync::Mutex::new(feed), app.eyes()));
+        // Behind the glass here is little more than one picture.
+        app.gpu.lean = true;
         // After the app has started its helpers, as they take over how eager this one is.
         droid::shell::eager(-10);
+        droid::shell::swift(720);
         Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), phone, shared, link, asked: false, keeper }
     });
     if let Err(e) = r {

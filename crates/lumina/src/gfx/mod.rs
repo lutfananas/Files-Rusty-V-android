@@ -726,10 +726,18 @@ struct Targets {
     down: Vec<wgpu::BindGroup>, // source for each pyramid level
     blit: wgpu::BindGroup,
     main: wgpu::BindGroup,
+    /// The same for drawing into the blurred picture, which cannot be looked at meanwhile.
+    early: wgpu::BindGroup,
 }
 
 pub struct Renderer {
     clocking: Option<Clocking>,
+    /// Draws what lies behind the glass twice, small for the blur and once more onto the screen,
+    /// instead of large into a picture of its own that is then copied. Worth it where that is
+    /// little more than one picture.
+    pub lean: bool,
+    /// Seconds the last picture took to hand in.
+    pub handing: f64,
     pub dev: Device,
     pub adapter: wgpu::Adapter,
     tiers: [Tier; 2],
@@ -949,6 +957,8 @@ impl Renderer {
         let dummy = dev.upload(&Image { w: 1, h: 1, px: vec![255; 4] });
         Renderer {
             clocking: Clocking::new(&dev),
+            lean: false,
+            handing: 0.0,
             tiers: [Tier::new(&dev.device, THUMB_S, layers), Tier::new(&dev.device, THUMB_L, layers.min(CAP_L))],
             quad_buf: vbuf(&dev.device, 112 * 4096),
             glass_buf: vbuf(&dev.device, 96 * 64),
@@ -1069,7 +1079,10 @@ impl Renderer {
             entries.push(wgpu::BindGroupEntry { binding: i as u32 + 2, resource: wgpu::BindingResource::TextureView(v) });
         }
         let main = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.main_layout, entries: &entries });
-        self.targets = Some(Targets { w, h, wide, scene, scene_tex, pyramid, down, blit, main });
+        entries.pop();
+        entries.push(wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.dummy.view) });
+        let early = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &self.main_layout, entries: &entries });
+        self.targets = Some(Targets { w, h, wide, scene, scene_tex, pyramid, down, blit, main, early });
     }
 
     /// Runs the draw list and copies the result to `out` (if any). An `out` in `WIDE` gets
@@ -1125,56 +1138,73 @@ impl Renderer {
         // takes the same pixels. It saves the chip from moving a whole screen in and out twice.
         let last = cv.cmds.iter().rposition(|c| matches!(c, Cmd::Backdrop)).map_or(0, |n| n + 1);
         let direct = out.filter(|o| !wide && o.1 == SCENE).map(|o| o.0);
-        loop {
-            {
-                let onto = direct.filter(|_| i >= last);
-                let mut p = match onto {
-                    Some(v) if i > 0 => pass(&mut enc, v, wgpu::LoadOp::Clear(wgpu::Color::BLACK), stamp(false, true)),
-                    _ => pass(&mut enc, onto.unwrap_or(&t.scene), load, stamp(i == 0, onto.is_some())),
-                };
-                if onto.is_some() && i > 0 {
-                    p.set_pipeline(&self.blit.as_ref().unwrap().1);
-                    p.set_bind_group(0, &t.blit, &[]);
-                    p.draw(0..3, 0..1);
-                }
-                while i < cv.cmds.len() {
-                    match &cv.cmds[i] {
-                        Cmd::Quads { range, tex } => {
-                            p.set_pipeline(&set.quad);
-                            p.set_bind_group(0, &t.main, &[]);
-                            p.set_bind_group(1, &tex.as_ref().unwrap_or(&self.dummy).bind, &[]);
-                            p.set_vertex_buffer(0, self.quad_buf.slice(..));
-                            p.draw(0..4, range.clone());
-                        }
-                        Cmd::Glass(range) => {
-                            p.set_pipeline(&set.glass);
-                            p.set_bind_group(0, &t.main, &[]);
-                            p.set_vertex_buffer(0, self.glass_buf.slice(..));
-                            p.draw(0..4, range.clone());
-                        }
-                        Cmd::Photo(n) => {
-                            if let Some(b) = &photo_bind {
-                                p.set_pipeline(&set.photo);
-                                p.set_bind_group(0, b, &[PhotoPipe::offset(*n)]);
-                                p.set_bind_group(1, &cv.photos[*n].0.bind, &[]);
-                                p.draw(0..4, 0..1);
-                            }
-                        }
-                        Cmd::Backdrop => break,
+        let draw = |p: &mut wgpu::RenderPass, main: &wgpu::BindGroup, cmds: &[Cmd]| {
+            for c in cmds {
+                match c {
+                    Cmd::Quads { range, tex } => {
+                        p.set_pipeline(&set.quad);
+                        p.set_bind_group(0, main, &[]);
+                        p.set_bind_group(1, &tex.as_ref().unwrap_or(&self.dummy).bind, &[]);
+                        p.set_vertex_buffer(0, self.quad_buf.slice(..));
+                        p.draw(0..4, range.clone());
                     }
-                    i += 1;
+                    Cmd::Glass(range) => {
+                        p.set_pipeline(&set.glass);
+                        p.set_bind_group(0, main, &[]);
+                        p.set_vertex_buffer(0, self.glass_buf.slice(..));
+                        p.draw(0..4, range.clone());
+                    }
+                    Cmd::Photo(n) => {
+                        if let Some(b) = &photo_bind {
+                            p.set_pipeline(&set.photo);
+                            p.set_bind_group(0, b, &[PhotoPipe::offset(*n)]);
+                            p.set_bind_group(1, &cv.photos[*n].0.bind, &[]);
+                            p.draw(0..4, 0..1);
+                        }
+                    }
+                    Cmd::Backdrop => {}
                 }
             }
-            if i >= cv.cmds.len() {
-                break;
-            }
-            i += 1;
-            load = wgpu::LoadOp::Load;
-            for m in 0..MIPS as usize {
-                let mut p = pass(&mut enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK), None);
+        };
+        let soften = |enc: &mut wgpu::CommandEncoder, levels: std::ops::Range<usize>| {
+            for m in levels {
+                let mut p = pass(enc, &t.pyramid[m], wgpu::LoadOp::Clear(wgpu::Color::BLACK), None);
                 p.set_pipeline(&set.down);
                 p.set_bind_group(0, &t.down[m], &[]);
                 p.draw(0..3, 0..1);
+            }
+        };
+        let behind = &cv.cmds[..last.saturating_sub(1)];
+        if let Some(v) = direct.filter(|_| self.lean && last > 0 && !behind.iter().any(|c| matches!(c, Cmd::Backdrop | Cmd::Glass(_)))) {
+            // How blurred the glass wants it decides how small it has to get.
+            let most = cv.glasses.iter().map(|g| g.optic[2]).chain(cv.quads.iter().filter(|q| q.params[2] == 8.0).map(|q| q.extra[3])).reduce(f32::max);
+            if let Some(most) = most {
+                draw(&mut pass(&mut enc, &t.pyramid[0], load, stamp(true, false)), &t.early, behind);
+                soften(&mut enc, 1..(most.max(0.0).ceil() as usize + 1).min(MIPS as usize));
+            }
+            draw(&mut pass(&mut enc, v, load, stamp(most.is_none(), true)), &t.main, &cv.cmds);
+        } else {
+            loop {
+                let end = cv.cmds[i..].iter().position(|c| matches!(c, Cmd::Backdrop)).map_or(cv.cmds.len(), |n| i + n);
+                {
+                    let onto = direct.filter(|_| i >= last);
+                    let mut p = match onto {
+                        Some(v) if i > 0 => pass(&mut enc, v, wgpu::LoadOp::Clear(wgpu::Color::BLACK), stamp(false, true)),
+                        _ => pass(&mut enc, onto.unwrap_or(&t.scene), load, stamp(i == 0, onto.is_some())),
+                    };
+                    if onto.is_some() && i > 0 {
+                        p.set_pipeline(&self.blit.as_ref().unwrap().1);
+                        p.set_bind_group(0, &t.blit, &[]);
+                        p.draw(0..3, 0..1);
+                    }
+                    draw(&mut p, &t.main, &cv.cmds[i..end]);
+                }
+                if end == cv.cmds.len() {
+                    break;
+                }
+                i = end + 1;
+                load = wgpu::LoadOp::Load;
+                soften(&mut enc, 0..MIPS as usize);
             }
         }
         if let Some((view, _)) = out.filter(|_| direct.is_none()) {
@@ -1187,7 +1217,9 @@ impl Renderer {
             enc.resolve_query_set(&c.set, 0..2, &c.own, 0);
             enc.copy_buffer_to_buffer(&c.own, 0, &c.read, 0, 16);
         }
+        let from = std::time::Instant::now();
         self.dev.queue.submit([enc.finish()]);
+        self.handing = from.elapsed().as_secs_f64();
         if let Some(c) = clocking {
             c.collect();
         }
@@ -1220,6 +1252,34 @@ mod tests {
         let on = g.clocking.is_some();
         assert!(!on || g.spent() > 1e-6 && g.spent() < 0.5, "{}", g.spent());
         println!("timed: {on}, {:.2} ms", g.spent() * 1e3);
+    }
+    #[test]
+    fn drawn_twice_looks_the_same() {
+        let mut g = Renderer::new(&instance(), None).unwrap();
+        let mut cv = Canvas::new(&[]);
+        let t = g.dev.texture(320, 640, SCENE, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let v = t.create_view(&Default::default());
+        for blur in [None, Some(0.7), Some(3.0), Some(4.4)] {
+            let mut draw = |lean: bool| {
+                g.lean = lean;
+                cv.begin(320, 640, 1.0);
+                for n in 0..8 {
+                    cv.gradient(rect(0.0, n as f32 * 80.0, 320.0, 80.0), 0.0, Color([0.1 * n as f32, 0.6, 0.2, 1.0]), Color([0.9, 0.1 * n as f32, 0.7, 1.0]), n % 2 == 0);
+                }
+                cv.backdrop();
+                if let Some(blur) = blur {
+                    cv.glass(Glass { blur, ..Glass::new(rect(60.0, 90.0, 180.0, 320.0), 30.0, Color([0.1, 0.1, 0.1, 0.4])) });
+                }
+                cv.fill(rect(20.0, 500.0, 100.0, 50.0), Color([1.0, 1.0, 1.0, 0.5]));
+                g.render(&mut cv, 320, 640, Color([0.1, 0.2, 0.0, 1.0]), [0.0, -1.0, 1.0], Some((&v, SCENE)));
+                g.dev.read(&t).unwrap()
+            };
+            let (a, b) = (draw(false), draw(true));
+            let all = a.px.iter().zip(&b.px).map(|(a, b)| a.abs_diff(*b));
+            let (most, sum) = (all.clone().max().unwrap(), all.map(|d| d as f64).sum::<f64>() / a.px.len() as f64);
+            println!("{blur:?}: at most {most}, {sum:.3} on average");
+            assert!(if blur.is_none() { most <= 1 } else { most <= 20 && sum < 0.5 }, "{blur:?}: {most} {sum}");
+        }
     }
     #[test]
     fn straight_to_the_screen_looks_the_same() {

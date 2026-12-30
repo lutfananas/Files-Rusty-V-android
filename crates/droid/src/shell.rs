@@ -57,6 +57,36 @@ pub fn eager(n: i32) {
     }
 }
 
+/// Threads that want a least clock, in 1024ths of the fastest: only root may give them one, see
+/// [`crate::rate::Held`]. Those that have ended are left in, there are few.
+pub(crate) static HURRIED: Mutex<Vec<(i32, u32)>> = Mutex::new(vec![]);
+
+/// Puts the calling thread on the faster half of the processor, and wishes that the clock never
+/// goes below `least` of 1024 for it. Between two pictures a thread that draws rests, and the system
+/// takes that for a reason to slow down, or to move it to a small core.
+pub fn swift(least: u32) {
+    let hz: Vec<(usize, u64)> = (0..64).map_while(|i| Some((i, std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{i}/cpufreq/cpuinfo_max_freq")).ok()?.trim().parse().ok()?))).collect();
+    let mut order: Vec<u64> = hz.iter().map(|h| h.1).collect();
+    order.sort_unstable_by(|a, b| b.cmp(a));
+    // The fastest one alone would be fought over.
+    let line = order.first().map_or(0, |m| m * 4 / 5).min(order.get(2).copied().unwrap_or(0));
+    let cores: Vec<usize> = hz.iter().filter(|h| h.1 >= line).map(|h| h.0).collect();
+    if line > 0 && cores.len() < hz.len() {
+        // SAFETY: the set is plain data; 0 is the calling thread.
+        let r = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            cores.iter().for_each(|c| libc::CPU_SET(*c, &mut set));
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &set)
+        };
+        if r != 0 {
+            log::warn!("cores {cores:?}: {}", std::io::Error::last_os_error());
+        }
+    }
+    // SAFETY: asks for a number.
+    HURRIED.lock().unwrap().push((unsafe { libc::gettid() }, least));
+    log::info!("thread on cores {cores:?} of {}", hz.len());
+}
+
 /// The window's swapchain. Gone while the app is in the background.
 struct Screen {
     surface: wgpu::Surface<'static>,
@@ -216,12 +246,15 @@ pub struct Spent {
     /// Until the screen took back a picture to draw into.
     pub wait: f64,
     pub cpu: f64,
+    /// Of that: handing the work to the graphics chip, and the picture to the screen.
+    pub hand: f64,
+    pub show: f64,
     /// Pictures drawn right after another, and how many of those missed a refresh.
     pub drawn: u32,
     pub late: u32,
     pub worst: f64,
 }
-static SPENT: Mutex<Spent> = Mutex::new(Spent { wait: 0.0, cpu: 0.0, drawn: 0, late: 0, worst: 0.0 });
+static SPENT: Mutex<Spent> = Mutex::new(Spent { wait: 0.0, cpu: 0.0, hand: 0.0, show: 0.0, drawn: 0, late: 0, worst: 0.0 });
 pub fn spent() -> Spent {
     std::mem::take(&mut *SPENT.lock().unwrap())
 }
@@ -428,12 +461,14 @@ pub fn run<H: Host>(droid: AndroidApp, make: impl FnOnce(Renderer, Env) -> H) ->
         // The fingers have moved on while this waited for the screen.
         input(&env, a, scale);
         dirty = a.frame(Slot { w, h, scale, time: beat.next(start), top: (t as f32 / scale).max(14.0), bottom: b as f32 / scale, out: (&view, s.config.format) });
+        let drawn = clock();
         a.gpu().dev.queue.present(frame);
-        let (cpu, period) = (clock() - start, beat.period);
+        let (cpu, show, hand, period) = (clock() - start, clock() - drawn, a.gpu().handing, beat.period);
         let late = before.is_some_and(|b: f64| start - b > period * 1.5);
         {
             let mut s = SPENT.lock().unwrap();
             (s.wait, s.cpu, s.worst) = (s.wait + start - asked, s.cpu + cpu, s.worst.max(cpu));
+            (s.hand, s.show) = (s.hand + hand, s.show + show);
             (s.drawn, s.late) = (s.drawn + 1, s.late + late as u32);
         }
         before = dirty.then_some(start);

@@ -91,7 +91,7 @@ impl Rig for Fake {
     fn events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.0.borrow_mut().events)
     }
-    fn frame(&mut self, show: &mut dyn FnMut(&Frame)) -> bool {
+    fn frame(&mut self, show: &mut dyn FnMut(&Frame, Option<std::sync::Arc<lumina::gfx::Tex>>)) -> bool {
         let mut s = self.0.borrow_mut();
         s.n += 1;
         s.time += s.tick;
@@ -120,7 +120,7 @@ impl Rig for Fake {
         f.step = s.watch.see(&f);
         f.zoom = s.watch.zoom(said);
         if std::env::var_os("DBG").is_some() { eprintln!("DBG real {zoom:.3} said {said:.3} believed {:.3} {:?}", f.zoom, f.step.map(|m| (m.size, m.length()))); }
-        show(&f);
+        show(&f, None);
         true
     }
     fn light(&self) -> Light {

@@ -211,25 +211,39 @@ pub fn sixty(sizes: &[i32], fast: &[(i32, i32, i32, i32)], four_k: bool) -> Vec<
 pub struct Way {
     /// 0: the camera itself; else one of the single cameras behind it, counted from 1.
     pub door: usize,
+    /// The app the driver is told it works for, where it has a place for that. Xiaomi's looks up in
+    /// a list of names whether the frame rate has a say in the choice of the sensor's mode; for a
+    /// name it does not know, it takes the mode for photos, at 30.
+    pub name: Option<&'static str>,
     /// The maker's number for how the camera is used, where it has one.
     pub usage: Option<i32>,
     /// False leaves the steadying off, whatever the owner wished.
     pub steady: bool,
-    /// With a 4K output beside the film that nobody asks pictures of. Some drivers choose the
-    /// quick mode of the sensor only for a session that could film in 4K.
-    pub big: bool,
 }
-pub const PLAIN: Way = Way { door: 0, usage: None, steady: true, big: false };
+pub const PLAIN: Way = Way { door: 0, name: None, usage: None, steady: true };
 /// Xiaomi's numbers for filming with 60 pictures a second, and for filming at all.
 const XIAOMI_60: i32 = 0x803c;
 const XIAOMI_FILM: i32 = 0x8004;
-/// `doors`: how many single cameras can do it. `big`: a 4K output may help. `best`: what worked
-/// before, as text, comes first.
-pub fn ways(doors: usize, xiaomi: bool, steady: bool, big: bool, best: &str) -> Vec<Way> {
-    let usages: &[Option<i32>] = if xiaomi { &[Some(XIAOMI_60), None, Some(XIAOMI_FILM)] } else { &[None] };
-    let mut v: Vec<Way> = (1..=doors).chain([0]).flat_map(|door| [false, true].into_iter().filter(move |b| big || !b).flat_map(move |big| usages.iter().map(move |u| Way { door, usage: *u, steady: true, big }))).collect();
+/// The ROM's camera app stands in the list on the phone this was made for; Xiaomi's own needs none.
+/// Whether the driver wants the zero behind a text is not known.
+const XIAOMI: [(Option<&str>, Option<i32>); 8] = [
+    (Some("com.oplus.camera\0"), None),
+    (Some("com.oplus.camera"), None),
+    (Some("com.android.camera\0"), Some(XIAOMI_FILM)),
+    (Some("com.android.camera"), Some(XIAOMI_FILM)),
+    (Some("com.oplus.camera\0"), Some(XIAOMI_FILM)),
+    (None, Some(XIAOMI_60)),
+    (None, None),
+    (None, Some(XIAOMI_FILM)),
+];
+/// `doors`: how many single cameras can do it. `xiaomi`: whether the driver takes a usage, and a
+/// name. `best`: what worked before, as text, comes first.
+pub fn ways(doors: usize, xiaomi: (bool, bool), steady: bool, best: &str) -> Vec<Way> {
+    let kinds: Vec<_> = XIAOMI.into_iter().filter(|(n, u)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).collect();
+    // The camera made of several takes much longer to open, so it only gets what is most likely.
+    let mut v: Vec<Way> = (1..=doors).chain([0]).flat_map(|door| kinds.iter().take(if door == 0 && doors > 0 { 1 } else { 8 }).map(move |&(name, usage)| Way { door, name, usage, steady: true })).collect();
     if steady {
-        v.push(Way { door: doors.min(1), usage: None, steady: false, big: false });
+        v.push(Way { steady: false, ..v[0] });
     }
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
@@ -344,16 +358,15 @@ pub(crate) mod tests {
     }
     #[test]
     fn ways_in_order() {
-        assert_eq!(ways(0, false, false, false, ""), [PLAIN]);
-        let v = ways(1, true, true, false, "");
-        assert_eq!((v.len(), v[0]), (7, Way { door: 1, usage: Some(0x803c), steady: true, big: false }));
-        let last = *v.last().unwrap();
-        assert!(!last.steady && last.door == 1);
+        assert_eq!(ways(0, (false, false), false, ""), [PLAIN]);
+        let v = ways(1, (true, true), true, "");
+        assert_eq!((v.len(), v[0]), (10, Way { door: 1, name: Some("com.oplus.camera\0"), usage: None, steady: true }));
+        assert_eq!((v[8], v[9]), (Way { door: 0, ..v[0] }, Way { steady: false, ..v[0] }));
         // What worked before goes first, the others keep their order.
-        let w = ways(1, true, true, false, &format!("{:?}", v[4]));
-        assert_eq!((w[0], w[1], w[4], w[5], w.len()), (v[4], v[0], v[3], v[5], 7));
-        // The 4K output beside comes after the plain ones, but before another camera is opened.
-        let b = ways(1, true, true, true, "");
-        assert_eq!((b.len(), b[2].big, b[3], b[6].door), (13, false, Way { big: true, ..v[0] }, 0));
+        let w = ways(1, (true, true), true, &format!("{:?}", v[4]));
+        assert_eq!((w[0], w[1], w[4], w[5], w.len()), (v[4], v[0], v[3], v[5], 10));
+        // Without a place for the name only the usages are left.
+        assert_eq!(ways(1, (true, false), false, "").iter().map(|w| w.usage).collect::<Vec<_>>(), [Some(0x803c), None, Some(0x8004), Some(0x803c)]);
+        assert_eq!(ways(2, (false, false), false, "").len(), 3);
     }
 }

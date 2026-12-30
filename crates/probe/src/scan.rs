@@ -121,6 +121,9 @@ fn walk(d: &std::path::Path, deep: u32, out: &mut Vec<(u64, String)>) {
     }
 }
 
+/// Words out of the file that lists the sensor's modes, as only its reader knows them.
+const CHOOSERS: [&str; 2] = ["ThirdAppNameList", "VideoDefaultMdeo"];
+
 pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<String>, step: &mut dyn FnMut(Step, &Counts)) -> Result<Counts> {
     let mut c = Counts { root: sh.root, ..Default::default() };
     step(Step::Root, &c);
@@ -130,7 +133,7 @@ pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<Str
     let own = sh.text("logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200");
     r.text("lumina-camera.txt", &own)?;
     // How the driver took it: the sensor mode it chose, at what rate, and why.
-    let driver = sh.text("logcat -d -v time | grep -E 'MI operationMode|select size|candidate \\[|sensorMode:[0-9]+ fps|reqFps|[hH]fps|CameraDeviceClient|Camera3-Device|E/mtkcam' | grep -v processInstantResult | tail -1500");
+    let driver = sh.text("logcat -d -v time | grep -E 'MI operationMode|select size|candidate \\[|sensorMode:[0-9]+ fps|reqFps|[hH]fps|CameraDeviceClient|Camera3-Device|E/mtkcam|APP_NAME|[Ss]ensorModeSelect' | grep -v processInstantResult | tail -1500");
     r.text("lumina-driver.txt", &driver)?;
     let props = sh.text("getprop");
     r.text("system/props.txt", &props)?;
@@ -181,12 +184,19 @@ pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<Str
 
     step(Step::Libs, &c);
     let mut libs = String::new();
+    let mut room = 48 << 20;
     for (size, p) in &ours {
         let hal = p.contains("/hw/") || p.contains("provider") || p.contains("android.hardware");
         if *size > 64 << 20 || !(p.ends_with(".so") || p.contains("/bin/")) {
             continue;
         }
-        let Some(l) = sh.run(&format!("cat {}", quote(p))).ok().and_then(|b| elf::read(&b)) else { continue };
+        let Ok(all) = sh.run(&format!("cat {}", quote(p))) else { continue };
+        // The few that choose the sensor's mode come along whole: how they do it is written nowhere.
+        if all.len() < room && CHOOSERS.iter().any(|w| all.windows(w.len()).any(|a| a == w.as_bytes())) {
+            room -= all.len();
+            r.add(&format!("hal/files{p}"), &all)?;
+        }
+        let Some(l) = elf::read(&all) else { continue };
         c.libs += 1;
         c.hals += hal as usize;
         libs += &format!("== {p}\n   {} bit, {size} bytes, soname {}\n   needs {}\n", l.bits, l.soname, l.needs.join(" "));

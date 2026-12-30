@@ -44,6 +44,9 @@ struct Seen {
     near: Mutex<Option<Arc<Near>>>,
     deep: AtomicBool,
     codes: AtomicBool,
+    small: Mutex<Option<Image>>,
+    /// Session and time of the last picture looked at.
+    last: Mutex<Option<(u32, i64)>>,
 }
 pub struct Eyes {
     seen: Arc<Seen>,
@@ -120,8 +123,18 @@ impl Eyes {
             *self.seen.code.lock().unwrap() = None;
         }
     }
-    /// Called a few times a second.
+    /// To be called with every picture, best where it comes in: some are looked at, a few times a
+    /// second.
     pub fn show(&self, f: &Frame) {
+        let gap = if self.seen.deep.load(Relaxed) { 120_000_000 } else { 300_000_000 };
+        {
+            let mut last = self.seen.last.lock().unwrap();
+            if last.is_some_and(|l| l.0 == f.serial && l.1.abs_diff(f.time) < gap) {
+                return;
+            }
+            *last = Some((f.serial, f.time));
+        }
+        *self.seen.small.lock().unwrap() = Some(feed::small(f, 256));
         if self.seen.codes.load(Relaxed) {
             let _ = self.code.try_send(feed::small(f, 640));
         }
@@ -131,6 +144,14 @@ impl Eyes {
     }
     pub fn sweep(&self, f: &Frame, p: &Arc<Mutex<Pano>>) {
         let _ = self.sweep.try_send((Copy::of(f), p.clone()));
+    }
+    /// The newest picture looked at, small, if it was not taken yet.
+    pub fn small(&self) -> Option<Image> {
+        self.seen.small.lock().unwrap().take()
+    }
+    /// Look at the very next picture.
+    pub fn soon(&self) {
+        *self.seen.last.lock().unwrap() = None;
     }
     pub fn code(&self) -> Option<Keep> {
         self.seen.code.lock().unwrap().clone().filter(|k| k.seen.elapsed().as_secs_f32() < 2.5)

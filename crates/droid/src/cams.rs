@@ -136,6 +136,8 @@ pub mod tag {
     pub const MTK_SIXTY_SIZES: u32 = 0x8008_0004;
     /// Xiaomi's `com.xiaomi.sessionparams.operation`: what an app will use the camera for.
     pub const XIAOMI_USAGE: u32 = 0x9101_00c5;
+    /// `com.xiaomi.sessionparams.clientName`: the app it does so for.
+    pub const XIAOMI_NAME: u32 = 0x9101_00c7;
     pub const FAST: u32 = T::ACAMERA_CONTROL_AE_ANTIBANDING_MODE.0 + 35;
     macro_rules! tags { ($($n:ident = $t:ident),* $(,)?) => { $(pub const $n: u32 = T::$t.0;)* } }
     tags! {
@@ -195,6 +197,8 @@ pub struct Cam {
     pub sixty: Option<Vec<i32>>,
     /// Whether Xiaomi's number for the usage is part of the setup.
     pub xiaomi: bool,
+    /// Whether the name of the app is.
+    pub named: bool,
     pub ev: (i32, i32, f32),
     pub af: Vec<i32>,
     pub iso: (i32, i32),
@@ -244,6 +248,7 @@ impl Cam {
             vstab: m.i32s(tag::VSTAB),
             sixty: m.i32s(tag::SESSION_KEYS).contains(&(tag::MTK_SIXTY as i32)).then(|| m.i32s(tag::MTK_SIXTY_SIZES)),
             xiaomi: m.i32s(tag::SESSION_KEYS).contains(&(tag::XIAOMI_USAGE as i32)),
+            named: m.i32s(tag::SESSION_KEYS).contains(&(tag::XIAOMI_NAME as i32)),
             ev: (e.0, e.1, f(tag::EV_STEP)),
             af: m.i32s(tag::AF),
             iso: pair(m.i32s(tag::ISO)),

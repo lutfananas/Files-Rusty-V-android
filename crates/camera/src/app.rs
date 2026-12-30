@@ -1,6 +1,6 @@
 //! State of the camera app: settings, touches, and what happens when the shutter is pressed.
 use crate::eyes::{Eyes, Keep};
-use crate::feed::{self, Feed};
+use crate::feed::Feed;
 use crate::flow::{self, Motion, Still};
 use crate::lens::{self, Zoom};
 use crate::rig::*;
@@ -202,7 +202,6 @@ pub struct App {
     serial: u32,
     pub(crate) small: Option<Image>,
     pub(crate) tuned: Option<Arc<PhotoTex>>,
-    small_at: f64,
     pub(crate) veil: Spring,
     pub(crate) veil_tex: Option<Arc<Tex>>,
     veil_since: f64,
@@ -265,7 +264,7 @@ pub struct App {
     pub(crate) now: f64,
     pub(crate) on: bool,
     worker: Worker,
-    eyes: Eyes,
+    eyes: Arc<Eyes>,
 }
 
 /// The names of the modes as they stand in the pill.
@@ -292,7 +291,7 @@ impl App {
             feed: Feed::new(&gpu.dev),
             cv: Canvas::new(fonts),
             worker: Worker::new(dev, store.clone()),
-            eyes: Eyes::new(store.clone()),
+            eyes: Arc::new(Eyes::new(store.clone())),
             thumb: last.as_ref().map(|l| gpu.dev.upload_mips(&l.0, 4)),
             last_uri: last.map(|l| l.1),
             gpu,
@@ -316,7 +315,6 @@ impl App {
             serial: 0,
             small: None,
             tuned: None,
-            small_at: 0.0,
             veil: s(1.0, 0.34, 1.0),
             veil_tex: None,
             veil_since: 0.0,
@@ -643,20 +641,18 @@ impl App {
         let recipe = self.recipe();
         let deep = self.mode == Mode::Portrait;
         let (feed, dev) = (&mut self.feed, &self.gpu.dev);
-        let (mut serial, mut small) = (0, None);
-        let due = self.now - self.small_at > if deep { 0.12 } else { 0.3 };
+        let mut serial = 0;
         let pano = self.pano.clone();
         let eyes = &self.eyes;
-        let known = self.serial;
         let mut new = None;
-        self.rig.frame(&mut |f| {
-            let Some(tex) = feed.show(dev, f) else { return };
+        self.rig.frame(&mut |f, tex| {
+            let tex = tex.or_else(|| {
+                eyes.show(f);
+                feed.show(dev, f)
+            });
+            let Some(tex) = tex else { return };
             new = Some(Still { tex, zoom: f.zoom, time: f.time as f64 * 1e-9, step: f.step });
             serial = f.serial;
-            if due || f.serial != known {
-                small = Some(feed::small(f, 256));
-                eyes.show(f);
-            }
             if let Some(p) = &pano {
                 eyes.sweep(f, p);
             }
@@ -681,8 +677,7 @@ impl App {
             let shown = |(s, moved): (Still, Motion)| Shown { tex: s.tex, zoom: s.zoom, moved };
             (self.cur, self.under) = (Some(shown(a)), b.map(shown));
         }
-        if let Some(i) = small {
-            self.small_at = self.now;
+        if let Some(i) = self.eyes.small() {
             if self.veil.x < 0.02 || self.veil_tex.is_none() {
                 self.veil_tex = Some(self.gpu.dev.upload_soft(&i.fit_within(40)));
             }
@@ -699,6 +694,10 @@ impl App {
             self.small = Some(i);
         }
         self.eyes.wish(deep, self.prefs.codes && self.mode == Mode::Photo);
+    }
+    /// For a rig that brings the pictures over itself: it shows them to these as well.
+    pub fn eyes(&self) -> Arc<Eyes> {
+        self.eyes.clone()
     }
     pub(crate) fn lut(&mut self, r: &Recipe) -> wgpu::TextureView {
         let key = format!("{} {:.2} {:.2}", r.look, r.tone, r.color);
@@ -1162,7 +1161,7 @@ impl App {
                         self.tick();
                     }
                     (self.prefs.color, self.prefs.tone) = (c, t);
-                    self.small_at = 0.0;
+                    self.eyes.soon();
                 }
             }
         }
@@ -1216,7 +1215,7 @@ impl App {
                 if i == 0 {
                     (self.prefs.tone, self.prefs.color) = (0.0, 0.0);
                 }
-                self.small_at = 0.0;
+                self.eyes.soon();
                 self.tick();
                 self.keep();
             }

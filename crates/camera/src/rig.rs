@@ -1,4 +1,5 @@
 //! What the camera app needs from the phone. Android and the lab each implement it.
+use lumina::gfx::Tex;
 use lumina::platform::Haptic;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -173,8 +174,9 @@ pub trait Rig {
     fn want(&mut self, w: &Want);
     fn send(&mut self, c: Cmd);
     fn events(&mut self) -> Vec<Event>;
-    /// Hands over the newest picture if there is one that was not shown yet.
-    fn frame(&mut self, show: &mut dyn FnMut(&Frame)) -> bool;
+    /// Hands over the newest picture if there is one that was not shown yet, and the same on the
+    /// graphics chip, if the rig has brought it there already.
+    fn frame(&mut self, show: &mut dyn FnMut(&Frame, Option<Arc<Tex>>)) -> bool;
     fn light(&self) -> Light;
     /// Where gravity pulls, in the plane of the screen and out of it.
     fn gravity(&self) -> [f32; 3];

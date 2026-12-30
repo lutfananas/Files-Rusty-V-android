@@ -4,11 +4,14 @@ use crate::phone::Phone;
 use crate::tape::{Pace, Spec, Tape};
 use anyhow::{Result, bail, ensure};
 use camera::dng::{self, Raw};
+use camera::eyes::Eyes;
+use camera::feed::Feed;
 use camera::flow::{Motion, Watch};
 use camera::lens::{PLAIN, Way};
 use camera::rig::*;
 use droid::cams::{self, Cam, Manager, Meta};
 use droid::log;
+use lumina::gfx::{Device as Chip, Tex};
 use lumina::util::tr;
 use ndk_sys as sys;
 use ndk_sys::acamera_metadata_tag as T;
@@ -17,7 +20,7 @@ use std::ffi::{CString, c_int, c_void};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 /// What a finished exposure says about itself.
@@ -56,6 +59,8 @@ pub enum Msg {
 #[derive(Default)]
 pub struct Slot {
     image: Option<Image>,
+    /// The same, already on the graphics chip.
+    tex: Option<Arc<Tex>>,
     about: About,
     zoom: f32,
     /// The motion since the picture handed over last.
@@ -83,6 +88,8 @@ impl Drop for Image {
 pub struct Cost {
     pub came: u32,
     pub measuring: f64,
+    /// Bringing it to the graphics chip, which is part of the former.
+    pub bringing: f64,
     pub seen: u32,
     pub showing: f64,
     /// By how much, at most, the driver was wrong about the zoom of a picture (1: not at all).
@@ -100,6 +107,8 @@ pub struct Shared {
     zooms: Mutex<VecDeque<(i64, f32)>>,
     pub light: Mutex<Light>,
     pub events: Mutex<Vec<Event>>,
+    /// Brings the pictures to the graphics chip.
+    pub feed: OnceLock<(Chip, Mutex<Feed>, Arc<Eyes>)>,
 }
 impl Shared {
     fn event(&self, p: &Phone, e: Event) {
@@ -122,18 +131,18 @@ impl Shared {
         q.iter().find(|e| e.0 == time).or(q.back()).map_or(1.0, |e| e.1)
     }
     /// Hands the newest picture over, if it was not shown yet.
-    pub fn show(&self, show: &mut dyn FnMut(&Frame)) -> bool {
+    pub fn show(&self, show: &mut dyn FnMut(&Frame, Option<Arc<Tex>>)) -> bool {
         let _using = self.using.lock().unwrap();
         let start = droid::shell::clock();
         // Out of the slot at once: the camera must never wait for the screen, or it runs out of
         // buffers and loses pictures.
-        let (i, a, zoom, step) = {
+        let (i, a, zoom, step, tex) = {
             let mut s = self.slot.lock().unwrap();
             let Some(i) = s.image.take() else { return false };
-            (i, s.about, s.zoom, s.step.take())
+            (i, s.about, s.zoom, s.step.take(), s.tex.take())
         };
         let Some(f) = i.frame(a, zoom, step) else { return false };
-        show(&f);
+        show(&f, tex);
         drop(i);
         let mut c = self.cost.lock().unwrap();
         (c.seen, c.showing) = (c.seen + 1, c.showing + droid::shell::clock() - start);
@@ -263,7 +272,17 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     }
     let start = droid::shell::clock();
     let i = Image(i);
+    thread_local!(static SWIFT: () = droid::shell::swift(560));
+    SWIFT.with(|_| ());
     let zoom = c.shared.zoom_at(i.time());
+    let mut brought = 0.0;
+    let tex = c.shared.feed.get().and_then(|(d, f, eyes)| {
+        let frame = i.frame(c.about, zoom, None)?;
+        let t = f.lock().unwrap().show(d, &frame);
+        brought = droid::shell::clock() - start;
+        eyes.show(&frame);
+        t
+    });
     // Measured here, so that the drawing thread keeps its time for the 120 pictures a second.
     let (zoom, step, wrong) = {
         let mut w = c.watch.lock().unwrap();
@@ -274,15 +293,14 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
     let mut s = c.shared.slot.lock().unwrap();
     // One the screen never saw: its motion belongs to the way to this one.
     s.step = if s.image.is_some() && s.about.serial == c.about.serial { s.step.zip(step).map(|(a, b)| a.then(b)) } else { step };
-    (s.image, s.about, s.zoom) = (Some(i), c.about, zoom);
+    (s.image, s.tex, s.about, s.zoom) = (Some(i), tex, c.about, zoom);
     drop(s);
     c.shared.last.store((start * 1e3) as i64, Relaxed);
     c.phone.wake();
     let mut k = c.shared.cost.lock().unwrap();
+    k.bringing += brought;
     (k.came, k.measuring, k.wrong) = (k.came + 1, k.measuring + droid::shell::clock() - start, k.wrong.max(wrong));
 }
-/// For an output that is only there for show.
-unsafe extern "C" fn on_nothing(_: *mut c_void, _: *mut sys::AImageReader) {}
 unsafe extern "C" fn on_jpeg(p: *mut c_void, r: *mut sys::AImageReader) {
     let c = unsafe { ctx(p) };
     let closed = c.closed.read().unwrap();
@@ -395,8 +413,6 @@ struct Session {
     jpeg: Option<Reader>,
     raw: Option<Reader>,
     tape: Option<Tape>,
-    /// Never gets a picture, see [`Way::big`].
-    _big: Option<Reader>,
     plan: Plan,
     ctx: &'static Ctx,
     /// Pictures per second.
@@ -409,7 +425,7 @@ impl Drop for Session {
         *self.ctx.closed.write().unwrap() = true;
         let mut s = self.ctx.shared.slot.lock().unwrap();
         if s.about.serial == self.ctx.serial {
-            s.image = None;
+            (s.image, s.tex) = (None, None);
         }
         drop(s);
         drop(self.ctx.shared.using.lock().unwrap());
@@ -654,11 +670,16 @@ pub struct Engine {
 }
 
 const SEC: i64 = 1_000_000;
-const BIG: (i32, i32) = (3840, 2160);
+/// Stands for the best way where none was good.
+const NONE: &str = "none";
+/// Older versions wrote these lines differently.
+fn known(line: &str) -> bool {
+    line.contains("name:") || line.ends_with(NONE)
+}
 impl Engine {
     pub fn start(cams: Arc<Vec<Known>>, phone: Arc<Phone>, shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<std::thread::JoinHandle<()>> {
         let Some(mgr) = Manager::new() else { bail!("no camera service") };
-        let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default();
+        let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default().lines().filter(|l| known(l)).collect::<Vec<_>>().join("\n");
         let mut e = Engine {
             proving: None, best, armed: None, slow: vec![],
             mgr, cams, phone, shared, tx, want: None, dev: None, ses: None, setup: None, last: None, old: vec![], serial: 0, running: String::new(), sent: 0, pending: VecDeque::new(), before: None,
@@ -839,6 +860,8 @@ impl Engine {
     fn pace(&mut self, time: i64) {
         const FIRST: usize = 12;
         const LAST: usize = 32;
+        /// Half the wanted rate shows sooner.
+        const EARLY: usize = 20;
         let Some(s) = &self.ses else { return };
         let Some(want) = s.plan.film.filter(|_| s.plan.quick() && self.proving.is_some()) else { return };
         if self.recording.is_some() {
@@ -851,10 +874,14 @@ impl Engine {
             return;
         }
         self.beats.push(time);
-        if self.beats.len() < LAST {
+        let n = self.beats.len();
+        if n < EARLY {
             return;
         }
-        let rate = (LAST - 1 - FIRST) as f64 * 1e9 / (time - self.beats[FIRST]) as f64;
+        let rate = (n - 1 - FIRST) as f64 * 1e9 / (time - self.beats[FIRST]) as f64;
+        if n < LAST && rate > want.fps as f64 * 0.6 {
+            return;
+        }
         let way = format!("{:?}", s.plan.way);
         log::info!("session {}: {rate:.1} pictures a second, {} wanted, {way}", self.serial, want.fps);
         if rate < want.fps as f64 * 0.85 {
@@ -868,13 +895,17 @@ impl Engine {
         // From here on this one is the first in the row.
         self.skip = 0;
         if self.best(want.w) != way {
-            let size = format!("{} ", want.w);
-            let mut lines: Vec<String> = self.best.lines().filter(|l| l.contains("big") && !l.starts_with(&size)).map(str::to_owned).collect();
-            lines.push(size + &way);
-            self.best = lines.join("\n");
-            if let Err(e) = std::fs::write(self.phone.file("sixty"), &self.best) {
-                log::warn!("sixty: {e}");
-            }
+            self.learn(want.w, &way);
+        }
+    }
+    /// Keeps what is best for films this wide, for the next time.
+    fn learn(&mut self, wide: u32, way: &str) {
+        let size = format!("{wide} ");
+        let mut lines: Vec<String> = self.best.lines().filter(|l| !l.starts_with(&size)).map(str::to_owned).collect();
+        lines.push(size + way);
+        self.best = lines.join("\n");
+        if let Err(e) = std::fs::write(self.phone.file("sixty"), &self.best) {
+            log::warn!("sixty: {e}");
         }
     }
     /// What worked for films this wide.
@@ -900,7 +931,7 @@ impl Engine {
             self.old.push((clock::us() + SEC, s));
         }
         // What the screen shows is a copy.
-        self.shared.slot.lock().unwrap().image = None;
+        *self.shared.slot.lock().unwrap() = Slot::default();
         if !self.pending.is_empty() {
             self.pending.clear();
             self.trouble(tr("The picture was lost", "Foto hilang"));
@@ -934,8 +965,10 @@ impl Engine {
                 let size = size.filter(|_| fps < 60);
                 // Behind the maker's switch the plain ranges say nothing: every way is tried.
                 if fps == 60 && c.sixty.is_some() {
-                    let big = film.w < BIG.0 as u32 && c.has(cams::PRIVATE, BIG.0, BIG.1);
-                    for way in camera::lens::ways(k.doors.len(), c.xiaomi, w.steady && k.lens.steady, big, self.best(film.w)) {
+                    let best = self.best(film.w);
+                    // Where nothing helped before, only the likeliest are tried again.
+                    let most = if best == NONE { 3 } else { usize::MAX };
+                    for way in camera::lens::ways(k.doors.len(), (c.xiaomi, c.named), w.steady && k.lens.steady, best).into_iter().take(most) {
                         let c = k.door(way.door);
                         if c.has(cams::PRIVATE, film.w as i32, film.h as i32) {
                             v.push(Plan { view: self.view(c, 16.0 / 9.0, 1920, fps), jpeg: None, raw: None, film: Some(film), live: false, way });
@@ -970,12 +1003,15 @@ impl Engine {
             && plans.get(self.skip).is_some_and(|p| p.film.is_some_and(|p| p.fps < f.fps))
             && f.fps == 60
         {
+            log::warn!("no way to {f:?} worked");
+            if self.best(f.w).is_empty() {
+                self.learn(f.w, NONE);
+            }
             self.slow.push((w.lens, f));
             self.skip = 0;
             return self.open(w, setup);
         }
-        // Seen on a MediaTek phone: only the first session after opening gets the quick mode of the
-        // sensor. Every later one runs at 30, whatever it asks for.
+        // The driver may have decided things when the camera was opened, so each way starts afresh.
         let (door, quick) = plans.get(self.skip).map_or((0, false), |p| (p.way.door, p.quick()));
         self.close(self.dev.as_ref().is_some_and(|d| (d.lens, d.door) != (w.lens, door) || quick && d.used.get()));
         self.serial += 1;
@@ -1052,22 +1088,12 @@ impl Engine {
     }
     fn build(&self, w: &Want, p: &Plan, c: &'static Ctx) -> Result<Session> {
         let Some(d) = &self.dev else { bail!("closed") };
-        let mut view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
+        let view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
         let jpeg = p.jpeg.map(|s| Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live { 2 } else { 10 }, c, on_jpeg)).transpose()?;
         let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 2, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
-        let big = p.way.big.then(|| Reader::new(cams::PRIVATE, BIG, 2, c, on_nothing)).transpose()?;
-        // Android hands the outputs to the driver in the order of their addresses. Where it matters
-        // most, the preview goes first each time, as in the session that is known to be quick.
-        let mut others = vec![];
-        while let Some(t) = tape.as_ref().filter(|t| p.quick() && view.1 > t.window.ptr().as_ptr() && others.len() < 12) {
-            let next = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
-            log::debug!("preview at {:?}, film at {:?}", next.1, t.window.ptr());
-            others.push(std::mem::replace(&mut view, next));
-        }
-        drop(others);
-        let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, _big: big, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
-        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr()), s._big.as_ref().map(|r| r.1)].into_iter().flatten().collect();
+        let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
+        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr())].into_iter().flatten().collect();
         // The frame rate is part of the setup: many drivers plan their buffers and clocks by it.
         let first = Request::new(d, if s.tape.is_some() { 3 } else { 1 }, &[])?;
         self.dress(&first, w, &s, false);
@@ -1077,7 +1103,7 @@ impl Engine {
                 let mut e: sys::ACameraMetadata_const_entry = std::mem::zeroed();
                 (sys::ACaptureRequest_getConstEntry(first.0, t, &mut e).0 == 0 && e.count == 1).then(|| *e.data.i32_)
             };
-            log::info!("asking camera {} for 60 pictures a second: switch {:?}, usage {:x?}, first session {}, preview first {}", self.cam(w.lens).id, read(cams::tag::MTK_SIXTY), read(cams::tag::XIAOMI_USAGE), !d.used.get(), all.iter().min() == Some(&s.view.1));
+            log::info!("asking camera {} for 60 pictures a second: switch {:?}, usage {:x?}, as {:?}", self.cam(w.lens).id, read(cams::tag::MTK_SIXTY), read(cams::tag::XIAOMI_USAGE), p.way.name.unwrap_or("itself"));
         }
         // SAFETY: container and outputs are freed again on every way out; the callbacks are copied.
         unsafe {
@@ -1142,6 +1168,13 @@ impl Engine {
             let r = r.i32s(T(cams::tag::XIAOMI_USAGE), &[u]);
             if r != 0 {
                 log::warn!("usage {u:x} refused ({r})");
+            }
+        }
+        if let Some(n) = s.plan.way.name {
+            // SAFETY: the bytes are copied.
+            let r = unsafe { sys::ACaptureRequest_setEntry_u8(r.0, cams::tag::XIAOMI_NAME, n.len() as u32, n.as_ptr()) }.0;
+            if r != 0 {
+                log::warn!("name {n:?} refused ({r})");
             }
         }
         // Where to look.

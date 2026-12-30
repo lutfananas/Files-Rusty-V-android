@@ -2,6 +2,7 @@
 use crate::rig::Frame;
 use lumina::gfx::{Device, Image, Tex};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
 
 const SHADER: &str = "
 struct U { m: vec4f, o: vec4f };
@@ -37,12 +38,20 @@ fn matrix(turn: i32, mirror: bool) -> [f32; 4] {
     [c * f, s, -s * f, c]
 }
 
+/// A piece of memory both sides reach. It is kept: asking the driver for a new one with every
+/// picture takes longer than filling it.
+struct Bridge {
+    buf: wgpu::Buffer,
+    /// The graphics chip is done with it.
+    free: Arc<AtomicBool>,
+}
 pub struct Feed {
     pipe: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
     buf: wgpu::Buffer,
     planes: Option<(wgpu::Texture, wgpu::Texture, wgpu::BindGroup)>,
-    spare: Vec<u8>,
+    bridges: Vec<Bridge>,
+    line: Vec<u8>,
     /// Pictures made so far. One nobody holds any more is used again.
     made: Vec<Arc<Tex>>,
 }
@@ -62,9 +71,10 @@ impl Feed {
         });
         let sampler = d.device.create_sampler(&wgpu::SamplerDescriptor { mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let buf = d.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        Feed { pipe, sampler, buf, planes: None, spare: vec![], made: vec![] }
+        Feed { pipe, sampler, buf, planes: None, bridges: vec![], line: vec![], made: vec![] }
     }
-    /// The picture, upright, on the graphics chip.
+    /// The picture, upright, on the graphics chip. Meant for the thread the pictures come on: the
+    /// one that draws has better things to do.
     pub fn show(&mut self, d: &Device, f: &Frame) -> Option<Arc<Tex>> {
         let (cw, ch) = (f.w / 2, f.h / 2);
         if f.w < 2 || f.h < 2 {
@@ -82,23 +92,44 @@ impl Feed {
             });
             self.planes = Some((y, c, bind));
         }
-        let (yt, ct, bind) = self.planes.as_ref().unwrap();
-        put(d, yt, f.w, f.h, 1, f.y_row, f.y, &mut self.spare);
+        // Lines in the bridge start where the chip can take them.
+        let (y_line, c_line) = (f.w.next_multiple_of(256), (cw * 2).next_multiple_of(256));
+        let (c_at, size) = ((y_line * f.h) as usize, y_line as u64 * f.h as u64 + c_line as u64 * ch as u64);
+        self.bridges.retain(|b| b.buf.size() == size);
+        let n = self.bridges.iter().position(|b| b.free.load(Acquire)).unwrap_or_else(|| {
+            let buf = d.device.create_buffer(&wgpu::BufferDescriptor { label: Some("bridge"), size, usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: true });
+            self.bridges.push(Bridge { buf, free: Arc::new(AtomicBool::new(true)) });
+            self.bridges.len() - 1
+        });
         // Most phones keep both colours side by side, one of them first.
         let (u, v) = (f.u.as_ptr() as usize, f.v.as_ptr() as usize);
         let swap = f.c_step == 2 && u == v + 1;
-        if f.c_step == 2 && (swap || v == u + 1) {
-            put(d, ct, cw, ch, 2, f.c_row, if swap { f.v } else { f.u }, &mut self.spare);
-        } else {
-            self.spare.clear();
+        {
+            let Ok(mut to) = self.bridges[n].buf.slice(..).get_mapped_range_mut() else { return None };
+            let mut put = |at: usize, data: &[u8]| to.slice(at..at + data.len()).copy_from_slice(data);
+            for r in 0..f.h as usize {
+                let from = r * f.y_row;
+                put(r * y_line as usize, f.y.get(from..from + f.w as usize)?);
+            }
+            let (wide, both) = (cw as usize * 2, if swap { f.v } else { f.u });
             for r in 0..ch as usize {
-                for x in 0..cw as usize {
-                    let i = r * f.c_row + x * f.c_step;
-                    self.spare.extend([f.u.get(i).copied().unwrap_or(128), f.v.get(i).copied().unwrap_or(128)]);
+                let (from, at) = (r * f.c_row, c_at + r * c_line as usize);
+                match both.get(from..from + wide) {
+                    Some(l) if f.c_step == 2 && (swap || v == u + 1) => put(at, l),
+                    // Apart; or the very last colour sample, which is often missing.
+                    _ => {
+                        self.line.clear();
+                        for x in 0..cw as usize {
+                            let i = from + x * f.c_step;
+                            let (a, b) = (f.u.get(i).copied().unwrap_or(128), f.v.get(i).copied().unwrap_or(128));
+                            self.line.extend(if swap { [b, a] } else { [a, b] });
+                        }
+                        put(at, &self.line);
+                    }
                 }
             }
-            d.write(ct, 0, (0, 0, 0), cw, ch, 2, &self.spare);
         }
+        let (yt, ct, bind) = self.planes.as_ref().unwrap();
         let (w, h) = if f.turn.rem_euclid(180) == 90 { (f.h, f.w) } else { (f.w, f.h) };
         self.made.retain(|t| (t.w, t.h) == (w, h));
         let into = self.made.iter().find(|t| Arc::strong_count(t) == 1).cloned().unwrap_or_else(|| {
@@ -108,7 +139,13 @@ impl Feed {
         });
         let m = matrix(f.turn, f.mirror);
         d.queue.write_buffer(&self.buf, 0, bytemuck::cast_slice(&[m[0], m[1], m[2], m[3], swap as u8 as f32, 0.0, 0.0, 0.0]));
+        let b = &self.bridges[n];
+        b.buf.unmap();
         let mut enc = d.device.create_command_encoder(&Default::default());
+        for (t, offset, line, w, h) in [(yt, 0, y_line, f.w, f.h), (ct, c_at as u64, c_line, cw, ch)] {
+            let layout = wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(line), rows_per_image: None };
+            enc.copy_buffer_to_texture(wgpu::TexelCopyBufferInfo { buffer: &b.buf, layout }, t.as_image_copy(), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
+        }
         {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -124,23 +161,11 @@ impl Feed {
             p.draw(0..3, 0..1);
         }
         d.queue.submit([enc.finish()]);
+        b.free.store(false, Release);
+        let free = b.free.clone();
+        b.buf.slice(..).map_async(wgpu::MapMode::Write, move |r| free.store(r.is_ok(), Release));
         Some(into)
     }
-}
-#[allow(clippy::too_many_arguments)]
-fn put(d: &Device, t: &wgpu::Texture, w: u32, h: u32, bpp: u32, row: usize, data: &[u8], spare: &mut Vec<u8>) {
-    let (line, need) = ((w * bpp) as usize, row * (h as usize - 1) + (w * bpp) as usize);
-    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-    // The very last colour sample is often missing.
-    let data = if data.len() >= need && row >= line {
-        data
-    } else {
-        spare.clear();
-        spare.extend_from_slice(&data[..data.len().min(need)]);
-        spare.resize(need, *data.last().unwrap_or(&128));
-        spare
-    };
-    d.queue.write_texture(t.as_image_copy(), data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row.max(line) as u32), rows_per_image: None }, size);
 }
 
 /// A small upright copy for the processor: for the tone guide, codes, depth and the veil.
