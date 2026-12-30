@@ -94,6 +94,17 @@ pub fn span(a: i64, b: i64, offset: i64) -> String {
         format!("{} {} – {} {}", month_short(a.m), a.y, month_short(b.m), b.y)
     }
 }
+/// Same with short month names, for tight headers.
+pub fn span_short(a: i64, b: i64, offset: i64) -> String {
+    let (x, y) = (date(a.min(b), offset), date(a.max(b), offset));
+    if x == y {
+        format!("{} {} {}", x.d, month_short(x.m), x.y)
+    } else if (x.y, x.m) == (y.y, y.m) {
+        format!("{} – {} {} {}", x.d, y.d, month_short(x.m), x.y)
+    } else {
+        span(a, b, offset)
+    }
+}
 pub fn duration(ms: u32) -> String {
     let s = (ms + 500) / 1000;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }

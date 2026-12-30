@@ -264,7 +264,11 @@ impl TextEngine {
             let k = px as f32 / 56.0;
             let mut paint = tiny_skia::Paint::default();
             paint.set_color_rgba8(255, 255, 255, 255);
-            pm.fill_path(path, &paint, rule, tiny_skia::Transform::from_scale(k, k), None);
+            // A few icons come from a smaller artboard: put those in the middle. Small optical offsets stay.
+            let b = path.bounds();
+            let off = |lo: f32, hi: f32| { let d = 28.0 - (lo + hi) / 2.0; if d.abs() > 3.0 { d } else { 0.0 } };
+            let t = tiny_skia::Transform::from_translate(off(b.left(), b.right()), off(b.top(), b.bottom())).post_scale(k, k);
+            pm.fill_path(path, &paint, rule, t, None);
             Some(pm.data().chunks(4).map(|p| p[3]).collect::<Vec<u8>>())
         });
         debug_assert!(sprite.is_some(), "unknown icon {name}");

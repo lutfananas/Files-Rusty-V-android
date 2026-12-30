@@ -87,7 +87,7 @@ fn tone_base(b_in: f32) -> f32 {
     let inv = 1.0 - b;
     // Each weight is a smooth bump, so tones never cross over.
     let ws = b * inv * inv * inv * 3.2 + 0.06 * inv * inv * inv * inv * smoothstep(0.0, 0.08, b);
-    let wh = b * b * b * inv * 3.0 + 0.10 * b * b * b * b * b * b;
+    let wh = b * b * b * inv * 3.0 + 0.04 * b * b * b * b * b * b;
     let ls = sh * 0.95 + bri * 0.62;
     let lh = hi * 0.95 - bri * 0.42;
     b += ws * ls * select(1.0, 0.5, ls < 0.0);

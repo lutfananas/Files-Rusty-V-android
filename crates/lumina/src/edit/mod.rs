@@ -77,6 +77,27 @@ pub fn apply(m: &M3, x: f32, y: f32) -> (f32, f32) {
 }
 
 impl Crop {
+    /// Quarter turn to the left, keeping the same part of the picture.
+    pub fn turn_left(&mut self) {
+        (self.cx, self.cy) = (self.cy, 1.0 - self.cx);
+        (self.w, self.h) = (self.h, self.w);
+        self.turns = (self.turns + 1) % 4;
+    }
+    /// Mirrors what is on screen left to right.
+    pub fn mirror(&mut self) {
+        self.cx = 1.0 - self.cx;
+        self.angle = -self.angle;
+        self.horz = -self.horz;
+        self.flip = !self.flip;
+        self.turns = (4 - self.turns % 4) % 4;
+    }
+    /// The largest frame of a given shape (width / height in pixels) around the current centre.
+    pub fn shape(&mut self, aspect: f32, w: f32, h: f32) {
+        let (tw, th) = self.turned(w, h);
+        let k = aspect * th / tw; // width / height in fractions
+        (self.w, self.h) = if k >= 1.0 { (1.0, 1.0 / k) } else { (k, 1.0) };
+        self.constrain(w, h);
+    }
     /// Size of the image after quarter turns.
     pub fn turned(&self, w: f32, h: f32) -> (f32, f32) {
         if self.turns % 2 == 1 { (h, w) } else { (w, h) }
@@ -100,7 +121,7 @@ impl Crop {
         }
         m
     }
-    fn inside(&self, w: f32, h: f32) -> bool {
+    pub fn inside(&self, w: f32, h: f32) -> bool {
         let m = self.matrix(w, h);
         [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|&(u, v)| {
             let z = m[2][0] * u + m[2][1] * v + m[2][2];
@@ -146,7 +167,7 @@ impl Crop {
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 pub struct Stroke {
-    pub tool: u8, // 0 pen, 1 marker, 2 pencil, 3 heal
+    pub tool: u8, // 0 pen, 1 highlighter, 2 pencil, 3 heal
     pub color: [f32; 4],
     pub width: f32, // fraction of the source width
     pub pts: Vec<[f32; 2]>, // source uv
@@ -276,9 +297,7 @@ pub fn draw_marks(img: &mut Image, marks: &[Stroke], crop_w: f32, to_out: impl F
             let a = a as f32 / 255.0 * s.color[3];
             for c in 0..3 {
                 let v = p[c] as f32;
-                // The marker multiplies, like ink on paper.
-                let ink = if s.tool == 1 { v * s.color[c] } else { s.color[c] * 255.0 };
-                p[c] = (v + (ink - v) * a + 0.5) as u8;
+                p[c] = (v + (s.color[c] * 255.0 - v) * a + 0.5) as u8;
             }
         }
     }
@@ -329,6 +348,31 @@ mod tests {
                     assert!(c.w > 0.15, "{c:?}");
                 }
             }
+        }
+    }
+    #[test]
+    fn mirror_and_turn_keep_the_subject() {
+        let c = Crop { cx: 0.6, cy: 0.4, w: 0.4, h: 0.3, angle: 9.0, turns: 1, vert: 0.2, horz: 0.3, ..Default::default() };
+        let (w, h) = (800.0, 600.0);
+        let mut m = c;
+        m.mirror();
+        for (u, v) in [(0.1, 0.2), (0.8, 0.6)] {
+            assert!(near(apply(&c.matrix(w, h), u, v), apply(&m.matrix(w, h), 1.0 - u, v)));
+        }
+        let c = Crop { vert: 0.0, horz: 0.0, ..c };
+        let mut t = c;
+        t.turn_left();
+        // Turning left moves the right edge to the top.
+        assert!(near(apply(&c.matrix(w, h), 1.0, 0.25), apply(&t.matrix(w, h), 0.25, 0.0)));
+    }
+    #[test]
+    fn shape_has_the_asked_aspect() {
+        for turns in 0..2 {
+            let mut c = Crop { turns, cx: 0.3, ..Default::default() };
+            c.shape(9.0 / 16.0, 4000.0, 3000.0);
+            let (tw, th) = c.turned(4000.0, 3000.0);
+            assert!((c.w * tw / (c.h * th) - 9.0 / 16.0).abs() < 1e-3);
+            assert!(c.inside(4000.0, 3000.0));
         }
     }
     #[test]

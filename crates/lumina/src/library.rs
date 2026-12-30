@@ -30,9 +30,14 @@ pub struct User {
     pub people: BTreeMap<u32, String>,
     pub recent: Vec<String>,
     pub columns: usize,
-    pub square: bool,
+    pub aspect: bool, // whole photos in the grid instead of squares
     pub collapsed: BTreeSet<String>,
     pub copied: Option<Recipe>,
+    pub theme: u8, // 0 system, 1 light, 2 dark
+    pub order: Vec<String>, // sections of Collections
+    pub off: BTreeSet<String>,
+    pub pinned: Vec<String>,
+    pub no_index: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Edit {

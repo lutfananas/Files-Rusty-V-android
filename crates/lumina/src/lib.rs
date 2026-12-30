@@ -2,7 +2,9 @@
 pub mod edit;
 pub mod gfx;
 pub mod library;
+pub mod meta;
 pub mod ml;
 pub mod platform;
+pub mod ui;
 pub mod util;
 pub mod work;

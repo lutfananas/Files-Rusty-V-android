@@ -29,9 +29,9 @@ pub fn enhance(img: &Image) -> [f32; Adj::COUNT] {
     let mut set = |k: Adj, v: f32, lo: f32, hi: f32| a[k as usize] = (v.clamp(lo, hi) * 100.0).round() / 100.0;
     // Night scenes should stay night: aim for a midtone between the photo's own and 0.46.
     let target = p50 + (0.46 - p50) * 0.45;
-    set(Adj::Exposure, (target / p50.max(0.04)).log2() * 0.55 - (p99 - 0.97).max(0.0) * 3.0, -0.35, 0.45);
+    set(Adj::Exposure, (target / p50.max(0.04)).log2() * 0.55 - (p99 - 0.97).max(0.0), -0.35, 0.45);
     set(Adj::Brilliance, 0.12 + (0.30 - p10).max(0.0) * 0.5, 0.05, 0.32);
-    set(Adj::Highlights, -(p90 - 0.72).max(0.0) * 1.5, -0.45, 0.0);
+    set(Adj::Highlights, -(p90 - 0.72).max(0.0) * 1.1, -0.26, 0.0);
     set(Adj::Shadows, (0.20 - p10).max(0.0) * 1.3, 0.0, 0.30);
     set(Adj::BlackPoint, (p1 - 0.015) * 2.2, 0.0, 0.40);
     set(Adj::Contrast, (0.62 - (p90 - p10)) * 0.45, -0.05, 0.25);

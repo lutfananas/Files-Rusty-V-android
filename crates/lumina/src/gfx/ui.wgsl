@@ -117,7 +117,8 @@ fn quad_fs(i: QOut) -> @location(0) vec4f {
         }
         case 5: {
             let t = textureSampleLevel(tex, smp, i.uv, i.extra.w);
-            return vec4f(t.rgb * c.rgb, 1.0) * (t.a * cover(d) * alpha * c.a);
+            // params.w = 1 paints a flat silhouette in the given colour.
+            return vec4f(mix(t.rgb * c.rgb, c.rgb, i.params.w), 1.0) * (t.a * cover(d) * alpha * c.a);
         }
         case 6: {
             // Soft shadow: gaussian-like falloff of the distance field.
@@ -135,7 +136,7 @@ fn quad_fs(i: QOut) -> @location(0) vec4f {
             // Progressive blur: strong at one edge, gone at the other.
             var t = clamp(i.local.y / (i.half.y * 2.0) + 0.5, 0.0, 1.0);
             if (i.params.w > 0.5) { t = 1.0 - t; }
-            let k = 1.0 - smoothstep(0.0, 1.0, t);
+            let k = 1.0 - smoothstep(0.30, 1.0, t);
             let b = blurred(i.world / g.viewport.xy, k * i.extra.w);
             let m = mix(b, i.color.rgb, i.color.a * k);
             return vec4f(m, 1.0) * (smoothstep(0.0, 0.32, k) * alpha);

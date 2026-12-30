@@ -1,4 +1,5 @@
 //! Runs the real app and renderer without a phone: contact sheets, scripted screenshots, timings.
+mod phone;
 use anyhow::{Context, Result};
 use lumina::edit::{self, Adj, Recipe, look};
 use lumina::gfx::{self, Image};
@@ -109,6 +110,8 @@ fn main() -> Result<()> {
             println!("{:?}", t.elapsed());
             save(arg(2), &img)?;
         }
+        // app <photo dir> <script>: the whole app on a pretend phone
+        "app" => phone::run(r, arg(1), arg(2))?,
         c => anyhow::bail!("unknown command {c:?}"),
     }
     Ok(())

@@ -88,4 +88,6 @@ pub trait Platform: Send + Sync {
     fn utc_offset(&self) -> i64;
     fn now(&self) -> i64;
     fn keep_awake(&self, on: bool);
+    fn dark(&self) -> bool;
+    fn open_map(&self, lat: f32, lon: f32, name: &str);
 }

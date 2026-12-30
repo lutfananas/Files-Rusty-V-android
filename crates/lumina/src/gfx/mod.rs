@@ -191,6 +191,15 @@ impl Device {
         }
         self.wrap(tex)
     }
+    /// Replaces the contents of a texture that changes often: video frames and ink.
+    pub fn refill(&self, w: u32, h: u32, px: &[u8], into: &mut Option<Arc<Tex>>) {
+        if into.as_ref().is_none_or(|t| (t.w, t.h) != (w, h)) {
+            *into = Some(self.wrap(self.texture(w, h, wgpu::TextureFormat::Rgba8Unorm, 1, wgpu::TextureUsages::empty())));
+        }
+        if let Some(t) = into {
+            self.write(&t.tex, 0, (0, 0, 0), w, h, 4, px);
+        }
+    }
 }
 
 #[repr(C)]
@@ -439,6 +448,13 @@ impl Canvas {
         q.extra[0] = rot;
         let density = tex.h as f32 * (uv[3] - uv[1]).abs() / q.rect[3].max(1.0);
         q.extra[3] = density.max(1.0).log2().min((tex.tex.mip_level_count() - 1) as f32);
+        self.push(q, Some(tex.clone()));
+    }
+
+    /// The shape of a cut-out in one colour: its shadow or outline.
+    pub fn silhouette(&mut self, tex: &Arc<Tex>, r: Rect, c: Color) {
+        let mut q = self.base(r, 0.0, 5.0, c);
+        q.params[3] = 1.0;
         self.push(q, Some(tex.clone()));
     }
 
