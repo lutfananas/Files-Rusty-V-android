@@ -759,9 +759,12 @@ impl App {
 
     pub fn act(&mut self, a: Act) {
         let keep_menu = matches!(a, Act::Menu(_) | Act::Peek(_) | Act::Filter(_) | Act::Nothing);
+        if let Some(m) = &mut self.menu {
+            m.fresh = false;
+        }
         self.run_act(a);
         if !keep_menu {
-            if let Some(m) = &mut self.menu {
+            if let Some(m) = self.menu.as_mut().filter(|m| !m.fresh) {
                 m.x.to = 0.0;
             }
         }

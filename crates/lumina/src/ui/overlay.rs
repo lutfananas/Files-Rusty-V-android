@@ -19,6 +19,8 @@ pub struct Menu {
     pub peek: Option<(u64, Rect)>,
     /// Where the lifted photo is right now.
     pub lifted: Rect,
+    /// Opened by the action that is running now, so that action must not close it.
+    pub fresh: bool,
 }
 pub struct Prompt {
     pub ask: Ask,
@@ -157,14 +159,16 @@ impl App {
         let (from, x, peek) = match self.menu.take() {
             Some(m) if m.x.to > 0.0 => (m.from, m.x, m.peek.filter(|_| k == M::AddTo)),
             _ => {
-                let r = self.ui.press.as_ref().map_or(rect(self.ui.cv.w / 2.0, self.ui.cv.h / 2.0, 0.0, 0.0), |p| p.r);
+                // Asked for by the X button or the Back key: always under the X.
+                let x = rect(16.0, self.ui.inset.top + 6.0, 44.0, 44.0);
+                let r = if k == M::Discard { x } else { self.ui.press.as_ref().map_or(rect(self.ui.cv.w / 2.0, self.ui.cv.h / 2.0, 0.0, 0.0), |p| p.r) };
                 (r, Spring::new(0.0, 0.36, 0.74), None)
             }
         };
         let mut x = x;
         x.to = 1.0;
         self.ui.scrolls.remove(&90);
-        self.menu = Some(Menu { title, items: v, from, x, peek, lifted: from });
+        self.menu = Some(Menu { title, items: v, from, x, peek, lifted: from, fresh: true });
     }
 
     fn whole(&self, s: &Source) -> Moment {
@@ -222,7 +226,7 @@ impl App {
         let from = self.cells.iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or_default();
         let mut x = Spring::new(0.0, 0.40, 0.76);
         x.to = 1.0;
-        self.menu = Some(Menu { title: String::new(), items: vec![], from, x, peek: Some((id, from)), lifted: from });
+        self.menu = Some(Menu { title: String::new(), items: vec![], from, x, peek: Some((id, from)), lifted: from, fresh: true });
         let one = self.lib.get(id).cloned();
         let mut v = vec![];
         if self.lib.trash.iter().any(|m| m.id == id) {
