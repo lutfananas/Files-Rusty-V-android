@@ -91,6 +91,16 @@ impl App {
             M::Page(s) => {
                 v.push(item("play_rectangle", tr("Play Slideshow", "Putar Salindia"), Act::Show(ShowAct::Start(Box::new(self.whole(s))))));
                 match s {
+                    Source::Shared(a, p) => {
+                        let part = |p: Part| Act::Part(p);
+                        v.push(item("qrcode", tr("Invite People", "Undang Orang"), Act::Go(Box::new(Go::Invite(*a)))));
+                        v.push(item("circle", tr("All Items", "Semua Item"), part(Part::default())).on(*p == Part::default()).gap());
+                        v.push(item("photo", tr("Photos", "Foto"), part(Part { video: Some(false), ..*p })).on(p.video == Some(false)));
+                        v.push(item("videocam", tr("Videos", "Video"), part(Part { video: Some(true), ..*p })).on(p.video == Some(true)));
+                        v.push(item("person", tr("Added By…", "Ditambahkan Oleh…"), Act::Menu(M::By(*a, *p))).on(p.from.is_some()));
+                        v.push(item("pencil", tr("Rename Album", "Ganti Nama Album"), Act::Ask(Ask::RenameShared(*a))).gap());
+                        v.push(item("trash", tr("Delete Shared Album", "Hapus Album Bersama"), Act::Menu(M::DropShared(*a))).danger());
+                    }
                     Source::Album(a) => {
                         v.push(item("pencil", tr("Rename Album", "Ganti Nama Album"), Act::Ask(Ask::RenameAlbum(*a))));
                         v.push(item("trash", tr("Delete Album", "Hapus Album"), Act::Menu(M::DropAlbum(*a))).danger().gap());
@@ -106,6 +116,55 @@ impl App {
                 v.push(item("plus", tr("New Album…", "Album Baru…"), Act::Op(Op::NewAlbum)));
                 for a in &self.lib.user.albums {
                     v.push(item("rectangle_stack", a.name.clone(), Act::Op(Op::AddTo(a.id))));
+                }
+            }
+            M::AddShared => {
+                title = tr("Shared Albums", "Album Bersama").into();
+                v.push(item("plus", tr("New Shared Album…", "Album Bersama Baru…"), Act::Ask(Ask::NewShared)));
+                for a in &self.lib.shared {
+                    v.push(item("person_2", a.1.clone(), Act::Sh(Sh::Add(a.0))));
+                }
+            }
+            M::Level(a, who) => {
+                let s = self.hub.look();
+                let Some(al) = s.album(*a) else { return };
+                let now = match who {
+                    Some(w) => {
+                        title = al.who(*w, "");
+                        al.members.iter().find(|m| m.id == *w).map(|m| m.level)
+                    }
+                    None => {
+                        title = tr("New guests can", "Tamu baru boleh").into();
+                        Some(al.level)
+                    }
+                };
+                for (l, icon) in [(Level::View, "eye"), (Level::Add, "plus"), (Level::Manage, "slider_horizontal_3")] {
+                    v.push(item(icon, shared::level_name(l), Act::Sh(Sh::Level(*a, *who, l))).on(now == Some(l)));
+                }
+                if let Some(w) = who {
+                    v.push(item("minus", tr("Remove Guest", "Keluarkan Tamu"), Act::Sh(Sh::Kick(*a, *w))).danger().gap());
+                }
+            }
+            M::Relink(a) => {
+                title = tr("The old link stops working and all guests must join again.", "Tautan lama tidak berlaku lagi dan semua tamu harus bergabung ulang.").into();
+                v.push(item("link", tr("Make a New Link", "Buat Tautan Baru"), Act::Sh(Sh::NewLink(*a))).danger());
+            }
+            M::DropShared(a) => {
+                title = tr("Delete this shared album with its comments? Photos stay in your library.", "Hapus album bersama ini beserta komentarnya? Foto tetap ada di perpustakaan.").into();
+                v.push(item("trash", tr("Delete Shared Album", "Hapus Album Bersama"), Act::Sh(Sh::Drop(*a))).danger());
+            }
+            M::By(a, p) => {
+                title = tr("Added By", "Ditambahkan Oleh").into();
+                let s = self.hub.look();
+                let host = s.host_name();
+                if let Some(al) = s.album(*a) {
+                    let mut who: Vec<u32> = al.posts.iter().map(|p| p.from).collect();
+                    who.sort_unstable();
+                    who.dedup();
+                    v.push(item("person_2", tr("Everyone", "Semua Orang"), Act::Part(Part { from: None, ..*p })).on(p.from.is_none()));
+                    for w in who {
+                        v.push(item("person", al.who(w, &host), Act::Part(Part { from: Some(w), ..*p })).on(p.from == Some(w)));
+                    }
                 }
             }
             M::Album(a) => {
@@ -208,10 +267,14 @@ impl App {
             v.push(item(if fav { "heart_fill" } else { "heart" }, if fav { tr("Unfavorite", "Hapus dari Favorit") } else { tr("Favorite", "Favorit") }, Act::Op(Op::Fav(!fav))));
         }
         v.push(item("rectangle_stack_badge_plus", tr("Add to Album…", "Tambah ke Album…"), Act::Menu(M::AddTo)));
+        v.push(item("person_2", tr("Add to Shared Album…", "Tambah ke Album Bersama…"), Act::Menu(M::AddShared)));
         if single {
             v.push(item("play_rectangle", tr("Play as Slideshow", "Putar sebagai Salindia"), Act::Op(Op::Play)));
         }
         if let Some(Nav { page: Page::Grid(g), .. }) = self.stacks[self.tab].last() {
+            if let Source::Shared(a, _) = g.src {
+                v.push(item("minus", tr("Remove from Album", "Keluarkan dari Album"), Act::Sh(Sh::Out(a))));
+            }
             if let Source::Album(a) = g.src {
                 if single {
                     v.push(item("photo", tr("Make Album Cover", "Jadikan Sampul Album"), Act::Op(Op::KeepAsCover(a))));
@@ -273,6 +336,11 @@ impl App {
             Ask::RenameAlbum(a) => (tr("Rename Album", "Ganti Nama Album"), tr("Album name", "Nama album"), self.lib.title(&Source::Album(*a))),
             Ask::NamePerson(p) => (tr("Who is this?", "Siapa ini?"), tr("Name", "Nama"), u.people.get(p).cloned().unwrap_or_default()),
             Ask::Caption => (tr("Caption", "Keterangan"), tr("Add a caption", "Tambah keterangan"), u.caption.get(&first).cloned().unwrap_or_default()),
+            Ask::NewShared => (tr("New Shared Album", "Album Bersama Baru"), tr("Album name", "Nama album"), String::new()),
+            Ask::RenameShared(a) => (tr("Rename Album", "Ganti Nama Album"), tr("Album name", "Nama album"), self.lib.title(&Source::Shared(*a, Default::default()))),
+            Ask::Host => (tr("Your Name", "Nama Anda"), tr("Guests see this name", "Tamu melihat nama ini"), self.hub.look().host.clone()),
+            Ask::Emoji(..) => (tr("React", "Beri Reaksi"), tr("Any emoji", "Emoji apa saja"), String::new()),
+            Ask::Say(..) => (tr("Comment", "Komentar"), tr("Say something", "Tulis sesuatu"), String::new()),
             Ask::Word => (tr("Add Keyword", "Tambah Kata Kunci"), tr("Keyword", "Kata kunci"), String::new()),
         };
         self.ui.plat.keyboard(Some(&text));
@@ -316,6 +384,23 @@ impl App {
                 if let Some(i) = first {
                     if t.is_empty() { u.caption.remove(&i); } else { u.caption.insert(i, t); }
                 }
+            }
+            Ask::NewShared if !t.is_empty() => return self.share_act(Sh::New(t, ids)),
+            Ask::RenameShared(a) if !t.is_empty() => {
+                self.hub.change(|s| s.album_mut(a).map(|x| x.name = t));
+            }
+            Ask::Host => self.hub.change(|s| s.host = t),
+            Ask::Emoji(a, m) => {
+                let e: String = t.split_whitespace().collect();
+                if crate::share::is_emoji(&e) {
+                    self.hub.change(|s| s.album_mut(a).map(|x| x.react(m, crate::share::HOST, &e)));
+                } else if !e.is_empty() {
+                    self.say(tr("Only emoji, please", "Hanya emoji"));
+                }
+            }
+            Ask::Say(a, m) => {
+                let now = self.ui.plat.now();
+                self.hub.change(|s| s.album_mut(a).map(|x| x.comment(m, crate::share::HOST, &t, now)));
             }
             Ask::Word if !t.is_empty() => {
                 if let Some(i) = first {
@@ -362,6 +447,7 @@ impl App {
         self.ui.th = th;
     }
     pub fn draw_overlays(&mut self) {
+        self.draw_talk();
         if let Some(mut m) = self.menu.take() {
             self.ui.run(&mut m.x);
             self.draw_menu(&mut m);

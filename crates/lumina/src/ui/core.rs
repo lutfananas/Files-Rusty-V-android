@@ -313,11 +313,19 @@ pub fn uv_crop(a: f32, r: &Rect) -> [f32; 4] {
     }
 }
 
+pub fn canvas(fonts: &[&str], plat: &Arc<dyn Platform>) -> Canvas {
+    let mut cv = Canvas::new(fonts);
+    if plat.paints_emoji() {
+        let p = plat.clone();
+        cv.text.emoji = Some(Box::new(move |t, px| p.emoji(t, px)));
+    }
+    cv
+}
 impl Ui {
     pub fn new(gpu: Renderer, plat: Arc<dyn Platform>, wake: Waker, font_dirs: &[&'static str]) -> Self {
         Ui {
             fonts: font_dirs.to_vec(),
-            cv: Canvas::new(font_dirs),
+            cv: canvas(font_dirs, &plat),
             gpu,
             plat,
             pool: Pool::new(5),

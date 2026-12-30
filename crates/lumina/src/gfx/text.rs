@@ -72,7 +72,44 @@ pub struct Layout {
     pub h: f32,
 }
 
+/// Draws a colour emoji: the picture (colours already multiplied by alpha), and where its left edge
+/// and its top lie as seen from the start of the baseline.
+pub type EmojiPainter = Box<dyn Fn(&str, f32) -> Option<(super::Image, f32, f32)>>;
+
+/// Splits a text into pieces, and tells which are emoji.
+fn pieces(t: &str) -> Vec<(&str, bool)> {
+    let (mut out, mut from, mut was, mut join) = (vec![], 0, false, false);
+    let mut it = t.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        let coloured = it.peek().is_some_and(|n| n.1 == '\u{FE0F}');
+        let is = match c as u32 {
+            0x200D | 0xFE0F | 0xE0020..=0xE007F => was,
+            0x1F000..=0x1FAFF => true,
+            0x231A | 0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD | 0x25FE | 0x2614 | 0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA | 0x26AB | 0x26BD | 0x26BE | 0x26C4 | 0x26C5 | 0x26CE | 0x26D4 | 0x26EA => true,
+            0x26F2 | 0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A | 0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B | 0x2B1C | 0x2B50 | 0x2B55 => true,
+            0xA9 | 0xAE | 0x203C..=0x3299 => coloured || (was && join),
+            _ => false,
+        };
+        join = c == '\u{200D}';
+        if is != was {
+            if i > from {
+                out.push((&t[from..i], was));
+            }
+            (from, was) = (i, is);
+        }
+    }
+    if from < t.len() {
+        out.push((&t[from..], was));
+    }
+    out
+}
+
 pub struct TextEngine {
+    /// Where the system draws emoji itself, because their fonts come in ever new formats.
+    pub emoji: Option<EmojiPainter>,
+    emoji_font: Option<(String, Vec<fontdb::ID>)>,
+    /// What an emoji glyph stands for.
+    emoji_text: HashMap<(fontdb::ID, u16), String>,
     fonts: FontSystem,
     swash: SwashCache,
     layouts: HashMap<LayoutKey, (Rc<Layout>, u64)>,
@@ -117,7 +154,12 @@ impl TextEngine {
             db.load_fonts_dir(d);
         }
         db.set_sans_serif_family("Inter Variable");
+        let emoji = db.faces().find_map(|f| f.families.iter().map(|n| &n.0).find(|n| n.to_lowercase().ends_with("emoji")).cloned());
+        let emoji_font = emoji.map(|n| (n.clone(), db.faces().filter(|f| f.families.iter().any(|x| x.0 == n)).map(|f| f.id).collect()));
         Self {
+            emoji: None,
+            emoji_font,
+            emoji_text: HashMap::new(),
             fonts: FontSystem::new_with_locale_and_db("en-US".into(), db),
             swash: SwashCache::new(),
             layouts: HashMap::new(),
@@ -193,7 +235,14 @@ impl TextEngine {
             .family(Family::Name("Inter Variable"))
             .weight(Weight(weight))
             .letter_spacing(tracking);
-        buf.set_text(text, &attrs, Shaping::Advanced, None);
+        let emoji = self.emoji_font.as_ref().map(|f| (f, pieces(text))).filter(|p| p.1.iter().any(|x| x.1));
+        match &emoji {
+            Some((f, p)) => {
+                let other = attrs.clone().family(Family::Name(&f.0)).weight(Weight::NORMAL);
+                buf.set_rich_text(p.iter().map(|(t, e)| (*t, if *e { other.clone() } else { attrs.clone() })), &attrs, Shaping::Advanced, None);
+            }
+            None => buf.set_text(text, &attrs, Shaping::Advanced, None),
+        }
         buf.shape_until_scroll(&mut self.fonts, false);
         let mut out = Layout { glyphs: vec![], lines: vec![], w: 0.0, h: 0.0 };
         for (n, run) in buf.layout_runs().enumerate() {
@@ -205,6 +254,9 @@ impl TextEngine {
             out.h = run.line_top + run.line_height;
             for g in run.glyphs {
                 let p = g.physical((0.0, run.line_y), 1.0);
+                if emoji.as_ref().is_some_and(|e| e.0.1.contains(&g.font_id)) {
+                    self.emoji_text.entry((g.font_id, g.glyph_id)).or_insert_with(|| run.text.get(g.start..g.end).unwrap_or_default().to_owned());
+                }
                 out.glyphs.push((p.cache_key, p.x as f32, p.y as f32));
             }
         }
@@ -214,6 +266,12 @@ impl TextEngine {
     pub fn glyph(&mut self, key: CacheKey) -> Option<Sprite> {
         if let Some(s) = self.glyphs.get(&key) {
             return *s;
+        }
+        if let (Some(paint), Some(t)) = (&self.emoji, self.emoji_text.get(&(key.font_id, key.glyph_id))) {
+            let made = paint(t, f32::from_bits(key.font_size_bits));
+            let s = made.and_then(|(img, left, top)| self.place(img.w, img.h, img.px, true, left, top));
+            self.glyphs.insert(key, s);
+            return s;
         }
         let img = self.swash.get_image_uncached(&mut self.fonts, key);
         let sprite = img.and_then(|img| {
@@ -240,6 +298,9 @@ impl TextEngine {
                 }
             }
         }
+        self.place(w, h, data, color, left, top)
+    }
+    fn place(&mut self, w: u32, h: u32, data: Vec<u8>, color: bool, left: f32, top: f32) -> Option<Sprite> {
         let (pack, size) = if color { (&mut self.pack_color, COLOR_ATLAS) } else { (&mut self.pack, ATLAS) };
         let Some((x, y)) = pack.alloc(w, h) else {
             self.overflow = true;
@@ -310,5 +371,14 @@ mod tests {
         assert!(t.icon("heart", 60).is_some());
         // The variable font must react to weight.
         assert!(t.layout("Library", 40.0, 700, None, 1).w > t.layout("Library", 40.0, 400, None, 1).w);
+    }
+    #[test]
+    fn emoji_are_told_from_text() {
+        let p = |t| pieces(t).into_iter().map(|p| format!("{}{}", if p.1 { "!" } else { "" }, p.0)).collect::<Vec<_>>().join("|");
+        assert_eq!(p("Hi 😍👍🏽 you"), "Hi |!😍👍🏽| you");
+        assert_eq!(p("❤️ 5 • ★"), "!❤️| 5 • ★");
+        assert_eq!(p("🙋‍♂️a"), "!🙋‍♂️|a");
+        assert_eq!(p(""), "");
+        assert_eq!(p("© 2026 →"), "© 2026 →");
     }
 }

@@ -7,6 +7,7 @@ pub mod ml;
 pub mod movie;
 pub mod music;
 pub mod platform;
+pub mod share;
 pub mod ui;
 pub mod util;
 pub mod work;

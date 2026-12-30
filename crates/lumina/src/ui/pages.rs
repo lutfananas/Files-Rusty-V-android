@@ -59,6 +59,14 @@ impl App {
                 }
             }
             Go::Settings => self.head(tr("Settings", "Pengaturan"), "", 20.0),
+            Go::Shared => {
+                self.head(tr("Shared Albums", "Album Bersama"), "", 70.0);
+                self.ui.round_icon(w - 38.0, cy, 44.0, "plus", 21.0, l, Act::Ask(Ask::NewShared));
+            }
+            Go::Invite(a) => {
+                let t = self.lib.title(&Source::Shared(*a, Default::default()));
+                self.head(&t, tr("Invitation", "Undangan"), 20.0);
+            }
             Go::Customize => self.head(tr("Customize", "Sesuaikan"), tr("Order and show sections", "Atur urutan dan bagian"), 20.0),
             Go::Grid(_) => {}
         }
@@ -85,6 +93,8 @@ impl App {
             Go::Duplicates => self.duplicates_page(y0),
             Go::Settings => self.settings_page(y0),
             Go::Customize => self.customize_page(y0),
+            Go::Shared => self.shared_page(y0),
+            Go::Invite(a) => self.invite_page(*a, y0),
             Go::Grid(_) => y0,
         };
         self.heights.insert(id, end - y0 + self.ui.inset.top + 78.0 + 130.0);
@@ -98,6 +108,21 @@ impl App {
             if r.bottom() > -200.0 && r.y < self.ui.cv.h + 300.0 {
                 self.album_card(c, r);
             }
+        }
+        y0 + v.len().div_ceil(2) as f32 * ch
+    }
+    fn shared_page(&mut self, y0: f32) -> f32 {
+        let v = self.shared_cards();
+        let (w, d) = (self.ui.cv.w, self.ui.th.dim);
+        if v.is_empty() {
+            let t = tr("Share an album with people on your Wi-Fi. They open it in any browser, react, comment, and add photos in full resolution if you let them.", "Bagikan album ke orang di Wi-Fi Anda. Mereka membukanya di peramban apa pun, memberi reaksi, berkomentar, dan menambah foto resolusi penuh bila Anda izinkan.");
+            self.ui.cv.icon("person_2", w / 2.0, y0 + 90.0, 54.0, d.a(0.4));
+            return y0 + 150.0 + self.ui.cv.paragraph(t, rect(44.0, y0 + 140.0, w - 88.0, 160.0), 15.5, 400, d, Align::Center, 7);
+        }
+        let cw = (w - PAD * 2.0 - 14.0) / 2.0;
+        let ch = cw + 54.0;
+        for (i, c) in v.iter().enumerate() {
+            self.album_card(c, rect(PAD + (i % 2) as f32 * (cw + 14.0), y0 + (i / 2) as f32 * ch, cw, cw + 42.0));
         }
         y0 + v.len().div_ceil(2) as f32 * ch
     }
@@ -159,7 +184,7 @@ impl App {
         y
     }
 
-    fn setting(&mut self, y: f32, title: &str, sub: &str, on: bool, act: Act) -> f32 {
+    pub fn setting(&mut self, y: f32, title: &str, sub: &str, on: bool, act: Act) -> f32 {
         let (w, l, d, card) = (self.ui.cv.w, self.ui.th.label, self.ui.th.dim, self.ui.th.card);
         let r = rect(16.0, y, w - 32.0, 0.0);
         let sh = if sub.is_empty() { 0.0 } else { 18.0 * (self.ui.cv.measure(sub, 13.0, 400) / (r.w - 120.0)).ceil() };

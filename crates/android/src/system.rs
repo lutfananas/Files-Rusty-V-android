@@ -11,7 +11,7 @@ use lumina::ui::Insets;
 use lumina::util::tr;
 use std::ffi::c_void;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -415,12 +415,15 @@ impl System {
             Ok(out)
         })
     }
-    fn insert(&self, data: &[u8], name: &str, mime: &str, taken: i64) -> Result<u64> {
+    fn insert(&self, mut data: &[u8], name: &str, mime: &str, taken: i64) -> Result<u64> {
+        self.insert_from(&mut data, name, mime, taken)
+    }
+    fn insert_from(&self, data: &mut dyn std::io::Read, name: &str, mime: &str, taken: i64) -> Result<u64> {
         self.jvm.with(|env, act| {
-            let u = insert_row(env, act, false, name, mime, taken)?;
+            let u = insert_row(env, act, mime.starts_with("video/"), name, mime, taken)?;
             let done = (|| -> Result<u64> {
                 let mut f = open_fd(env, act, &u, "w")?;
-                f.write_all(data)?;
+                std::io::copy(data, &mut f)?;
                 f.sync_all()?;
                 drop(f);
                 publish(env, act, &u)
@@ -624,8 +627,87 @@ impl Platform for System {
     fn save_jpeg(&self, data: &[u8], name: &str, taken: i64) -> Result<u64> {
         self.insert(data, name, "image/jpeg", taken)
     }
+    fn add_file(&self, file: &std::path::Path, name: &str, mime: &str) -> Result<u64> {
+        let mut from = File::open(file)?;
+        self.insert_from(&mut from, name, mime, 0)
+    }
+    fn file(&self, m: &Media) -> Result<File> {
+        self.jvm.with(|env, act| {
+            let u = uri(env, m)?;
+            open_fd(env, act, &u, "r")
+        })
+    }
+    fn address(&self) -> Option<std::net::Ipv4Addr> {
+        let mut found: Vec<(u8, std::net::Ipv4Addr)> = vec![];
+        // SAFETY: the list is read only between getifaddrs and freeifaddrs.
+        unsafe {
+            let mut list = std::ptr::null_mut();
+            if libc::getifaddrs(&mut list) != 0 {
+                return None;
+            }
+            let mut i = list;
+            while let Some(a) = i.as_ref() {
+                if !a.ifa_addr.is_null() && (*a.ifa_addr).sa_family == libc::AF_INET as libc::sa_family_t && a.ifa_flags & libc::IFF_UP as libc::c_uint != 0 {
+                    let ip = std::net::Ipv4Addr::from(u32::from_be((*a.ifa_addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr));
+                    let name = std::ffi::CStr::from_ptr(a.ifa_name).to_bytes();
+                    // Wi-Fi, the phone's own hotspot, then cables. Mobile data and VPNs lead nowhere.
+                    let rank = [&b"wlan"[..], b"ap", b"swlan", b"softap", b"eth", b"rndis", b"usb"].iter().position(|p| name.starts_with(p));
+                    if let Some(r) = rank.filter(|_| ip.is_private()) {
+                        found.push((r as u8, ip));
+                    }
+                }
+                i = a.ifa_next;
+            }
+            libc::freeifaddrs(list);
+        }
+        found.into_iter().min().map(|f| f.1)
+    }
+    fn reachable(&self, ask: bool) -> bool {
+        const LOCAL: &str = "android.permission.ACCESS_LOCAL_NETWORK";
+        // Android 17 wants to be asked before anyone on the local network may connect.
+        if self.sdk < 37 || self.jvm.with(|env, act| granted(env, act, LOCAL)).unwrap_or(false) {
+            return true;
+        }
+        if ask {
+            self.on_main("permissions", move |env, act| {
+                let a = strings(env, &[LOCAL])?;
+                call(env, act, "requestPermissions", "([Ljava/lang/String;I)V", &[(&a).into(), JValue::Int(3)])?;
+                Ok(())
+            });
+        }
+        false
+    }
     fn save_png(&self, data: &[u8], name: &str) -> Result<u64> {
         self.insert(data, name, "image/png", 0)
+    }
+    fn paints_emoji(&self) -> bool {
+        true
+    }
+    fn emoji(&self, text: &str, px: f32) -> Option<(Image, f32, f32)> {
+        let r = self.jvm.with(|env, _| {
+            let paint = new(env, "android/graphics/Paint", "(I)V", &[JValue::Int(3)])?;
+            call(env, &paint, "setTextSize", "(F)V", &[JValue::Float(px)])?;
+            let t = str(env, text)?;
+            let w = call(env, &paint, "measureText", "(Ljava/lang/String;)F", &[(&t).into()])?.f()?;
+            ensure!(w > 0.0 && w < 4096.0, "nothing to draw");
+            let base = (px * 1.1).ceil();
+            let n = str(env, "ARGB_8888")?;
+            let c = sobj(env, "android/graphics/Bitmap$Config", "valueOf", "(Ljava/lang/String;)Landroid/graphics/Bitmap$Config;", &[(&n).into()])?;
+            let b = sobj(env, "android/graphics/Bitmap", "createBitmap", "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;", &[JValue::Int(w.ceil() as i32 + 4), JValue::Int((px * 1.45).ceil() as i32), (&c).into()])?;
+            let cv = new(env, "android/graphics/Canvas", "(Landroid/graphics/Bitmap;)V", &[(&b).into()])?;
+            call(env, &cv, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V", &[(&t).into(), JValue::Float(2.0), JValue::Float(base), (&paint).into()])?;
+            Ok((pixels(env, &b).context("no picture")?, -2.0, base))
+        });
+        r.map_err(|e| log::warn!("emoji: {e:#}")).ok()
+    }
+    fn send_text(&self, text: &str) {
+        self.jvm.quiet("share", |env, act| {
+            let i = intent(env, "android.intent.action.SEND")?;
+            let (t, k, v) = (str(env, "text/plain")?, str(env, "android.intent.extra.TEXT")?, str(env, text)?);
+            call(env, &i, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[(&t).into()])?;
+            call(env, &i, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&k).into(), (&v).into()])?;
+            start(env, act, &i, Some(tr("Send Link", "Kirim Tautan")))
+        });
     }
     fn share(&self, items: &[Media]) {
         if items.is_empty() {

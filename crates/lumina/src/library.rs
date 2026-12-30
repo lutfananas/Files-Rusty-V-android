@@ -119,6 +119,13 @@ pub enum Source {
     Moment(Moment),
     Imports,
     Search(String),
+    Shared(u32, Part),
+}
+/// Which photos of a shared album: of one kind, of one person.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Part {
+    pub video: Option<bool>,
+    pub from: Option<u32>,
 }
 impl Source {
     /// Behind the device lock.
@@ -161,6 +168,8 @@ pub struct Library {
     pub offset: i64,
     pub now: i64,
     superseded: HashSet<u64>, // originals that have an edited version
+    /// Shared albums: id, name, photos and who added them.
+    pub shared: Vec<(u32, String, Vec<(u64, u32)>)>,
 }
 
 impl Library {
@@ -285,6 +294,10 @@ impl Library {
                 let a = self.user.albums.iter().find(|a| a.id == *id);
                 a.into_iter().flat_map(|a| &a.items).filter_map(|i| self.get(*i)).filter(|m| self.visible(m)).filter(pass).collect()
             }
+            Source::Shared(id, p) => {
+                let a = self.shared.iter().find(|a| a.0 == *id);
+                return a.into_iter().flat_map(|a| &a.2).filter(|x| p.from.is_none_or(|f| x.1 == f)).filter_map(|x| self.get(x.0)).filter(|m| p.video.is_none_or(|v| m.video == v)).map(|m| m.id).collect();
+            }
             Source::Moment(m) => m.ids.iter().filter_map(|i| self.get(*i)).filter(|m| self.visible(m)).filter(pass).collect(),
             Source::Recent => {
                 let mut v: Vec<&Media> = self.all.iter().filter(|m| self.visible(m)).filter(pass).collect();
@@ -325,6 +338,7 @@ impl Library {
             Source::Day(d) => util::friendly(d * DAY - self.offset, self.now, self.offset),
             Source::Month(y, m) => format!("{} {}", util::month(*m), y),
             Source::Moment(m) => m.title.clone(),
+            Source::Shared(id, _) => self.shared.iter().find(|a| a.0 == *id).map_or(String::new(), |a| a.1.clone()),
             Source::Imports => tr("Imports", "Impor").into(),
             Source::Search(q) => q.clone(),
         }

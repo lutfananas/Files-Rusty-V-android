@@ -811,6 +811,7 @@ impl Viewer {
         }
         if info < 0.6 {
             a.ui.cv.fade(1.0 - info * 1.6);
+            a.talk_pill(m.id, bottom - 26.0 - if m.video { 120.0 } else { 112.0 });
             if m.video && self.video.is_some() {
                 self.draw_timeline(a, bottom - 26.0 - 62.0);
             } else if self.ids.len() > 1 {

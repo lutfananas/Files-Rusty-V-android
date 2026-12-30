@@ -9,6 +9,7 @@ pub use jobs::render;
 pub use show::{Choice, Music, film_items};
 mod overlay;
 mod pages;
+mod shared;
 mod show;
 mod viewer;
 
@@ -16,8 +17,9 @@ pub use self::core::*;
 use crate::edit::Recipe;
 use crate::gfx::*;
 use crate::movie::Progress;
-use crate::library::{self, Filter, Library, Moment, Source};
+use crate::library::{self, Filter, Library, Moment, Part, Source};
 use crate::platform::{Access, Haptic, Platform};
+use crate::share::{Hub, Level};
 use crate::util::{self, tr};
 use crate::work::{Inbox, Waker};
 use editor::Editor;
@@ -81,6 +83,11 @@ pub enum Act {
     MergeDup(usize),
     MergeAll,
     Dismiss,
+    Sh(Sh),
+    /// Which photos of the shared album on screen.
+    Part(Part),
+    /// Hands text to another app.
+    SendText(String),
     /// Gives up on the video being written.
     StopFilm,
 }
@@ -94,6 +101,29 @@ pub enum Go {
     Duplicates,
     Settings,
     Customize,
+    Shared,
+    /// Who may see a shared album, and how they get there.
+    Invite(u32),
+}
+/// Shared albums.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Sh {
+    New(String, Vec<u64>),
+    Add(u32),
+    Out(u32),
+    On(u32, bool),
+    Expire(u32, bool),
+    Places(u32, bool),
+    /// What new guests may do, or one of them.
+    Level(u32, Option<u32>, Level),
+    Kick(u32, u32),
+    NewLink(u32),
+    Drop(u32),
+    Net,
+    Talk,
+    Hush,
+    React(String),
+    Unsay(u32),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum M {
@@ -114,6 +144,11 @@ pub enum M {
     ShowStyle,
     Music,
     Songs,
+    AddShared,
+    Level(u32, Option<u32>),
+    Relink(u32),
+    DropShared(u32),
+    By(u32, Part),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
@@ -145,6 +180,11 @@ pub enum Ask {
     NamePerson(u32),
     Caption,
     Word,
+    NewShared,
+    RenameShared(u32),
+    Host,
+    Emoji(u32, u64),
+    Say(u32, u64),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ed {
@@ -320,6 +360,11 @@ pub struct App {
     find: Spring, // search field open
     kb: Spring,
     heights: HashMap<u32, f32>,
+    hub: Arc<Hub>,
+    hub_ver: u64,
+    hub_at: f64,
+    talk: Option<shared::Talk>,
+    code: shared::Code,
     songs: Vec<crate::platform::Song>,
     want_songs: bool,
     asked_songs: bool,
@@ -340,6 +385,7 @@ impl App {
         let access = plat.access();
         let indexer = jobs::Indexer::new(&lib);
         let columns = lib.user.columns;
+        let hub = Hub::new(plat.clone(), wake.clone());
         let mut a = App {
             ui: Ui::new(gpu, plat, wake, font_dirs),
             lib,
@@ -385,6 +431,11 @@ impl App {
             find: Spring::new(0.0, 0.40, 0.86),
             kb: Spring::new(0.0, 0.32, 1.0),
             heights: HashMap::new(),
+            hub,
+            hub_ver: 0,
+            hub_at: -100.0,
+            talk: None,
+            code: None,
             songs: vec![],
             want_songs: false,
             asked_songs: false,
@@ -414,6 +465,7 @@ impl App {
             self.access = a;
         }
         self.reload();
+        self.hub.sync();
         if self.want_songs {
             self.find_songs();
         }
@@ -752,6 +804,8 @@ impl App {
             self.act(Act::PromptCancel);
         } else if self.menu.as_ref().is_some_and(|m| m.x.to > 0.0) {
             self.act(Act::CloseMenu);
+        } else if self.talk.as_ref().is_some_and(|t| t.x.to > 0.0) {
+            self.act(Act::Sh(Sh::Hush));
         } else if self.show.is_some() {
             self.act(Act::Show(ShowAct::Close));
         } else if self.editor.is_some() {
@@ -950,6 +1004,16 @@ impl App {
                 }
             }
             Act::Show(s) => self.show_act(s),
+            Act::Sh(s) => self.share_act(s),
+            Act::Part(p) => {
+                if let Some(Nav { page: Page::Grid(g), .. }) = self.stacks[self.tab].iter_mut().rev().find(|n| n.x.to == 1.0) {
+                    if let Source::Shared(_, x) = &mut g.src {
+                        *x = p;
+                    }
+                }
+                self.ver += 1;
+            }
+            Act::SendText(t) => self.ui.plat.send_text(&t),
             Act::Query(q) => {
                 self.query = q.clone();
                 self.ui.plat.keyboard(None);

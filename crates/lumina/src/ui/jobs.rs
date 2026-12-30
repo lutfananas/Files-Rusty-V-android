@@ -135,6 +135,7 @@ impl App {
                             let old: Vec<Media> = self.lib.user.edits.iter().filter(|(k, x)| x.original == from && **k != id).filter_map(|(k, _)| self.lib.by_id.get(k).map(|&i| self.lib.all[i].clone())).collect();
                             let src = old.last().map_or(from, |m| m.id);
                             self.lib.hand_over(src, id);
+                            self.swap_shared(src, id);
                             self.lib.user.edits.insert(id, e);
                             if let Some(v) = &mut self.viewer {
                                 v.replace(src, id);
@@ -232,6 +233,7 @@ impl App {
             self.indexer.last_bump = now;
             self.ver += 1;
         }
+        self.sync_shared();
         self.index_more();
         if self.dirty_user.is_some_and(|t| now - t > 0.8) {
             self.save_user();
@@ -259,6 +261,7 @@ impl App {
             }
         }
         self.loaded = true;
+        self.refresh_shared();
         if std::mem::take(&mut self.reload_again) {
             self.reload();
         }

@@ -126,8 +126,27 @@ pub trait Platform: Send + Sync {
     fn head(&self, m: &Media, bytes: usize) -> Option<Vec<u8>>;
     /// Adds a JPEG next to the original and returns the new item's id.
     fn save_jpeg(&self, data: &[u8], name: &str, taken: i64) -> anyhow::Result<u64>;
+    /// Puts a finished file into the library and returns its id.
+    fn add_file(&self, file: &std::path::Path, name: &str, mime: &str) -> anyhow::Result<u64>;
+    /// The original file, for reading.
+    fn file(&self, m: &Media) -> anyhow::Result<std::fs::File>;
+    /// This phone's address on the local network.
+    fn address(&self) -> Option<std::net::Ipv4Addr>;
+    /// Whether others on the local network may reach this app; asks the owner if `ask`.
+    fn reachable(&self, _ask: bool) -> bool {
+        true
+    }
     fn save_png(&self, data: &[u8], name: &str) -> anyhow::Result<u64>;
     fn share(&self, items: &[Media]);
+    /// Draws an emoji `px` high where the app cannot read the emoji font itself. See `EmojiPainter`.
+    fn emoji(&self, _text: &str, _px: f32) -> Option<(Image, f32, f32)> {
+        None
+    }
+    /// Whether `emoji` works here.
+    fn paints_emoji(&self) -> bool {
+        false
+    }
+    fn send_text(&self, text: &str);
     fn trash(&self, items: &[Media], on: bool);
     fn delete(&self, items: &[Media]);
     fn set_wallpaper(&self, m: &Media);
@@ -145,11 +164,11 @@ pub trait Platform: Send + Sync {
     fn still(&self, m: &Media, ms: u32, max: u32, exact: bool) -> Option<Image>;
     /// All pictures from `ms` on, at most `max` pixels on the long side.
     fn frames(&self, m: &Media, ms: u32, max: u32) -> anyhow::Result<Box<dyn Frames>>;
-    /// `None`: there is no sound in it.
     /// Where a video was taken, if the file knows.
     fn video_place(&self, _: &Media) -> Option<(f32, f32)> {
         None
     }
+    /// `None`: there is no sound in it.
     fn sound(&self, t: &Track, ms: u32) -> anyhow::Result<Option<Box<dyn Sound>>>;
     fn movie(&self, spec: &MovieSpec) -> anyhow::Result<Box<dyn Movie>>;
     fn tune(&self, t: &Track) -> Option<Box<dyn Tune>>;

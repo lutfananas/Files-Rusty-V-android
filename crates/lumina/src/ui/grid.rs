@@ -316,6 +316,7 @@ impl App {
             Source::Hidden => ("eye_slash", tr("No hidden photos", "Tidak ada foto tersembunyi").to_owned(), ""),
             Source::Favorites => ("heart", tr("No favorites yet", "Belum ada favorit").to_owned(), tr("Tap the heart on a photo you love.", "Ketuk hati pada foto yang Anda suka.")),
             Source::Album(_) => ("rectangle_stack", tr("Empty album", "Album kosong").to_owned(), tr("Select photos, then add them to this album.", "Pilih foto, lalu tambahkan ke album ini.")),
+            Source::Shared(..) => ("person_2", tr("Empty album", "Album kosong").to_owned(), tr("Select photos, then add them to this shared album.", "Pilih foto, lalu tambahkan ke album bersama ini.")),
             Source::Search(_) => ("search", tr("No results", "Tidak ada hasil").to_owned(), tr("Try a place, a month, a thing or a name.", "Coba tempat, bulan, benda, atau nama.")),
             _ => ("photo_on_rectangle", tr("No photos", "Tidak ada foto").to_owned(), ""),
         };

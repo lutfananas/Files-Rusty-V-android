@@ -109,15 +109,47 @@ pub struct Reel {
     turn: i32,
     most: usize,
     rate: f32,
+    first: Option<(i64, Frame)>,
     ended: bool,
+}
+/// The phone's decoder, or with `plain` the one that comes with Android: slower, but it works
+/// where a phone's own one refuses.
+pub fn decoder(mime: &str, plain: bool) -> Result<MediaCodec> {
+    let c = if plain {
+        MediaCodec::from_codec_name(match mime {
+            "video/avc" => "c2.android.avc.decoder",
+            "video/hevc" => "c2.android.hevc.decoder",
+            "video/x-vnd.on2.vp9" => "c2.android.vp9.decoder",
+            "video/x-vnd.on2.vp8" => "c2.android.vp8.decoder",
+            "video/av01" => "c2.android.av1-dav1d.decoder",
+            "video/mp4v-es" => "c2.android.mpeg4.decoder",
+            "video/3gpp" => "c2.android.h263.decoder",
+            _ => "none",
+        })
+    } else {
+        MediaCodec::from_decoder_type(mime)
+    };
+    c.with_context(|| format!("this phone cannot decode {mime}"))
 }
 // SAFETY: codec and reader are thread-safe objects of the media framework.
 unsafe impl Send for Reel {}
 pub fn frames(file: File, ms: u32, most: u32) -> Result<Reel> {
+    // Whether a decoder works is only certain once it has given a picture.
+    let begin = |f: File, plain: bool| -> Result<Reel> {
+        let mut r = open_reel(f, ms, most, plain)?;
+        r.first = r.pull()?;
+        Ok(r)
+    };
+    begin(file.try_clone()?, false).or_else(|e| {
+        log::warn!("the phone's decoder: {e:#}");
+        begin(file, true)
+    })
+}
+fn open_reel(file: File, ms: u32, most: u32, plain: bool) -> Result<Reel> {
     let mut ex = Extractor::open(file, "video/")?.context("no pictures in this file")?;
     let (w, h) = (ex.format.i32("width").unwrap_or(16), ex.format.i32("height").unwrap_or(16));
     let reader = ImageReader::new(w.max(16), h.max(16), ImageFormat::YUV_420_888, 3)?;
-    let codec = MediaCodec::from_decoder_type(&ex.mime).with_context(|| format!("this phone cannot decode {}", ex.mime))?;
+    let codec = decoder(&ex.mime, plain)?;
     // Bright HDR footage is brought into the ordinary range where the decoder can.
     ex.format.set_i32("color-transfer-request", 3);
     codec.configure(&ex.format, Some(&reader.window()?), MediaCodecDirection::Decoder)?;
@@ -125,13 +157,21 @@ pub fn frames(file: File, ms: u32, most: u32) -> Result<Reel> {
     let from = ms as i64 * 1000;
     ex.seek(from);
     let rate = ex.format.i32("frame-rate").map(|v| v as f32).or(ex.format.f32("frame-rate")).filter(|v| *v > 1.0).unwrap_or(30.0);
-    Ok(Reel { codec, reader, from, turn: ex.format.i32("rotation-degrees").unwrap_or(0), most: most as usize, rate, ex, ended: false })
+    Ok(Reel { codec, reader, from, turn: ex.format.i32("rotation-degrees").unwrap_or(0), most: most as usize, rate, ex, first: None, ended: false })
 }
 impl Frames for Reel {
     fn rate(&self) -> f32 {
         self.rate
     }
     fn next(&mut self) -> Result<Option<(i64, Frame)>> {
+        match self.first.take() {
+            Some(f) => Ok(Some(f)),
+            None => self.pull(),
+        }
+    }
+}
+impl Reel {
+    fn pull(&mut self) -> Result<Option<(i64, Frame)>> {
         let mut since = Instant::now();
         while !self.ended {
             self.ex.feed(&self.codec)?;
@@ -152,8 +192,6 @@ impl Frames for Reel {
         }
         Ok(None)
     }
-}
-impl Reel {
     fn take(&self) -> Result<Frame> {
         let t = Instant::now();
         loop {

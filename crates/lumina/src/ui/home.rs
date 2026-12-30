@@ -11,10 +11,11 @@ pub struct Month {
     /// Day number, cover, count: the best days first.
     pub days: Vec<(i64, u64, usize)>,
 }
-pub const SECTIONS: [(&str, &str, &str); 8] = [
+pub const SECTIONS: [(&str, &str, &str); 9] = [
     ("memories", "Memories", "Kenangan"),
     ("pinned", "Pinned", "Disematkan"),
     ("albums", "Albums", "Album"),
+    ("shared", "Shared Albums", "Album Bersama"),
     ("people", "People & Pets", "Orang & Hewan"),
     ("trips", "Trips", "Perjalanan"),
     ("days", "Recent Days", "Hari Terbaru"),
@@ -487,6 +488,7 @@ impl App {
                 "memories" => self.sec_memories(id, title, y),
                 "pinned" => self.sec_pinned(id, title, y),
                 "albums" => self.sec_albums(id, title, y),
+                "shared" => self.sec_shared(id, title, y),
                 "people" => self.sec_people(id, title, y),
                 "trips" => self.sec_trips(id, title, y),
                 "days" => self.sec_days(id, title, y),
@@ -557,6 +559,24 @@ impl App {
         let v = self.album_cards();
         self.shelf(13, y + 42.0, v.len(), 164.0, 206.0, 12.0, |a, i, r| a.album_card(&v[i], r));
         58.0 + 206.0 + 14.0
+    }
+    fn sec_shared(&mut self, id: &'static str, title: &str, y: f32) -> f32 {
+        if !self.section_title(id, title, y, Some(Go::Shared)) {
+            return 58.0;
+        }
+        let v = self.shared_cards();
+        if v.is_empty() {
+            return 58.0 + self.row_card(y + 42.0, "person_2", tr("New Shared Album…", "Album Bersama Baru…"), "", Act::Ask(Ask::NewShared)) + 14.0;
+        }
+        self.shelf(18, y + 42.0, v.len(), 164.0, 206.0, 12.0, |a, i, r| a.album_card(&v[i], r));
+        58.0 + 206.0 + 14.0
+    }
+    pub fn shared_cards(&self) -> Vec<(Source, Option<u64>, usize)> {
+        self.lib.shared.iter().map(|a| {
+            let s = Source::Shared(a.0, Default::default());
+            let ids = self.lib.list(&s, &Filter::default());
+            (s, ids.last().copied(), ids.len())
+        }).collect()
     }
     /// User albums first, then device folders: (source, cover, count).
     pub fn album_cards(&self) -> Vec<(Source, Option<u64>, usize)> {

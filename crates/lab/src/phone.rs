@@ -73,12 +73,25 @@ impl Platform for Lab {
         println!("saved {} {}x{} {} bytes", p.display(), i.w, i.h, data.len());
         Ok(id)
     }
+    fn add_file(&self, f: &Path, name: &str, mime: &str) -> Result<u64> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let p = self.dir.join(format!("{id}_{name}"));
+        std::fs::copy(f, &p)?;
+        let video = mime.starts_with("video/");
+        let (w, h, dur) = if video { film::probe(&p).map(|i| (i.w, i.h, i.ms))? } else { image::image_dimensions(&p).map(|d| (d.0, d.1, 0))? };
+        self.all.lock().unwrap().push(Media { id, video, taken: NOW, added: NOW, w, h, dur, size: std::fs::metadata(&p)?.len(), name: name.into(), folder: "Lumina".into(), path: format!("DCIM/Lumina/|{}", p.display()), mime: mime.into(), ..Default::default() });
+        println!("added {name} {mime}");
+        Ok(id)
+    }
+    fn file(&self, m: &Media) -> Result<std::fs::File> { Ok(std::fs::File::open(file(m))?) }
+    fn address(&self) -> Option<std::net::Ipv4Addr> { Some(std::net::Ipv4Addr::LOCALHOST) }
     fn save_png(&self, data: &[u8], name: &str) -> Result<u64> {
         std::fs::write(self.dir.join(name), data)?;
         println!("saved {name}");
         Ok(0)
     }
     fn share(&self, items: &[Media]) { println!("share {}", items.len()) }
+    fn send_text(&self, t: &str) { println!("text {t}") }
     fn trash(&self, items: &[Media], on: bool) {
         let (mut a, mut b) = (self.all.lock().unwrap(), self.trash.lock().unwrap());
         let (from, to) = if on { (&mut *a, &mut *b) } else { (&mut *b, &mut *a) };
@@ -210,7 +223,7 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
     let lab = Arc::new(Lab { all: Arc::new(Mutex::new(all)), trash: Mutex::default(), dir: data, text: Mutex::default(), next: Arc::new(AtomicU64::new(100_000)), dark: AtomicBool::new(false) });
     let wake = Arc::new(AtomicBool::new(false));
     let w2 = wake.clone();
-    let mut app = App::new(gpu, lab.clone(), Arc::new(move || w2.store(true, Ordering::Relaxed)), &[]);
+    let mut app = App::new(gpu, lab.clone(), Arc::new(move || w2.store(true, Ordering::Relaxed)), &["/usr/share/fonts/truetype/noto"]);
     let (mut w, mut h, mut k) = (804u32, 1748u32, 2.0f32);
     let mut t = 1.0f64;
     let cost = std::cell::RefCell::new(Vec::<f64>::new());
@@ -225,7 +238,9 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
         if full.get() { cost.borrow_mut().push(s.elapsed().as_secs_f64() * 1000.0); }
         more
     };
+    let begin = std::time::Instant::now();
     for line in std::fs::read_to_string(script)?.lines() {
+        eprintln!("{:6.1} {line}", begin.elapsed().as_secs_f32());
         let a: Vec<&str> = line.split_whitespace().collect();
         let f = |i: usize| a.get(i).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         match a.first().copied().unwrap_or("#") {
@@ -301,6 +316,16 @@ pub fn run(gpu: Renderer, photos: &str, script: &str) -> Result<()> {
             }
             "open" => app.act(lumina::ui::Act::Open(f(1) as u64)),
             // show TITLE ID…: a slideshow of these
+            "openshared" => app.act(lumina::ui::Act::Go(Box::new(lumina::ui::Go::Grid(lumina::library::Source::Shared(1, Default::default()))))),
+            // real SECONDS: lets time pass with few frames, for what happens outside the app.
+            "real" => for _ in 0..(f(1) * 10.0) as usize { step(&mut app, &mut t, w, h, k); std::thread::sleep(std::time::Duration::from_millis(100)); },
+            // share TITLE ID…: a new shared album and its invitation.
+            "share" => {
+                let ids = a[2..].iter().filter_map(|v| v.parse().ok()).collect();
+                app.act(lumina::ui::Act::Sh(lumina::ui::Sh::New(a[1].replace('_', " "), ids)));
+                step(&mut app, &mut t, w, h, k);
+                println!("link {:?}", app.invitation());
+            }
             "show" => {
                 let ids: Vec<u64> = a[2..].iter().filter_map(|v| v.parse().ok()).collect();
                 app.act(lumina::ui::Act::Show(lumina::ui::ShowAct::Start(Box::new(lumina::library::Moment { title: a[1].replace('_', " "), sub: "2026".into(), cover: ids[0], ids }))))
