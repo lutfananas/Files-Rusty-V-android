@@ -2,6 +2,7 @@
 use anyhow::Result;
 use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const RATE: u32 = 44_100;
 /// The name of each piece, in English and Indonesian.
@@ -205,7 +206,8 @@ impl Mix {
     /// Reverb, a gentle ceiling and a level that suits all pieces.
     fn finish(mut self, room: f32) -> Vec<i16> {
         let n = self.l.len();
-        for (side, shift) in [(0, 0usize), (1, 23)] {
+        let wet = &self.wet;
+        let echo = |shift: usize| {
             let combs = [1557, 1617, 1491, 1422, 1277, 1356, 1188, 1116].map(|d: usize| d + shift);
             let mut sum = vec![0f32; n];
             for d in combs {
@@ -217,7 +219,7 @@ impl Mix {
                         let k = (lap * n + i) % d;
                         let y = buf[k];
                         low = y * 0.72 + low * 0.28;
-                        buf[k] = self.wet[i] * 0.03 + low * (0.80 + 0.13 * room);
+                        buf[k] = wet[i] * 0.03 + low * (0.80 + 0.13 * room);
                         if lap == 1 {
                             sum[i] += y;
                         }
@@ -237,9 +239,16 @@ impl Mix {
                     }
                 }
             }
-            let ch = if side == 0 { &mut self.l } else { &mut self.r };
-            ch.iter_mut().zip(&sum).for_each(|(a, b)| *a += b);
-        }
+            sum
+        };
+        // Both ears at once.
+        let (l, r) = std::thread::scope(|s| {
+            let l = s.spawn(|| echo(0));
+            let r = echo(23);
+            (l.join().unwrap(), r)
+        });
+        self.l.iter_mut().zip(&l).for_each(|(a, b)| *a += b);
+        self.r.iter_mut().zip(&r).for_each(|(a, b)| *a += b);
         let rms = (self.l.iter().chain(&self.r).map(|v| v * v).sum::<f32>() / (2 * n) as f32).sqrt().max(1e-6);
         let g = 0.125 / rms;
         self.l.iter().zip(&self.r).flat_map(|(a, b)| [a, b].map(|v| ((v * g).tanh() * 31_000.0) as i16)).collect()
@@ -464,6 +473,9 @@ fn compose(mood: usize) -> Vec<i16> {
 
 /// The piece as a WAV file, made on first use.
 pub fn file(dir: &Path, mood: usize) -> Result<PathBuf> {
+    // Saving a slideshow while its music is still being made waits for that music.
+    static MAKING: [Mutex<()>; MOODS.len()] = [const { Mutex::new(()) }; MOODS.len()];
+    let _one = MAKING[mood].lock().unwrap_or_else(|e| e.into_inner());
     let p = dir.join(format!("music_{mood}_v{VERSION}.wav"));
     if !p.exists() {
         let pcm = compose(mood);
@@ -489,6 +501,17 @@ pub fn file(dir: &Path, mood: usize) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_piece_wanted_twice_is_made_once() {
+        let dir = std::env::temp_dir().join(format!("lumina-music-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let made = std::thread::scope(|s| {
+            let v: Vec<_> = (0..3).map(|_| s.spawn(|| std::fs::metadata(file(&dir, 0).unwrap()).unwrap().modified().unwrap())).collect();
+            v.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert!(made.iter().all(|t| *t == made[0]));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
     #[test]
     fn every_piece_is_clean_and_loops() {
         std::thread::scope(|s| {
