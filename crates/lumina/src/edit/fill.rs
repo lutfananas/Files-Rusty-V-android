@@ -1,5 +1,7 @@
-//! Content-aware fill: multi-scale PatchMatch. Powers Clean Up and Extend, fully on device.
+//! Fills holes in photos, fully on device. A network paints what belongs there; multi-scale
+//! PatchMatch adds the fine texture of the photo, and fills alone should the network be missing.
 use crate::gfx::Image;
+use crate::ml::paint;
 
 const R: i32 = 3; // patch radius
 
@@ -175,7 +177,7 @@ struct Field {
     off: Vec<(i32, i32)>,
 }
 
-fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rng, em: usize) -> Option<Field> {
+fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rng, em: usize, vote: bool) -> Option<Field> {
     let (w, h) = (p.w, p.h);
     let idx = |x: i32, y: i32| (y * w + x) as usize;
     // Valid sources: whole patch outside the hole. Counted with an integral image.
@@ -274,6 +276,9 @@ fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rn
                 cost[k] = best.1;
             }
         }
+        if !vote {
+            continue;
+        }
         // Vote. Good matches count far more, which keeps texture crisp.
         let mut sorted = cost.clone();
         let q = sorted.len() * 3 / 4;
@@ -307,24 +312,120 @@ fn solve(p: &mut Plane, hole: &[bool], prev: Option<(&Field, i32)>, rng: &mut Rn
     Some(f)
 }
 
+fn bounds(mask: &[u8], w: i32) -> Option<[i32; 4]> {
+    let mut b = [i32::MAX, i32::MAX, -1, -1];
+    for (i, _) in mask.iter().enumerate().filter(|m| *m.1 > 8) {
+        let (x, y) = (i as i32 % w, i as i32 / w);
+        b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+    }
+    (b[2] >= 0).then_some(b)
+}
+
 /// Replaces the pixels where `mask` (same size, 0..=255) is set.
 pub fn fill(img: &mut Image, mask: &[u8]) {
-    fill_from(img, mask, false)
+    if !generate(img, mask) {
+        fill_from(img, mask, false)
+    }
 }
-/// With `keep`, what is already in the hole serves as the first guess.
-fn fill_from(img: &mut Image, mask: &[u8], keep: bool) {
+
+/// The network paints the hole; the photo's own fine texture goes on top.
+fn generate(img: &mut Image, mask: &[u8]) -> bool {
     let (w, h) = (img.w as i32, img.h as i32);
-    let (mut x0, mut y0, mut x1, mut y1) = (w, h, -1, -1);
-    for y in 0..h {
-        for x in 0..w {
+    let Some(b) = bounds(mask, w) else { return true };
+    // Nothing left to go by.
+    if mask.iter().all(|m| *m > 8) {
+        return false;
+    }
+    let win = match paint::paint(img, mask, b) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("generative fill: {e:#}");
+            return false;
+        }
+    };
+    let n = paint::N as i32;
+    let mut low = Plane { w: n, h: n, px: win.px };
+    let k = win.k;
+    // Window pixels that touch the hole, and those outside the photo.
+    let mut hole = vec![false; (n * n) as usize];
+    let to = |v: i32, o: f32| (((v as f32 + 0.5 - o) / k) as i32).clamp(0, n - 1);
+    for y in b[1]..=b[3] {
+        for x in b[0]..=b[2] {
             if mask[(y * w + x) as usize] > 8 {
-                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                hole[(to(y, win.y) * n + to(x, win.x)) as usize] = true;
             }
         }
     }
-    if x1 < 0 {
-        return;
+    let inside = |x: i32, y: i32| {
+        let (u, v) = (win.x + (x as f32 + 0.5) * k, win.y + (y as f32 + 0.5) * k);
+        u >= 0.0 && v >= 0.0 && u < w as f32 && v < h as f32
+    };
+    blend_rim(&mut low, &hole);
+    // Below the window's resolution there is texture to add: find where each spot looks alike.
+    let mut field = None;
+    if k > 1.05 {
+        let blocked: Vec<bool> = hole.iter().enumerate().map(|(i, m)| *m || !inside(i as i32 % n, i as i32 / n)).collect();
+        let mut levels = vec![(low.clone(), blocked)];
+        while levels.last().unwrap().0.w > 64 {
+            let (p, h) = levels.last().unwrap();
+            levels.push(halve(p, h, true));
+        }
+        let mut rng = Rng(0x9E3779B9);
+        while let Some((mut p, h)) = levels.pop() {
+            let f = solve(&mut p, &h, field.as_ref().map(|f: &(Field, i32)| (&f.0, f.1)), &mut rng, 1, false);
+            field = f.map(|f| (f, p.w));
+        }
     }
+    let trust: Vec<f32> = field.as_ref().map_or(vec![], |(f, _)| {
+        f.targets.iter().zip(&f.off).map(|(t, o)| {
+            let e = (dist(&low, *t, (t.0 + o.0, t.1 + o.1), f32::MAX) / 147.0).sqrt();
+            (1.25 - e * 9.0).clamp(0.0, 1.0)
+        }).collect()
+    });
+    let lowv = |x: f32, y: f32| {
+        let (u, v) = ((x + 0.5 - win.x) / k - 0.5, (y + 0.5 - win.y) / k - 0.5);
+        let (xi, yi) = (u.floor(), v.floor());
+        let (fx, fy) = (u - xi, v - yi);
+        let (xi, yi) = (xi as i32, yi as i32);
+        let (a, b, c, d) = (low.at(xi, yi), low.at(xi + 1, yi), low.at(xi, yi + 1), low.at(xi + 1, yi + 1));
+        std::array::from_fn::<f32, 3, _>(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+    };
+    let src = img.clone();
+    for y in b[1]..=b[3] {
+        for x in b[0]..=b[2] {
+            let gi = (y * w + x) as usize;
+            let m = mask[gi];
+            if m <= 8 {
+                continue;
+            }
+            let mut c = lowv(x as f32, y as f32);
+            if let Some((f, _)) = &field {
+                let t = f.at[(to(y, win.y) * n + to(x, win.x)) as usize];
+                if t >= 0 {
+                    let o = f.off[t as usize];
+                    let (sx, sy) = (x + (o.0 as f32 * k).round() as i32, y + (o.1 as f32 * k).round() as i32);
+                    if sx >= 0 && sy >= 0 && sx < w && sy < h && mask[(sy * w + sx) as usize] <= 8 {
+                        let (si, lo) = (((sy * w + sx) * 4) as usize, lowv(sx as f32, sy as f32));
+                        for i in 0..3 {
+                            c[i] += (src.px[si + i] as f32 / 255.0 - lo[i]) * trust[t as usize];
+                        }
+                    }
+                }
+            }
+            let a = (m as f32 / 160.0).min(1.0); // soft rim
+            for i in 0..3 {
+                let o = src.px[gi * 4 + i] as f32;
+                img.px[gi * 4 + i] = (o + (c[i].clamp(0.0, 1.0) * 255.0 - o) * a + 0.5) as u8;
+            }
+        }
+    }
+    true
+}
+
+/// PatchMatch alone. With `keep`, what is already in the hole serves as the first guess.
+fn fill_from(img: &mut Image, mask: &[u8], keep: bool) {
+    let (w, h) = (img.w as i32, img.h as i32);
+    let Some([mut x0, mut y0, mut x1, mut y1]) = bounds(mask, w) else { return };
     // Work on the surroundings only: twice the hole on every side.
     let pad = (x1 - x0).max(y1 - y0).max(24) * 3 / 2;
     (x0, y0) = ((x0 - pad).max(0), (y0 - pad).max(0));
@@ -368,7 +469,7 @@ fn fill_from(img: &mut Image, mask: &[u8], keep: bool) {
             }
         }
         let em = if levels.is_empty() { 3 } else { 6 };
-        let f = solve(&mut p, &h, field.as_ref().map(|f| (&f.0, f.1)), &mut rng, em);
+        let f = solve(&mut p, &h, field.as_ref().map(|f| (&f.0, f.1)), &mut rng, em, true);
         field = f.map(|f| (f, p.w));
         coarse = Some(p.clone());
         done = Some((p, h));
@@ -435,6 +536,9 @@ pub fn extend(img: &Image, by: [f32; 4]) -> Image {
             let row = (y * nw) as usize;
             mask[row + l as usize..row + (l + w) as usize].fill(0);
         }
+    }
+    if generate(&mut out, &mask) {
+        return out;
     }
     let mirrored = out.px.clone();
     fill_from(&mut out, &mask, true);

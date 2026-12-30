@@ -1,55 +1,21 @@
-//! On-device recognition with tract, a neural network engine written in Rust. Nothing leaves the phone.
+//! On-device recognition with rten, a neural network engine written in Rust. Nothing leaves the phone.
 use crate::edit::look;
 use crate::gfx::{Image, luma8};
 use crate::library::{Face, Facts};
-use anyhow::{Context, Result};
-use std::sync::{Mutex, OnceLock};
-use tract_onnx::prelude::*;
+use anyhow::{Result};
+use net::{input, model};
+use std::sync::OnceLock;
 
-type Net = Arc<TypedRunnableModel<TypedModel>>;
-use std::sync::Arc;
+pub mod depth;
+pub mod net;
+pub mod paint;
+pub mod text;
 
-fn net(slot: &'static OnceLock<Option<Net>>, bytes: &'static [u8], size: usize) -> Result<Net> {
-    slot.get_or_init(|| {
-        let load = || -> TractResult<Net> {
-            Ok(Arc::new(
-                tract_onnx::onnx()
-                    .model_for_read(&mut &bytes[..])?
-                    .with_input_fact(0, f32::fact([1, 3, size, size]).into())?
-                    .into_optimized()?
-                    .into_runnable()?,
-            ))
-        };
-        load().inspect_err(|e| log::error!("model: {e:?}")).ok()
-    })
-    .clone()
-    .context("model failed to load")
-}
-macro_rules! model {
-    ($name:ident, $file:literal, $size:expr) => {
-        fn $name() -> Result<Net> {
-            static S: OnceLock<Option<Net>> = OnceLock::new();
-            net(&S, include_bytes!(concat!("../../../../assets/models/", $file)), $size)
-        }
-    };
-}
-model!(scene_net, "scene.onnx", 224);
-model!(face_net, "face_find.onnx", FACE_IN);
-model!(id_net, "face_id.onnx", 112);
-model!(subject_net, "subject.onnx", 320);
+model!(scene_net, "scene.onnx");
+model!(face_net, "face_find.onnx");
+model!(id_net, "face_id.onnx");
+model!(subject_net, "subject.onnx");
 const FACE_IN: usize = 320;
-
-fn input(img: &Image, f: impl Fn([f32; 3], usize) -> f32) -> TValue {
-    let (w, h) = (img.w as usize, img.h as usize);
-    let mut t = vec![0f32; 3 * w * h];
-    for (i, p) in img.px.chunks_exact(4).enumerate() {
-        let rgb = [p[0] as f32, p[1] as f32, p[2] as f32];
-        for c in 0..3 {
-            t[c * w * h + i] = f(rgb, c);
-        }
-    }
-    Tensor::from_shape(&[1, 3, h, w], &t).expect("shape").into()
-}
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
@@ -126,9 +92,8 @@ fn labels(img: &Image) -> Result<Vec<u16>> {
     // Centre square, as the network was trained.
     let s = img.w.min(img.h);
     let c = img.crop((img.w - s) / 2, (img.h - s) / 2, s, s).resized(224, 224);
-    let out = scene_net()?.run(tvec!(input(&c, |p, i| (p[i] / 255.0 - MEAN[i]) / STD[i])))?;
-    let v = out[0].to_array_view::<f32>()?;
-    let v = v.as_slice().context("layout")?;
+    let out = scene_net()?.run([1, 3, 224, 224], input(&c, |p, i| (p[i] / 255.0 - MEAN[i]) / STD[i]))?;
+    let v = &out[0].v;
     let max = v.iter().cloned().fold(f32::MIN, f32::max);
     let sum: f32 = v.iter().map(|x| (x - max).exp()).sum();
     let mut p: Vec<(u16, f32)> = v.iter().enumerate().map(|(i, x)| (i as u16, (x - max).exp() / sum)).collect();
@@ -177,22 +142,23 @@ fn find_faces(img: &Image) -> Result<Vec<Found>> {
         let n = small.w as usize * 4;
         sq.px[y * FACE_IN * 4..y * FACE_IN * 4 + n].copy_from_slice(&small.px[y * n..(y + 1) * n]);
     }
-    let out = face_net()?.run(tvec!(input(&sq, |p, c| p[2 - c])))?; // BGR
+    let out = face_net()?.run([1, 3, FACE_IN, FACE_IN], input(&sq, |p, c| p[2 - c]))?; // BGR
+    anyhow::ensure!(out.len() == 12, "face model");
     let mut found = vec![];
     for (si, s) in [8usize, 16, 32].into_iter().enumerate() {
         let n = FACE_IN / s;
-        let v = |i: usize| out[i * 3 + si].to_array_view::<f32>();
-        let (cls, obj, bb, kp) = (v(0)?, v(1)?, v(2)?, v(3)?);
+        let v = |i: usize| &out[i * 3 + si].v;
+        let (cls, obj, bb, kp) = (v(0), v(1), v(2), v(3));
         for i in 0..n * n {
-            let score = (cls[[0, i, 0]].clamp(0.0, 1.0) * obj[[0, i, 0]].clamp(0.0, 1.0)).sqrt();
+            let score = (cls[i].clamp(0.0, 1.0) * obj[i].clamp(0.0, 1.0)).sqrt();
             if score < 0.78 {
                 continue;
             }
             let (c, r) = ((i % n) as f32, (i / n) as f32);
             let s = s as f32;
-            let (cx, cy) = ((c + bb[[0, i, 0]]) * s, (r + bb[[0, i, 1]]) * s);
-            let (w, h) = (bb[[0, i, 2]].exp() * s, bb[[0, i, 3]].exp() * s);
-            let pts = std::array::from_fn(|k5| ((kp[[0, i, k5 * 2]] + c) * s / k, (kp[[0, i, k5 * 2 + 1]] + r) * s / k));
+            let (cx, cy) = ((c + bb[i * 4 + 0]) * s, (r + bb[i * 4 + 1]) * s);
+            let (w, h) = (bb[i * 4 + 2].exp() * s, bb[i * 4 + 3].exp() * s);
+            let pts = std::array::from_fn(|k5| ((kp[i * 10 + k5 * 2] + c) * s / k, (kp[i * 10 + k5 * 2 + 1] + r) * s / k));
             found.push(Found { score, r: [(cx - w / 2.0) / k, (cy - h / 2.0) / k, w / k, h / k], pts });
         }
     }
@@ -254,8 +220,8 @@ fn faces(img: &Image) -> Result<Vec<Face>> {
         // Tiny faces give unreliable identities.
         let v = if f.r[2] >= 36.0 {
             let a = align(img, &f.pts);
-            let e = id_net()?.run(tvec!(input(&a, |p, c| p[c])))?;
-            let e = e[0].to_array_view::<f32>()?;
+            let e = id_net()?.run([1, 3, 112, 112], input(&a, |p, c| p[c]))?;
+            let e = &e[0].v;
             let n = e.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
             e.iter().map(|v| (v / n * 127.0).round() as i8).collect()
         } else {
@@ -314,13 +280,10 @@ fn cosine(a: &[f32], b: &[i8]) -> f32 {
 // ------------------------------------------------------------------------- subject
 /// Mask of the main subject, 320 x 320, 0..=255.
 pub fn subject(img: &Image) -> Result<Image> {
-    // Two seconds of work: never run two at once.
-    static ONE: Mutex<()> = Mutex::new(());
-    let _g = ONE.lock();
     let s = img.resized(320, 320);
     let max = s.px.chunks_exact(4).flat_map(|p| &p[..3]).copied().max().unwrap_or(255).max(1) as f32;
-    let out = subject_net()?.run(tvec!(input(&s, |p, i| (p[i] / max - MEAN[i]) / STD[i])))?;
-    let v = out[0].to_array_view::<f32>()?;
+    let out = subject_net()?.run([1, 3, 320, 320], input(&s, |p, i| (p[i] / max - MEAN[i]) / STD[i]))?;
+    let v = &out[0].v;
     let (lo, hi) = v.iter().fold((f32::MAX, f32::MIN), |a, x| (a.0.min(*x), a.1.max(*x)));
     let k = 1.0 / (hi - lo).max(1e-4);
     let px = v.iter().flat_map(|x| { let m = (((x - lo) * k - 0.5) * 1.6 + 0.5).clamp(0.0, 1.0); [(m * 255.0) as u8; 4] }).collect();

@@ -178,9 +178,12 @@ pub struct Stroke {
 pub enum PixelOp {
     Heal(Stroke),
     Extend([f32; 4]),
+    /// The camera moves: right, down, towards the scene.
+    Reframe([f32; 3]),
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
 pub struct Recipe {
     pub adj: [f32; Adj::COUNT],
     pub auto: f32,
@@ -191,17 +194,20 @@ pub struct Recipe {
     pub crop: Crop,
     pub ops: Vec<PixelOp>,
     pub marks: Vec<Stroke>,
+    /// Lens blur, 0..1, and what is in focus: 0 far .. 1 close, below 0 the subject.
+    pub blur: f32,
+    pub focus: f32,
 }
 impl Default for Recipe {
     fn default() -> Self {
-        Recipe { adj: [0.0; Adj::COUNT], auto: 0.0, look: String::new(), look_amount: 1.0, tone: 0.0, color: 0.0, crop: Crop::default(), ops: vec![], marks: vec![] }
+        Recipe { adj: [0.0; Adj::COUNT], auto: 0.0, look: String::new(), look_amount: 1.0, tone: 0.0, color: 0.0, crop: Crop::default(), ops: vec![], marks: vec![], blur: 0.0, focus: -1.0 }
     }
 }
 
 impl Recipe {
     pub fn is_empty(&self) -> bool {
         let look_off = self.look.is_empty() && self.tone == 0.0 && self.color == 0.0;
-        self.adj == [0.0; Adj::COUNT] && look_off && self.crop.is_identity() && self.ops.is_empty() && self.marks.is_empty()
+        self.adj == [0.0; Adj::COUNT] && look_off && self.blur == 0.0 && self.crop.is_identity() && self.ops.is_empty() && self.marks.is_empty()
     }
     pub fn look(&self) -> look::Look {
         *look::find(&self.look).unwrap_or(&look::NEUTRAL)
@@ -233,6 +239,8 @@ impl Recipe {
             grain: (g(Adj::Grain) + l.grain * k).min(1.2),
             halation: g(Adj::Halation) + l.halation * k,
             bloom: g(Adj::Bloom) + l.bloom * k,
+            cam: [0.0; 4],
+            lens: [self.blur * 0.034, self.focus],
         }
     }
     /// Pixel size of the finished picture.
@@ -249,11 +257,52 @@ impl Recipe {
 pub fn run_op(mut img: Image, op: &PixelOp) -> Image {
     match op {
         PixelOp::Heal(s) => {
-            let m = stroke_mask(s, img.w, img.h);
+            let mut m = stroke_mask(s, img.w, img.h);
+            circled(s, &mut m, img.w, img.h);
             fill::fill(&mut img, &m);
             img
         }
         PixelOp::Extend(by) => fill::extend(&img, *by),
+        PixelOp::Reframe(cam) => match crate::ml::depth::reframe(&img, *cam) {
+            Ok(i) => i,
+            Err(e) => {
+                log::error!("reframe: {e:#}");
+                img
+            }
+        },
+    }
+}
+
+/// Whether a stroke was drawn around something instead of over it.
+pub fn closed(s: &Stroke, w: f32, h: f32) -> bool {
+    let p = |i: usize| (s.pts[i][0] * w, s.pts[i][1] * h);
+    if s.pts.len() < 8 {
+        return false;
+    }
+    let len: f32 = (1..s.pts.len()).map(|i| (p(i).0 - p(i - 1).0).hypot(p(i).1 - p(i - 1).1)).sum();
+    let (a, b) = (p(0), p(s.pts.len() - 1));
+    let area: f32 = (0..s.pts.len()).map(|i| { let (q, r) = (p(i), p((i + 1) % s.pts.len())); q.0 * r.1 - r.0 * q.1 }).sum::<f32>().abs() / 2.0;
+    let brush = s.width * w;
+    // The ends meet, and there is more inside than the brush alone would cover.
+    (a.0 - b.0).hypot(a.1 - b.1) < (len * 0.18).max(brush) && area > len * len * 0.03 && area > brush * brush * 2.0
+}
+/// Fills the inside of a closed stroke.
+fn circled(s: &Stroke, m: &mut [u8], w: u32, h: u32) {
+    if !closed(s, w as f32, h as f32) {
+        return;
+    }
+    let p: Vec<(f32, f32)> = s.pts.iter().map(|p| (p[0] * w as f32, p[1] * h as f32)).collect();
+    for y in 0..h {
+        let c = y as f32 + 0.5;
+        let mut x: Vec<f32> = (0..p.len()).filter_map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            ((a.1 <= c) != (b.1 <= c)).then(|| a.0 + (c - a.1) / (b.1 - a.1) * (b.0 - a.0))
+        }).collect();
+        x.sort_by(f32::total_cmp);
+        for s in x.chunks_exact(2) {
+            let (a, b) = (s[0].clamp(0.0, w as f32) as u32, s[1].clamp(0.0, w as f32) as u32);
+            m[(y * w + a) as usize..(y * w + b) as usize].fill(255);
+        }
     }
 }
 
@@ -381,6 +430,25 @@ mod tests {
         let i = invert(&m);
         let p = apply(&m, 0.25, 0.8);
         assert!(near(apply(&i, p.0, p.1), (0.25, 0.8)));
+    }
+    #[test]
+    fn a_ring_covers_its_inside_and_a_line_does_not() {
+        let ring = |to: f32| Stroke { tool: 3, color: [1.0; 4], width: 0.02, pts: (0..=30).map(|i| { let a = i as f32 / 30.0 * to; [0.5 + 0.2 * a.cos(), 0.5 + 0.2 * a.sin()] }).collect() };
+        let (w, h) = (200u32, 200u32);
+        for (s, inside) in [(ring(6.1), 255), (ring(3.0), 0)] {
+            let mut m = stroke_mask(&s, w, h);
+            circled(&s, &mut m, w, h);
+            assert_eq!(m[(100 * w + 100) as usize], inside);
+            assert_eq!(m[(10 * w + 10) as usize], 0);
+        }
+    }
+    #[test]
+    fn older_recipes_still_open() {
+        let mut v = serde_json::to_value(Recipe::default()).unwrap();
+        for k in ["blur", "focus"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        assert_eq!(serde_json::from_value::<Recipe>(v).unwrap(), Recipe::default());
     }
     #[test]
     fn recipe_survives_json() {

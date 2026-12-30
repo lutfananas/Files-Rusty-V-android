@@ -15,6 +15,8 @@ pub struct PhotoUniform {
     a: [[f32; 4]; 4],
     fx: [f32; 4],
     dim: [f32; 4],
+    cam: [f32; 4],
+    lens: [f32; 4],
 }
 
 /// Everything the shader needs besides where to draw.
@@ -41,6 +43,10 @@ pub struct PhotoParams {
     pub grain: f32,
     pub halation: f32,
     pub bloom: f32,
+    /// Camera shift (x, y, towards the scene) and the nearness that stays in place.
+    pub cam: [f32; 4],
+    /// Largest blur disc as a part of the short side, and the nearness in focus.
+    pub lens: [f32; 2],
 }
 pub const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 impl Default for PhotoParams {
@@ -50,8 +56,16 @@ impl Default for PhotoParams {
         p
     }
 }
+impl PhotoTex {
+    pub fn has_near(&self) -> bool {
+        self.near.is_some()
+    }
+}
 impl PhotoParams {
-    pub(super) fn uniform(&self, w: u32, h: u32) -> PhotoUniform {
+    pub(super) fn uniform(&self, t: &PhotoTex) -> PhotoUniform {
+        let (w, h) = (t.w, t.h);
+        // Without a depth map there is nothing to move or blur by.
+        let deep = t.near.is_some() as u8 as f32;
         let r = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
         PhotoUniform {
             h: [r(self.h[0]), r(self.h[1]), r(self.h[2])],
@@ -63,6 +77,8 @@ impl PhotoParams {
             ],
             fx: [self.grain, self.halation, self.bloom, 3.7],
             dim: [w as f32, h as f32, 0.0, 1.0],
+            cam: [self.cam[0] * deep, self.cam[1] * deep, self.cam[2] * deep, self.cam[3]],
+            lens: [self.lens[0] * deep, self.lens[1], 0.0, 0.0],
             ..Default::default()
         }
     }
@@ -75,6 +91,8 @@ pub struct PhotoTex {
     pub src: Arc<Tex>,
     guide: wgpu::TextureView,
     glow: wgpu::TextureView,
+    look: wgpu::TextureView,
+    near: Option<wgpu::TextureView>,
     pub(super) bind: wgpu::BindGroup,
 }
 
@@ -179,7 +197,7 @@ impl PhotoPipe {
         });
         let l1 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
-            entries: &[tex_entry(0, D::D2), tex_entry(1, D::D2), tex_entry(2, D::D2), tex_entry(3, D::D3), smp_entry(4)],
+            entries: &[tex_entry(0, D::D2), tex_entry(1, D::D2), tex_entry(2, D::D2), tex_entry(3, D::D3), smp_entry(4), tex_entry(5, D::D2)],
         });
         let sh = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("photo"), source: wgpu::ShaderSource::Wgsl(include_str!("photo.wgsl").into()) });
         let screen = pipeline(d, PipeDesc { layouts: &[Some(&l0), Some(&l1)], shader: &sh, vs: "vs", fs: "fs", format: fmt, blend: true, vec4s: 0, strip: true });
@@ -245,24 +263,26 @@ impl Device {
         tex.create_view(&Default::default())
     }
 
-    fn photo_bind(&self, src: &Tex, guide: &wgpu::TextureView, glow: &wgpu::TextureView, look: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn photo_bind(&self, src: Arc<Tex>, guide: wgpu::TextureView, glow: wgpu::TextureView, look: wgpu::TextureView, near: Option<wgpu::TextureView>) -> Arc<PhotoTex> {
         let e = |b, v| wgpu::BindGroupEntry { binding: b, resource: wgpu::BindingResource::TextureView(v) };
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.photo.l1,
             entries: &[
                 e(0, &src.view),
-                e(1, guide),
-                e(2, glow),
-                e(3, look),
+                e(1, &guide),
+                e(2, &glow),
+                e(3, &look),
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.photo.sampler) },
+                e(5, near.as_ref().unwrap_or(&glow)),
             ],
-        })
+        });
+        Arc::new(PhotoTex { w: src.w, h: src.h, src, guide, glow, look, near, bind })
     }
 
     /// Builds the develop inputs. Safe to call from a worker.
     pub fn photo_tex(&self, img: &Image, look: &wgpu::TextureView) -> Arc<PhotoTex> {
-        let src = self.upload(img);
+        let src = self.upload_mips(img, 6);
         let small = img.fit_within(512);
         let (a, b, wide) = guide(&small);
         let mut px: Vec<u16> = Vec::with_capacity(a.len() * 4);
@@ -276,12 +296,17 @@ impl Device {
         let gl = self.texture(tiny.w, tiny.h, wgpu::TextureFormat::Rgba8Unorm, 1, e);
         self.write(&gl, 0, (0, 0, 0), tiny.w, tiny.h, 4, &glow(&tiny));
         let (guide, glow) = (g.create_view(&Default::default()), gl.create_view(&Default::default()));
-        let bind = self.photo_bind(&src, &guide, &glow, look);
-        Arc::new(PhotoTex { w: src.w, h: src.h, src, guide, glow, bind })
+        self.photo_bind(src, guide, glow, look.clone(), None)
     }
     pub fn with_look(&self, p: &PhotoTex, look: &wgpu::TextureView) -> Arc<PhotoTex> {
-        let bind = self.photo_bind(&p.src, &p.guide, &p.glow, look);
-        Arc::new(PhotoTex { w: p.w, h: p.h, src: p.src.clone(), guide: p.guide.clone(), glow: p.glow.clone(), bind })
+        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), look.clone(), p.near.clone())
+    }
+    /// Adds a nearness map (0 far .. 1 close), which the camera moves and lens blur need.
+    pub fn with_near(&self, p: &PhotoTex, w: u32, h: u32, v: &[f32]) -> Arc<PhotoTex> {
+        let px: Vec<u16> = v.iter().map(|v| half(*v)).collect();
+        let t = self.texture(w, h, wgpu::TextureFormat::R16Float, 1, wgpu::TextureUsages::empty());
+        self.write(&t, 0, (0, 0, 0), w, h, 2, bytemuck::cast_slice(&px));
+        self.photo_bind(p.src.clone(), p.guide.clone(), p.glow.clone(), p.look.clone(), Some(t.create_view(&Default::default())))
     }
 
     /// Renders at any size, strip by strip, so a 50 MP export needs little GPU memory.
@@ -294,7 +319,7 @@ impl Device {
         let mut px = Vec::with_capacity((w * h * 4) as usize);
         let mut y = 0;
         while y < h {
-            let mut u = params.uniform(t.w, t.h);
+            let mut u = params.uniform(t);
             let r = Rect { x: 0.0, y: -(y as f32), w: w as f32, h: h as f32 };
             u.rect = [r.x, r.y, r.w, r.h];
             u.clip = [-9.0, -9.0, w as f32 + 18.0, sh as f32 + 18.0];

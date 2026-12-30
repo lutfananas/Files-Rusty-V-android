@@ -110,6 +110,30 @@ fn main() -> Result<()> {
             println!("{:?}", t.elapsed());
             save(arg(2), &img)?;
         }
+        // near <photo> <out>, reframe <photo> <out> x y z, blur <photo> <out> amount
+        "near" => {
+            let img = open(arg(1))?;
+            let t = std::time::Instant::now();
+            let n = lumina::ml::depth::near(&img)?;
+            println!("{:?} pivot {:.2}", t.elapsed(), n.pivot);
+            save(arg(2), &Image { w: n.w, h: n.h, px: n.v.iter().flat_map(|v| [(v * 255.0) as u8; 4]).collect() })?;
+        }
+        "reframe" => {
+            let c: Vec<f32> = args[3..6].iter().map(|s| s.parse().unwrap()).collect();
+            let img = open(arg(1))?;
+            let t = std::time::Instant::now();
+            // The live preview beside the finished picture.
+            let n = lumina::ml::depth::near(&img)?;
+            let tex = dev.with_near(&dev.photo_tex(&img, &neutral), n.w, n.h, &n.v);
+            let live = dev.develop(&tex, &gfx::PhotoParams { cam: [c[0], c[1], c[2], n.pivot], ..Default::default() }, img.w, img.h)?;
+            let out = edit::run_op(img, &edit::PixelOp::Reframe([c[0], c[1], c[2]]));
+            println!("{:?}", t.elapsed());
+            save(arg(2), &sheet(&[live, out], 2))?;
+        }
+        "blur" => {
+            let r = Recipe { blur: arg(3).parse()?, ..Default::default() };
+            save(arg(2), &lumina::ui::render(&dev, open(arg(1))?, &r)?)?;
+        }
         // app <photo dir> <script>: the whole app on a pretend phone
         "app" => phone::run(r, arg(1), arg(2))?,
         c => anyhow::bail!("unknown command {c:?}"),

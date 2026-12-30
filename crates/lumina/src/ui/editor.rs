@@ -1,5 +1,6 @@
 //! The photo editor: Adjust, Styles, Crop, Clean Up and Markup over a live GPU preview.
 use super::*;
+use crate::ml::depth::Near;
 use crate::edit::{self, Adj, Crop, PixelOp, Stroke, auto, look};
 use crate::platform::Media;
 use std::rc::Rc;
@@ -12,7 +13,15 @@ pub struct Loaded {
     auto: [f32; Adj::COUNT],
 }
 const PREVIEW: u32 = 2048;
-const TABS: [(&str, &str, &str); 5] = [("dial", "Adjust", "Sesuaikan"), ("camera_filters", "Styles", "Gaya"), ("crop_rotate", "Crop", "Pangkas"), ("bandage", "Clean Up", "Bersihkan"), ("pencil_outline", "Markup", "Coret")];
+const TABS: [(&str, &str, &str); 5] = [("dial", "Adjust", "Sesuaikan"), ("camera_filters", "Styles", "Gaya"), ("crop_rotate", "Crop", "Pangkas"), ("wand_stars_inverse", "Tools", "Alat"), ("pencil_outline", "Markup", "Coret")];
+const T_CLEAN: usize = 0;
+const T_EXTEND: usize = 1;
+const T_REFRAME: usize = 2;
+const T_PORTRAIT: usize = 3;
+const T_ENHANCE: usize = 4;
+const TOOLS: [(&str, &str, &str); 5] = [("bandage", "Clean Up", "Bersihkan"), ("viewfinder", "Extend", "Perluas"), ("cube", "Reframe", "Bingkai Ulang"), ("f_cursive_circle", "Portrait", "Potret"), ("wand_stars", "Enhance", "Tingkatkan")];
+/// How far the camera may move before too much would have to be made up.
+const CAM_MAX: f32 = 0.13;
 const PANEL: f32 = 158.0;
 const PITCH: f32 = 64.0;
 const TILE: f32 = 74.0;
@@ -64,6 +73,13 @@ pub struct Editor {
     layer: Option<Ink>,
     healing: Option<f64>,
     shot: Rect, // where the photo is on screen
+    // tools
+    pick: usize,
+    near: Option<(Vec<PixelOp>, Rc<Near>)>,
+    measuring: bool,
+    cam: [Spring; 3],
+    cam0: f32,
+    focus_at: Option<(f32, f32, f64)>,
 }
 /// Markup rasterised in the finished frame, updated a segment at a time.
 struct Ink {
@@ -164,6 +180,12 @@ impl Editor {
             layer: None,
             healing: None,
             shot: Rect::default(),
+            pick: T_CLEAN,
+            near: None,
+            measuring: false,
+            cam: [Spring::new(0.0, 0.3, 1.0); 3],
+            cam0: 0.0,
+            focus_at: None,
         }
     }
     pub fn loaded(&mut self, a: &mut App, id: u64, l: Option<Loaded>) {
@@ -231,11 +253,56 @@ impl Editor {
         if let Some(l) = &self.ready {
             // Same look, new pixels.
             let _ = l;
+            self.cam.iter_mut().for_each(|c| c.snap(0.0));
             let lut = a.ui.gpu.dev.lut(&self.recipe.look().bake(self.recipe.tone, self.recipe.color));
             self.tex = Some(a.ui.gpu.dev.photo_tex(&w, &lut));
         }
         self.work = Some(w);
         self.layer = None;
+        self.attach(a);
+    }
+    /// Gives the photo on screen its nearness map, if that is known.
+    fn attach(&mut self, a: &App) {
+        if let (Some(t), Some((ops, n))) = (&self.tex, &self.near) {
+            if *ops == self.recipe.ops && !t.has_near() {
+                self.tex = Some(a.ui.gpu.dev.with_near(t, n.w, n.h, &n.v));
+            }
+        }
+    }
+    pub fn measured(&mut self, a: &mut App, id: u64, ops: Vec<PixelOp>, n: Option<Near>) {
+        if id != self.m.id {
+            return;
+        }
+        self.measuring = false;
+        match n {
+            Some(n) => self.near = Some((ops, Rc::new(n))),
+            None => {
+                a.say(tr("This photo has no depth to work with", "Kedalaman foto ini tidak terbaca"));
+                self.pick = T_CLEAN;
+                self.recipe.blur = 0.0;
+            }
+        }
+        self.attach(a);
+    }
+    /// Starts measuring depth when a tool or an effect in use needs it.
+    fn measure(&mut self, a: &App) {
+        let wanted = self.recipe.blur > 0.0 || (self.tab == 3 && matches!(self.pick, T_REFRAME | T_PORTRAIT));
+        let known = self.near.as_ref().is_some_and(|n| n.0 == self.recipe.ops);
+        let Some(w) = self.work.clone().filter(|_| wanted && !known && !self.measuring && self.healing.is_none()) else { return };
+        self.measuring = true;
+        let (id, ops, img) = (self.m.id, self.recipe.ops.clone(), (*w).clone());
+        a.job(true, move || Done::Near(id, ops, crate::ml::depth::near(&img).inspect_err(|e| log::error!("depth: {e:#}")).ok()));
+    }
+    fn deep(&self) -> bool {
+        self.tex.as_ref().is_some_and(|t| t.has_near())
+    }
+    fn moved(&self) -> bool {
+        self.cam.iter().any(|c| c.to.abs() > 0.002)
+    }
+    /// The camera move on screen becomes part of the picture.
+    fn commit_cam(&mut self) -> Option<PixelOp> {
+        let c = self.cam.map(|c| c.to);
+        (self.moved() && self.deep()).then_some(PixelOp::Reframe(c))
     }
     pub fn healed(&mut self, a: &mut App, id: u64, img: Image, _op: PixelOp) {
         if id != self.m.id {
@@ -269,8 +336,49 @@ impl Editor {
         }
         match e {
             Ed::Compare => {}
+            Ed::Pick(i) => {
+                a.ui.haptic(Haptic::Tick);
+                if i == T_ENHANCE {
+                    // One tap: light and colour, then a touch of clarity.
+                    self.mark();
+                    let on = self.recipe.auto == 0.0;
+                    self.auto(on as u8 as f32);
+                    self.recipe.adj[Adj::Definition as usize] = if on { 0.18 } else { 0.0 };
+                    self.recipe.adj[Adj::Sharpness as usize] = if on { 0.22 } else { 0.0 };
+                    if on {
+                        self.recipe.auto = 1.0;
+                    }
+                }
+                if i == T_PORTRAIT && self.recipe.blur == 0.0 {
+                    self.mark();
+                    self.recipe.blur = 0.55;
+                }
+                self.cam.iter_mut().for_each(|c| c.to = 0.0);
+                self.pick = i;
+                self.reset_zoom();
+            }
+            Ed::Focus => {
+                let (x, y) = a.ui.finger;
+                let p = self.to_source(x, y);
+                if let Some((_, n)) = self.near.clone().filter(|_| self.shot.contains(x, y)) {
+                    self.mark();
+                    self.recipe.focus = n.at(p[0], p[1]);
+                    if self.recipe.blur == 0.0 {
+                        self.recipe.blur = 0.55;
+                    }
+                    self.focus_at = Some((x, y, a.ui.time));
+                    a.ui.haptic(Haptic::Tap);
+                }
+            }
+            Ed::Recenter => self.cam.iter_mut().for_each(|c| c.to = 0.0),
+            Ed::Reframe => {
+                if let Some(op) = self.commit_cam() {
+                    self.run_op(a, op);
+                }
+            }
             Ed::Tab(t) => {
                 a.ui.haptic(Haptic::Tick);
+                self.cam.iter_mut().for_each(|c| c.to = 0.0);
                 self.tab = t;
                 self.tab_x.to = t as f32;
                 self.pad = false;
@@ -314,7 +422,7 @@ impl Editor {
                 }
             }
             Ed::Cancel => {
-                if self.recipe != self.start && self.ready.is_some() {
+                if (self.recipe != self.start || self.moved()) && self.ready.is_some() {
                     a.open_menu(M::Discard);
                 } else {
                     self.open.to = 0.0;
@@ -324,6 +432,10 @@ impl Editor {
             Ed::Done => {
                 if self.healing.is_some() {
                     return;
+                }
+                // A camera move that was not confirmed yet still counts.
+                if let Some(op) = self.commit_cam() {
+                    self.recipe.ops.push(op);
                 }
                 if self.recipe != self.start {
                     if self.recipe.is_empty() {
@@ -391,6 +503,7 @@ impl Editor {
                 };
                 if self.healing.is_none() {
                     self.run_op(a, PixelOp::Extend(by));
+                    a.ui.haptic(Haptic::Tick);
                     // The canvas grew: show all of it, and keep the ink where it was drawn.
                     self.recipe.crop = Crop::default();
                     self.wish = self.recipe.crop;
@@ -482,6 +595,14 @@ impl Editor {
             }
             return;
         }
+        if self.tab == 3 && self.pick == T_REFRAME {
+            match ph {
+                Ph::Begin => self.cam0 = self.cam[2].to,
+                Ph::Move => self.cam[2].to = (self.cam0 + k.max(0.05).ln() * 0.5).clamp(-0.35, 0.35),
+                Ph::End => {}
+            }
+            return;
+        }
         let c = (self.shot.cx() - self.px.x, self.shot.cy() - self.py.x);
         match ph {
             Ph::Begin => self.pinch0 = (self.zoom.x, (x - c.0 - self.px.x) / self.zoom.x, (y - c.1 - self.py.x) / self.zoom.x),
@@ -535,6 +656,7 @@ impl Editor {
                 if i == 0 { (self.recipe.auto, 0.0, 1.0) } else { (self.recipe.adj[i - 1], if Adj::ALL[i - 1].one_sided() { 0.0 } else { -1.0 }, 1.0) }
             }
             1 => (self.recipe.look_amount, 0.0, 1.0),
+            3 => (self.recipe.blur, 0.0, 1.0),
             _ => {
                 let c = &self.recipe.crop;
                 ([c.angle / 45.0, c.vert, c.horz][self.dial], -1.0, 1.0)
@@ -548,6 +670,7 @@ impl Editor {
                 if i == 0 { self.auto(v) } else { self.recipe.adj[i - 1] = v }
             }
             1 => self.recipe.look_amount = v,
+            3 => self.recipe.blur = v,
             _ => {
                 let (w, h) = self.size();
                 let mut c = Crop { angle: self.recipe.crop.angle, vert: self.recipe.crop.vert, horz: self.recipe.crop.horz, ..self.wish };
@@ -629,6 +752,13 @@ impl Editor {
                 }
             }
             D_CROP => self.drag_crop(d),
+            D_CAM => {
+                if d.ph != Ph::End && self.deep() && self.healing.is_none() {
+                    let k = 0.42 / self.shot.w.max(1.0);
+                    self.cam[0].to = (self.cam[0].to + d.dx * k).clamp(-CAM_MAX, CAM_MAX);
+                    self.cam[1].to = (self.cam[1].to + d.dy * k).clamp(-CAM_MAX, CAM_MAX);
+                }
+            }
             D_BRUSH => self.drag_brush(a, d),
             _ => {}
         }
@@ -832,7 +962,11 @@ impl Editor {
         for sp in [&mut self.open, &mut self.tab_x, &mut self.adj_x, &mut self.look_x, &mut self.zoom, &mut self.px, &mut self.py, &mut self.frame_t, &mut self.grid] {
             a.ui.run(sp);
         }
+        for i in 0..3 {
+            a.ui.run(&mut self.cam[i]);
+        }
         self.refresh_look(a);
+        self.measure(a);
         let t = self.open.x.clamp(0.0, 1.0);
         a.ui.cv.fill(s, Color::BLACK.a(ease(t * 1.4)));
         a.ui.hit(s, What::Block);
@@ -856,6 +990,12 @@ impl Editor {
         match &self.tex {
             Some(tex) if t > 0.4 || self.open.to == 0.0 => {
                 let mut p = if compare { Recipe { crop, ..Default::default() }.params(w, h) } else { self.recipe.params(w, h) };
+                if let Some((_, n)) = &self.near {
+                    p.cam = [self.cam[0].x, self.cam[1].x, self.cam[2].x, n.pivot];
+                    if p.lens[1] < 0.0 {
+                        p.lens[1] = n.pivot;
+                    }
+                }
                 a.ui.cv.save();
                 a.ui.cv.fade(((t - 0.4) * 5.0).clamp(0.0, 1.0));
                 if self.tab == 2 {
@@ -897,7 +1037,10 @@ impl Editor {
         let photo_area = rect(0.0, top - 6.0, s.w, area.h + 20.0);
         match self.tab {
             2 => a.ui.hit(photo_area, What::Drag(D_CROP, Axis::Any)),
-            3 | 4 => a.ui.hit(photo_area, What::Drag(D_BRUSH, Axis::Any)),
+            3 if self.pick == T_CLEAN => a.ui.hit(photo_area, What::Drag(D_BRUSH, Axis::Any)),
+            3 if self.pick == T_REFRAME => a.ui.hit(photo_area, What::Drag(D_CAM, Axis::Any)),
+            3 if self.pick == T_PORTRAIT => a.ui.tap(photo_area, Act::Ed(Ed::Focus)),
+            4 => a.ui.hit(photo_area, What::Drag(D_BRUSH, Axis::Any)),
             _ => a.ui.tap(photo_area, Act::Ed(Ed::Compare)),
         }
         if self.tab == 2 {
@@ -909,6 +1052,7 @@ impl Editor {
             0 => self.draw_adjust(a),
             1 => self.draw_looks(a),
             2 => self.draw_crop_tools(a),
+            3 => self.draw_tools(a),
             _ => self.draw_brushes(a),
         }
         self.draw_tabs(a);
@@ -917,7 +1061,7 @@ impl Editor {
             a.ui.cv.rrect(r, 15.0, Color::BLACK.a(0.55));
             a.ui.cv.label(tr("ORIGINAL", "ASLI"), r.cx(), r.cy(), 12.5, 700, Color::WHITE, Align::Center);
         }
-        if self.ready.is_none() && !self.failed {
+        if (self.ready.is_none() && !self.failed) || (self.measuring && self.healing.is_none()) {
             self.spinner(a, self.shot.cx(), self.shot.cy());
         }
         a.ui.cv.restore();
@@ -1227,15 +1371,93 @@ impl Editor {
         }
         self.draw_dial(a, y + 118.0);
     }
+    fn draw_tools(&mut self, a: &mut App) {
+        let s = a.ui.cv.screen();
+        let y = self.panel_top(a);
+        let w = Color::WHITE;
+        let step = (s.w - 24.0) / TOOLS.len() as f32;
+        for (i, (icon, en, id)) in TOOLS.into_iter().enumerate() {
+            let x = 12.0 + step * (i as f32 + 0.5);
+            let act = Act::Ed(Ed::Pick(i));
+            let on = self.pick == i;
+            let used = match i {
+                T_PORTRAIT => self.recipe.blur > 0.0,
+                T_ENHANCE => self.recipe.auto > 0.0,
+                _ => false,
+            };
+            let rad = 23.0 + a.ui.held(&act) * 2.0;
+            a.ui.cv.rrect(rect(x - rad, y + 18.0 - rad, rad * 2.0, rad * 2.0), rad, w.a(if on { 0.24 } else { 0.09 }));
+            a.ui.cv.icon(icon, x, y + 18.0, 21.0, if used || on { YELLOW } else { w });
+            a.ui.cv.label_max(tr(en, id), x, y + 52.0, 11.0, 600, if on { w } else { w.a(0.6) }, Align::Center, step - 4.0);
+            a.ui.tap(rect(x - step / 2.0, y - 8.0, step, 68.0), act);
+        }
+        let busy = self.healing.is_some();
+        let hint = match self.pick {
+            _ if busy => tr("Painting new parts…", "Melukis bagian baru…"),
+            _ if self.measuring => tr("Reading depth…", "Membaca kedalaman…"),
+            T_CLEAN => tr("Brush over or circle what should go", "Usap atau lingkari yang ingin dihapus"),
+            T_EXTEND => tr("Paint more scene around the photo", "Lukis lanjutan pemandangan di sekeliling foto"),
+            T_REFRAME => tr("Drag to move the camera, pinch to move closer", "Geser untuk memindah kamera, cubit untuk mendekat"),
+            T_PORTRAIT => tr("Tap what should be sharp", "Ketuk bagian yang ingin tajam"),
+            _ => if self.recipe.auto > 0.0 { tr("Enhanced", "Sudah ditingkatkan") } else { tr("Tap Enhance again to apply", "Ketuk Tingkatkan lagi untuk memakai") },
+        };
+        a.ui.cv.label_max(hint, s.cx(), y + 78.0, 13.0, 500, w.a(0.72), Align::Center, s.w - 32.0);
+        let cy = y + 121.0;
+        let pills: Vec<(&str, Ed, bool)> = match self.pick {
+            T_EXTEND => vec![(tr("All Sides", "Semua Sisi"), Ed::Extend(0), !busy), (tr("Wider", "Lebih Lebar"), Ed::Extend(1), !busy), (tr("Taller", "Lebih Tinggi"), Ed::Extend(2), !busy)],
+            T_REFRAME => vec![(tr("Reset", "Atur Ulang"), Ed::Recenter, self.moved() && !busy), (tr("Reframe", "Bingkai Ulang"), Ed::Reframe, self.moved() && !busy)],
+            _ => vec![],
+        };
+        let pw = 112.0;
+        let x0 = s.cx() - (pills.len() as f32 * (pw + 8.0) - 8.0) / 2.0;
+        for (i, (text, act, on)) in pills.into_iter().enumerate() {
+            let strong = act == Ed::Reframe && on;
+            let act = Act::Ed(act);
+            let r = rect(x0 + i as f32 * (pw + 8.0), cy - 19.0, pw, 38.0).inset(-a.ui.held(&act) * 2.0);
+            a.ui.cv.rrect(r, r.h / 2.0, if strong { YELLOW } else { w.a(0.13) });
+            a.ui.cv.label_max(text, r.cx(), r.cy(), 14.0, 600, if strong { Color::BLACK } else if on { w } else { w.a(0.35) }, Align::Center, pw - 14.0);
+            if on {
+                a.ui.tap(r, act);
+            }
+        }
+        match self.pick {
+            T_CLEAN => self.draw_sizes(a, s.cx() - 60.0, 60.0, cy),
+            T_PORTRAIT => {
+                self.draw_dial(a, cy + 4.0);
+                // The matching lens: f/16 is all sharp, f/1.4 is soft.
+                let f = 16.0 * (1.4f32 / 16.0).powf(self.recipe.blur);
+                a.ui.cv.label(&if f < 10.0 { format!("ƒ{f:.1}") } else { format!("ƒ{f:.0}") }, 26.0, cy + 4.0, 15.0, 600, if self.recipe.blur > 0.0 { YELLOW } else { w.a(0.6) }, Align::Left);
+                if let Some((x, fy, t0)) = self.focus_at {
+                    let k = ((a.ui.time - t0) / 1.1) as f32;
+                    if k < 1.0 {
+                        let e = 34.0 + 14.0 * (1.0 - ease(k * 4.0));
+                        a.ui.cv.border(rect(x - e, fy - e, e * 2.0, e * 2.0), 8.0, w.a(0.0), 1.6, YELLOW.a((1.0 - k) * 2.0));
+                        a.ui.busy = true;
+                    } else {
+                        self.focus_at = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn draw_sizes(&mut self, a: &mut App, wx: f32, gap: f32, by: f32) {
+        let w = Color::WHITE;
+        for i in 0..3u8 {
+            let x = wx + i as f32 * gap;
+            let on = self.width == i;
+            let d = [8.0, 14.0, 22.0][i as usize];
+            a.ui.cv.rrect(rect(x - 22.0, by - 22.0, 44.0, 44.0), 22.0, w.a(if on { 0.24 } else { 0.08 }));
+            a.ui.cv.rrect(rect(x - d / 2.0, by - d / 2.0, d, d), d / 2.0, if on { YELLOW } else { w });
+            a.ui.tap(rect(x - 25.0, by - 26.0, 50.0, 52.0), Act::Ed(Ed::Width(i)));
+        }
+    }
     fn draw_brushes(&mut self, a: &mut App) {
         let s = a.ui.cv.screen();
         let y = self.panel_top(a);
         let w = Color::WHITE;
-        let heal = self.tab == 3;
-        let text = if self.healing.is_some() { tr("Cleaning up…", "Membersihkan…") } else if heal { tr("Brush over what you want to remove", "Usap benda yang ingin dihapus") } else { "" };
-        a.ui.cv.label(text, s.cx(), y + 12.0, 14.0, 600, w.a(0.8), Align::Center);
-        let by = if heal { y + 74.0 } else { y + 34.0 };
-        if !heal {
+        let by = y + 34.0;
+        {
             for (i, icon) in ["pencil_outline", "paintbrush_fill", "pencil"].into_iter().enumerate() {
                 let x = 46.0 + i as f32 * 52.0;
                 let on = self.tool == i as u8;
@@ -1244,16 +1466,8 @@ impl Editor {
                 a.ui.tap(rect(x - 26.0, by - 26.0, 52.0, 52.0), Act::Ed(Ed::Tool(i as u8)));
             }
         }
-        let wx = if heal { s.cx() - 60.0 } else { s.w - 166.0 };
-        for i in 0..3u8 {
-            let x = wx + i as f32 * if heal { 60.0 } else { 50.0 };
-            let on = self.width == i;
-            let d = [8.0, 14.0, 22.0][i as usize];
-            a.ui.cv.rrect(rect(x - 22.0, by - 22.0, 44.0, 44.0), 22.0, w.a(if on { 0.24 } else { 0.08 }));
-            a.ui.cv.rrect(rect(x - d / 2.0, by - d / 2.0, d, d), d / 2.0, if on { YELLOW } else { w });
-            a.ui.tap(rect(x - 25.0, by - 26.0, 50.0, 52.0), Act::Ed(Ed::Width(i)));
-        }
-        if !heal {
+        self.draw_sizes(a, s.w - 166.0, 50.0, by);
+        {
             let n = INKS.len() as f32;
             let gap = (s.w - 60.0) / n;
             for (i, c) in INKS.into_iter().enumerate() {

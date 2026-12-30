@@ -181,13 +181,18 @@ impl Device {
     }
     /// Uploads with one extra half-size mip so fitted photos do not shimmer.
     pub fn upload(&self, img: &Image) -> Arc<Tex> {
+        self.upload_mips(img, 2)
+    }
+    pub fn upload_mips(&self, img: &Image, most: u32) -> Arc<Tex> {
         let img = &img.fit_within(self.max_dim);
-        let mips = if img.w.min(img.h) >= 64 { 2 } else { 1 };
+        let mips = (img.w.min(img.h) / 32).max(1).ilog2().clamp(0, most - 1) + 1;
         let tex = self.texture(img.w, img.h, wgpu::TextureFormat::Rgba8Unorm, mips, wgpu::TextureUsages::empty());
         self.write(&tex, 0, (0, 0, 0), img.w, img.h, 4, &img.px);
-        if mips == 2 {
-            let half = img.resized(img.w / 2, img.h / 2);
-            self.write(&tex, 1, (0, 0, 0), half.w, half.h, 4, &half.px);
+        let mut last = None;
+        for m in 1..mips {
+            let half = last.as_ref().unwrap_or(img).resized(img.w >> m, img.h >> m);
+            self.write(&tex, m, (0, 0, 0), half.w, half.h, 4, &half.px);
+            last = Some(half);
         }
         self.wrap(tex)
     }
@@ -492,7 +497,7 @@ impl Canvas {
     }
     /// Draws a developed photo into `r`.
     pub fn photo(&mut self, t: &Arc<PhotoTex>, r: Rect, radius: f32, params: &PhotoParams) {
-        let mut u = params.uniform(t.w, t.h);
+        let mut u = params.uniform(t);
         u.rect = self.px(r);
         if radius > 0.0 {
             u.clip = u.rect;

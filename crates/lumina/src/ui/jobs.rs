@@ -19,6 +19,8 @@ pub enum Done {
     Source(u64, Option<editor::Loaded>),
     Healed(u64, Image, crate::edit::PixelOp),
     Lift(u64, Option<Arc<Tex>>),
+    /// How close things are in a photo with these changes to its pixels.
+    Near(u64, Vec<edit::PixelOp>, Option<ml::depth::Near>),
 }
 
 /// Walks through photos that have not been looked at yet, a couple at a time.
@@ -155,6 +157,12 @@ impl App {
                 Done::Healed(id, img, op) => {
                     if let Some(mut e) = self.editor.take() {
                         e.healed(self, id, img, op);
+                        self.editor = Some(e);
+                    }
+                }
+                Done::Near(id, ops, n) => {
+                    if let Some(mut e) = self.editor.take() {
+                        e.measured(self, id, ops, n);
                         self.editor = Some(e);
                     }
                 }
@@ -302,9 +310,17 @@ pub fn render(dev: &Device, img: Image, recipe: &Recipe) -> anyhow::Result<Image
     let lut = dev.lut(&recipe.look().bake(recipe.tone, recipe.color));
     let (sw, sh) = (img.w as f32, img.h as f32);
     let (w, h) = recipe.output(img.w, img.h);
-    let t = dev.photo_tex(&img, &lut);
+    let mut t = dev.photo_tex(&img, &lut);
+    let mut p = recipe.params(sw, sh);
+    if recipe.blur > 0.0 {
+        let n = ml::depth::near(&img)?;
+        t = dev.with_near(&t, n.w, n.h, &n.v);
+        if p.lens[1] < 0.0 {
+            p.lens[1] = n.pivot;
+        }
+    }
     drop(img);
-    let mut out = dev.develop(&t, &recipe.params(sw, sh), w, h)?;
+    let mut out = dev.develop(&t, &p, w, h)?;
     if !recipe.marks.is_empty() {
         let inv = edit::invert(&recipe.crop.matrix(sw, sh));
         let (tw, _) = recipe.crop.turned(sw, sh);

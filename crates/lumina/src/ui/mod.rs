@@ -4,6 +4,7 @@ mod editor;
 mod grid;
 mod home;
 mod jobs;
+pub use jobs::render;
 mod overlay;
 mod pages;
 mod show;
@@ -158,6 +159,11 @@ pub enum Ed {
     Pad,
     Compare,
     ClearInk,
+    /// Which of the tools in the Tools tab.
+    Pick(usize),
+    Focus,
+    Recenter,
+    Reframe,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum ShowAct {
@@ -182,6 +188,7 @@ pub const D_PAD: u32 = 9;
 pub const D_CROP: u32 = 10;
 pub const D_BRUSH: u32 = 11;
 pub const D_LOOK: u32 = 12;
+pub const D_CAM: u32 = 13;
 
 pub enum Page {
     Grid(Box<GridView>),
@@ -688,7 +695,7 @@ impl App {
                     self.viewer = Some(v);
                 }
             }
-            D_DIAL | D_PAD | D_CROP | D_BRUSH | D_LOOK => {
+            D_DIAL | D_PAD | D_CROP | D_BRUSH | D_LOOK | D_CAM => {
                 if let Some(mut e) = self.editor.take() {
                     e.drag(self, id, d);
                     self.editor = Some(e);

@@ -11,6 +11,8 @@ struct Photo {
     a3: vec4f, // definition, noise reduction, vignette, look strength
     fx: vec4f, // grain, halation, bloom, seed
     dim: vec4f, // source w, h, background alpha, output aspect
+    cam: vec4f, // camera shift x, y, towards the scene, nearness that stays in place
+    lens: vec4f, // blur radius as a part of the short side, nearness in focus
 };
 @group(0) @binding(0) var<uniform> p: Photo;
 @group(1) @binding(0) var src: texture_2d<f32>;
@@ -18,6 +20,7 @@ struct Photo {
 @group(1) @binding(2) var glow: texture_2d<f32>;  // blurred highlights
 @group(1) @binding(3) var look: texture_3d<f32>;
 @group(1) @binding(4) var smp: sampler;
+@group(1) @binding(5) var near: texture_2d<f32>; // 0 far .. 1 close
 
 struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) world: vec2f };
 
@@ -95,9 +98,62 @@ fn tone_base(b_in: f32) -> f32 {
     return clamp(b, 0.0, 1.0);
 }
 
+// Where the photo point seen at `o` lies once the camera has moved: the first surface,
+// nearest first, that the line of sight meets.
+fn parallax(o: vec2f) -> vec2f {
+    let q = o - 0.5;
+    var last = 1.0; var last_h = 0.0; var at = o;
+    for (var i = 0; i <= 40; i++) {
+        let d = 1.0 - f32(i) / 40.0;
+        let e = d - p.cam.w;
+        let x = 0.5 + (q - p.cam.xy * e) / (1.0 + p.cam.z * e);
+        let gap = textureSampleLevel(near, smp, x, 0.0).r - d;
+        if (gap >= 0.0) {
+            // Between the last two steps, by where the lines cross.
+            let t = select(gap / (gap - last_h), 0.0, i == 0);
+            let f = mix(d, last, clamp(t, 0.0, 1.0)) - p.cam.w;
+            return 0.5 + (q - p.cam.xy * f) / (1.0 + p.cam.z * f);
+        }
+        last = d; last_h = gap; at = x;
+    }
+    return at;
+}
+
+fn confusion(d: f32) -> f32 {
+    // A little depth around the subject stays sharp.
+    let e = abs(d - p.lens.y);
+    return clamp((e - 0.05) * 2.4, 0.0, 1.0) * p.lens.x;
+}
+// Lens blur: what is out of focus spreads into a disc; bright spots keep their light.
+fn bokeh(s: vec2f, lod: f32) -> vec3f {
+    let short = min(p.dim.x, p.dim.y);
+    let d0 = textureSampleLevel(near, smp, s, 0.0).r;
+    let c0 = confusion(d0);
+    let big = p.lens.x * short;
+    let l = clamp(log2(max(big * 0.24, 1.0)) - 0.6, lod, 5.0);
+    var sum = textureSampleLevel(src, smp, s, lod).rgb; var n = 1.0;
+    let turn = hash(s * p.dim.xy) * 6.2831853;
+    for (var i = 0; i < 72; i++) {
+        let r = sqrt((f32(i) + 0.5) / 72.0) * big;
+        let a = f32(i) * 2.3999632 + turn * 0.12;
+        let q = s + vec2f(cos(a), sin(a)) * r / p.dim.xy;
+        let d = textureSampleLevel(near, smp, q, 0.0).r;
+        var c = confusion(d);
+        // What lies behind must not run over what is in front of it.
+        if (d < d0) { c = min(c, c0 * 2.0); }
+        let w = smoothstep(r - big * 0.09 - 0.5, r + big * 0.04 + 0.5, c * short);
+        // Small discs read finer levels, so nothing sharp turns soft.
+        let g = textureSampleLevel(src, smp, q, min(l, max(log2(max(c * short * 0.24, 1.0)) - 0.6, lod))).rgb;
+        let k = w * (1.0 + 5.0 * smoothstep(0.80, 1.0, luma(g)));
+        sum += g * k; n += k;
+    }
+    return mix(textureSampleLevel(src, smp, s, lod).rgb, sum / n, smoothstep(0.0, 1.5, max(c0 * short, n * 0.02 * big)));
+}
+
 fn develop(s: vec2f, out_uv: vec2f, lod: f32) -> vec3f {
     let texel = exp2(lod) / p.dim.xy;
     var c = textureSampleLevel(src, smp, s, lod).rgb;
+    if (p.lens.x > 0.0) { c = bokeh(s, lod); }
     let nr = p.a3.y; let sharp = p.a2.w;
     if (nr > 0.0 || sharp != 0.0) {
         var sum = c; var wsum = 1.0; var avg = c;
@@ -214,7 +270,9 @@ fn fs(i: VOut) -> @location(0) vec4f {
     let e = (abs(s - 0.5) - 0.5) * p.dim.xy;
     let inside = clamp(0.5 - max(e.x, e.y), 0.0, 1.0);
     if (a <= 0.0 || (inside <= 0.0 && p.dim.z <= 0.0)) { discard; }
-    let c = develop(clamp(s, vec2f(0.0), vec2f(1.0)), i.uv, lod);
+    var at = clamp(s, vec2f(0.0), vec2f(1.0));
+    if (any(p.cam.xyz != vec3f(0.0))) { at = 1.0 - abs(1.0 - abs(parallax(at))); } // beyond the rim: mirrored
+    let c = develop(at, i.uv, lod);
     let dither = (hash(i.pos.xy) - 0.5) / 255.0;
     a *= max(inside, p.dim.z);
     return vec4f(clamp((c + dither) * inside, vec3f(0.0), vec3f(1.0)) * a, a);
