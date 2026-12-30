@@ -1,0 +1,349 @@
+//! Non-destructive editing: a `Recipe` describes every change; the original is never touched.
+pub mod auto;
+pub mod fill;
+pub mod look;
+
+use crate::gfx::{IDENTITY, Image, PhotoParams};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum Adj {
+    Exposure, Brilliance, Highlights, Shadows, Contrast, Brightness, BlackPoint, Saturation, Vibrance,
+    Warmth, Tint, Sharpness, Definition, Noise, Vignette, Grain, Bloom, Halation,
+}
+impl Adj {
+    pub const COUNT: usize = 18;
+    pub const ALL: [Adj; Self::COUNT] = [
+        Adj::Exposure, Adj::Brilliance, Adj::Highlights, Adj::Shadows, Adj::Contrast, Adj::Brightness, Adj::BlackPoint, Adj::Saturation, Adj::Vibrance,
+        Adj::Warmth, Adj::Tint, Adj::Sharpness, Adj::Definition, Adj::Noise, Adj::Vignette, Adj::Grain, Adj::Bloom, Adj::Halation,
+    ];
+    /// Icon, English, Indonesian.
+    pub fn info(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Adj::Exposure => ("plus_slash_minus", "Exposure", "Pajanan"),
+            Adj::Brilliance => ("sun_haze", "Brilliance", "Kecemerlangan"),
+            Adj::Highlights => ("circle_righthalf_fill", "Highlights", "Sorotan"),
+            Adj::Shadows => ("circle_lefthalf_fill", "Shadows", "Bayangan"),
+            Adj::Contrast => ("circle_lefthalf_fill", "Contrast", "Kontras"),
+            Adj::Brightness => ("sun_max", "Brightness", "Kecerahan"),
+            Adj::BlackPoint => ("circle_fill", "Black Point", "Titik Hitam"),
+            Adj::Saturation => ("circle_grid_hex", "Saturation", "Saturasi"),
+            Adj::Vibrance => ("rays", "Vibrance", "Kehidupan"),
+            Adj::Warmth => ("thermometer", "Warmth", "Kehangatan"),
+            Adj::Tint => ("drop", "Tint", "Rona"),
+            Adj::Sharpness => ("triangle", "Sharpness", "Ketajaman"),
+            Adj::Definition => ("square_stack_3d_up", "Definition", "Definisi"),
+            Adj::Noise => ("circle_grid_hex", "Noise Reduction", "Reduksi Derau"),
+            Adj::Vignette => ("viewfinder", "Vignette", "Vinyet"),
+            Adj::Grain => ("film", "Grain", "Butiran"),
+            Adj::Bloom => ("sparkles", "Glow", "Pendar"),
+            Adj::Halation => ("flame", "Halation", "Halasi"),
+        }
+    }
+    /// Sliders that only make sense from zero upwards.
+    pub fn one_sided(self) -> bool {
+        matches!(self, Adj::Sharpness | Adj::Definition | Adj::Noise | Adj::Grain | Adj::Bloom | Adj::Halation)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Debug)]
+pub struct Crop {
+    /// Centre and size, as fractions of the turned image.
+    pub cx: f32,
+    pub cy: f32,
+    pub w: f32,
+    pub h: f32,
+    pub turns: u8, // quarter turns counter-clockwise
+    pub flip: bool,
+    pub angle: f32, // degrees
+    pub vert: f32,
+    pub horz: f32,
+}
+impl Default for Crop {
+    fn default() -> Self {
+        Crop { cx: 0.5, cy: 0.5, w: 1.0, h: 1.0, turns: 0, flip: false, angle: 0.0, vert: 0.0, horz: 0.0 }
+    }
+}
+
+type M3 = [[f32; 3]; 3];
+pub fn mul(a: M3, b: M3) -> M3 {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+pub fn apply(m: &M3, x: f32, y: f32) -> (f32, f32) {
+    let r = |i: usize| m[i][0] * x + m[i][1] * y + m[i][2];
+    let z = r(2);
+    (r(0) / z, r(1) / z)
+}
+
+impl Crop {
+    /// Size of the image after quarter turns.
+    pub fn turned(&self, w: f32, h: f32) -> (f32, f32) {
+        if self.turns % 2 == 1 { (h, w) } else { (w, h) }
+    }
+    /// Homography from crop uv (0..1) to source uv, for a source of `w` x `h` pixels.
+    pub fn matrix(&self, w: f32, h: f32) -> M3 {
+        let (tw, th) = self.turned(w, h);
+        let size = [[self.w * tw, 0.0, -0.5 * self.w * tw], [0.0, self.h * th, -0.5 * self.h * th], [0.0, 0.0, 1.0]];
+        let k = 0.55 / tw.max(th);
+        let persp = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [self.horz * k, self.vert * k, 1.0]];
+        let (s, c) = (-self.angle).to_radians().sin_cos();
+        let rot = [[c, -s, self.cx * tw], [s, c, self.cy * th], [0.0, 0.0, 1.0]];
+        let norm = [[1.0 / tw, 0.0, 0.0], [0.0, 1.0 / th, 0.0], [0.0, 0.0, 1.0]];
+        let mut m = mul(norm, mul(rot, mul(persp, size)));
+        // Undo the turns: display uv -> source uv.
+        for _ in 0..self.turns % 4 {
+            m = mul([[0.0, -1.0, 1.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], m);
+        }
+        if self.flip {
+            m = mul([[-1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], m);
+        }
+        m
+    }
+    fn inside(&self, w: f32, h: f32) -> bool {
+        let m = self.matrix(w, h);
+        [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|&(u, v)| {
+            let z = m[2][0] * u + m[2][1] * v + m[2][2];
+            let (x, y) = apply(&m, u, v);
+            z > 0.05 && (-1e-3..=1.001).contains(&x) && (-1e-3..=1.001).contains(&y)
+        })
+    }
+    /// Shrinks (and if needed recentres) the frame until no empty corner shows.
+    pub fn constrain(&mut self, w: f32, h: f32) {
+        self.cx = self.cx.clamp(0.02, 0.98);
+        self.cy = self.cy.clamp(0.02, 0.98);
+        if self.inside(w, h) {
+            return;
+        }
+        let want = *self;
+        let mut best = Crop { w: 0.0, ..want };
+        // Trade a small shift towards the centre against the size that fits there.
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let mut c = want;
+            c.cx += (0.5 - c.cx) * t;
+            c.cy += (0.5 - c.cy) * t;
+            let (mut lo, mut hi) = (0.0, 1.0);
+            for _ in 0..14 {
+                let m = (lo + hi) * 0.5;
+                let q = Crop { w: want.w * m, h: want.h * m, ..c };
+                if q.inside(w, h) { lo = m } else { hi = m }
+            }
+            c.w = want.w * lo;
+            c.h = want.h * lo;
+            if c.w > best.w * 1.01 {
+                best = c;
+            }
+        }
+        if best.w > 0.0 {
+            *self = best;
+        }
+    }
+    pub fn is_identity(&self) -> bool {
+        *self == Crop::default()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct Stroke {
+    pub tool: u8, // 0 pen, 1 marker, 2 pencil, 3 heal
+    pub color: [f32; 4],
+    pub width: f32, // fraction of the source width
+    pub pts: Vec<[f32; 2]>, // source uv
+}
+
+/// Changes to the pixels themselves, replayed in order on the original.
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub enum PixelOp {
+    Heal(Stroke),
+    Extend([f32; 4]),
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+pub struct Recipe {
+    pub adj: [f32; Adj::COUNT],
+    pub auto: f32,
+    pub look: String,
+    pub look_amount: f32,
+    pub tone: f32,
+    pub color: f32,
+    pub crop: Crop,
+    pub ops: Vec<PixelOp>,
+    pub marks: Vec<Stroke>,
+}
+impl Default for Recipe {
+    fn default() -> Self {
+        Recipe { adj: [0.0; Adj::COUNT], auto: 0.0, look: String::new(), look_amount: 1.0, tone: 0.0, color: 0.0, crop: Crop::default(), ops: vec![], marks: vec![] }
+    }
+}
+
+impl Recipe {
+    pub fn is_empty(&self) -> bool {
+        let look_off = self.look.is_empty() && self.tone == 0.0 && self.color == 0.0;
+        self.adj == [0.0; Adj::COUNT] && look_off && self.crop.is_identity() && self.ops.is_empty() && self.marks.is_empty()
+    }
+    pub fn look(&self) -> look::Look {
+        *look::find(&self.look).unwrap_or(&look::NEUTRAL)
+    }
+    /// Shader input. `w`, `h` is the size of the source after pixel operations.
+    pub fn params(&self, w: f32, h: f32) -> PhotoParams {
+        let g = |a: Adj| self.adj[a as usize];
+        let l = self.look();
+        let k = self.look_amount;
+        let on = !self.look.is_empty() || self.tone != 0.0 || self.color != 0.0;
+        PhotoParams {
+            h: if self.crop.is_identity() { IDENTITY } else { self.crop.matrix(w, h) },
+            exposure: g(Adj::Exposure),
+            brilliance: g(Adj::Brilliance),
+            highlights: g(Adj::Highlights),
+            shadows: g(Adj::Shadows),
+            contrast: g(Adj::Contrast),
+            brightness: g(Adj::Brightness),
+            black_point: g(Adj::BlackPoint),
+            saturation: g(Adj::Saturation),
+            vibrance: g(Adj::Vibrance),
+            warmth: g(Adj::Warmth),
+            tint: g(Adj::Tint),
+            sharpness: g(Adj::Sharpness),
+            definition: g(Adj::Definition),
+            noise: g(Adj::Noise),
+            vignette: g(Adj::Vignette) + l.vignette * k,
+            look: if on { k } else { 0.0 },
+            grain: (g(Adj::Grain) + l.grain * k).min(1.2),
+            halation: g(Adj::Halation) + l.halation * k,
+            bloom: g(Adj::Bloom) + l.bloom * k,
+        }
+    }
+    /// Pixel size of the finished picture.
+    pub fn output(&self, w: u32, h: u32) -> (u32, u32) {
+        let (tw, th) = self.crop.turned(w as f32, h as f32);
+        (((tw * self.crop.w).round() as u32).max(1), ((th * self.crop.h).round() as u32).max(1))
+    }
+    /// Replays pixel operations on a source image of any resolution.
+    pub fn run_ops(&self, img: Image) -> Image {
+        self.ops.iter().fold(img, |img, op| run_op(img, op))
+    }
+}
+
+pub fn run_op(mut img: Image, op: &PixelOp) -> Image {
+    match op {
+        PixelOp::Heal(s) => {
+            let m = stroke_mask(s, img.w, img.h);
+            fill::fill(&mut img, &m);
+            img
+        }
+        PixelOp::Extend(by) => fill::extend(&img, *by),
+    }
+}
+
+/// Coverage of a brush stroke, 0..=255, with a soft rim.
+pub fn stroke_mask(s: &Stroke, w: u32, h: u32) -> Vec<u8> {
+    let mut m = vec![0u8; (w * h) as usize];
+    let r = (s.width * w as f32 * 0.5).max(1.5);
+    let soft = (r * 0.15).max(1.0);
+    let pts: Vec<(f32, f32)> = s.pts.iter().map(|p| (p[0] * w as f32, p[1] * h as f32)).collect();
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], *pts.get(i + 1).unwrap_or(&pts[i]));
+        let e = r + soft;
+        let lim = |v: f32, n: u32| v.clamp(0.0, n as f32) as u32;
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let l2 = (dx * dx + dy * dy).max(1e-6);
+        for y in lim(a.1.min(b.1) - e, h)..lim(a.1.max(b.1) + e + 1.0, h) {
+            for x in lim(a.0.min(b.0) - e, w)..lim(a.0.max(b.0) + e + 1.0, w) {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let t = (((px - a.0) * dx + (py - a.1) * dy) / l2).clamp(0.0, 1.0);
+                let d = (px - a.0 - dx * t).hypot(py - a.1 - dy * t);
+                let c = ((r + soft - d) / soft).clamp(0.0, 1.0) * 255.0;
+                let o = &mut m[(y * w + x) as usize];
+                *o = (*o).max(c as u8);
+            }
+        }
+    }
+    m
+}
+
+/// Paints markup strokes onto a finished image. `to_out` maps source uv to output uv.
+pub fn draw_marks(img: &mut Image, marks: &[Stroke], crop_w: f32, to_out: impl Fn(f32, f32) -> (f32, f32)) {
+    for s in marks {
+        let mut t = s.clone();
+        for p in &mut t.pts {
+            let q = to_out(p[0], p[1]);
+            *p = [q.0, q.1];
+        }
+        t.width = s.width / crop_w.max(0.01);
+        let m = stroke_mask(&t, img.w, img.h);
+        for (p, a) in img.px.chunks_exact_mut(4).zip(m) {
+            let a = a as f32 / 255.0 * s.color[3];
+            for c in 0..3 {
+                let v = p[c] as f32;
+                // The marker multiplies, like ink on paper.
+                let ink = if s.tool == 1 { v * s.color[c] } else { s.color[c] * 255.0 };
+                p[c] = (v + (ink - v) * a + 0.5) as u8;
+            }
+        }
+    }
+}
+
+pub fn invert(m: &M3) -> M3 {
+    let c = |a: usize, b: usize, d: usize, e: usize| m[a][b] * m[d][e] - m[a][e] * m[d][b];
+    let adj = [
+        [c(1, 1, 2, 2), -c(0, 1, 2, 2), c(0, 1, 1, 2)],
+        [-c(1, 0, 2, 2), c(0, 0, 2, 2), -c(0, 0, 1, 2)],
+        [c(1, 0, 2, 1), -c(0, 0, 2, 1), c(0, 0, 1, 1)],
+    ];
+    let det = m[0][0] * adj[0][0] + m[0][1] * adj[1][0] + m[0][2] * adj[2][0];
+    let k = if det.abs() < 1e-12 { 0.0 } else { 1.0 / det };
+    adj.map(|r| r.map(|v| v * k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn near(a: (f32, f32), b: (f32, f32)) -> bool {
+        (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3
+    }
+    #[test]
+    fn identity_crop_maps_corners() {
+        let m = Crop::default().matrix(400.0, 300.0);
+        for p in [(0.0, 0.0), (1.0, 0.0), (0.3, 0.7), (1.0, 1.0)] {
+            assert!(near(apply(&m, p.0, p.1), p));
+        }
+    }
+    #[test]
+    fn quarter_turn_goes_counter_clockwise() {
+        // After one turn left, the top-left of the screen shows the source's top-right.
+        let m = Crop { turns: 1, ..Default::default() }.matrix(400.0, 300.0);
+        assert!(near(apply(&m, 0.0, 0.0), (1.0, 0.0)));
+        assert!(near(apply(&m, 1.0, 0.0), (1.0, 1.0)));
+        let four = Crop { turns: 4, ..Default::default() }.matrix(400.0, 300.0);
+        assert!(near(apply(&four, 0.2, 0.9), (0.2, 0.9)));
+    }
+    #[test]
+    fn straighten_never_shows_empty_corners() {
+        for angle in [-45.0, -12.0, 3.0, 30.0] {
+            for (vert, horz) in [(0.0, 0.0), (0.7, -0.4), (-1.0, 1.0)] {
+                for turns in 0..4 {
+                    let mut c = Crop { angle, vert, horz, turns, cx: 0.7, ..Default::default() };
+                    c.constrain(4000.0, 3000.0);
+                    assert!(c.inside(4000.0, 3000.0), "{c:?}");
+                    assert!(c.w > 0.15, "{c:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn inverse_round_trips() {
+        let m = Crop { angle: 13.0, vert: 0.3, horz: -0.2, w: 0.5, h: 0.6, turns: 3, flip: true, ..Default::default() }.matrix(800.0, 600.0);
+        let i = invert(&m);
+        let p = apply(&m, 0.25, 0.8);
+        assert!(near(apply(&i, p.0, p.1), (0.25, 0.8)));
+    }
+    #[test]
+    fn recipe_survives_json() {
+        let mut r = Recipe { look: "sierra".into(), ..Default::default() };
+        r.ops.push(PixelOp::Extend([0.1, 0.0, 0.1, 0.0]));
+        assert!(!r.is_empty() && Recipe::default().is_empty());
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<Recipe>(&s).unwrap(), r);
+    }
+}

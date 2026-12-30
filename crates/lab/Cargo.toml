@@ -1,0 +1,11 @@
+[package]
+name = "lumina-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumina.workspace = true
+anyhow.workspace = true
+wgpu.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

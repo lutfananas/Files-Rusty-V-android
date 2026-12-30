@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = ["crates/lumina", "crates/lab"]
+
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+lumina = { path = "crates/lumina" }
+anyhow = "1"
+log = "0.4"
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "gles"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "abort"
+
+# Image work is unusable without optimisation, even in debug builds.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
