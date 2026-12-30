@@ -8,6 +8,8 @@ pub struct Media {
     pub video: bool,
     /// Milliseconds since 1970, UTC.
     pub taken: i64,
+    /// The system knows no date; `taken` is only the file's.
+    pub undated: bool,
     pub added: i64,
     /// Upright size in pixels.
     pub w: u32,

@@ -212,10 +212,12 @@ enum Mode {
     Dead,
 }
 struct Touch {
+    /// Seconds the finger has rested, in drawn time: when frames are late, a waiting
+    /// finger-up must not turn into a hold.
+    held: f32,
     pts: Vec<(i32, f32, f32)>,
     mode: Mode,
     start: (f32, f32),
-    t0: f64,
     last: (f32, f32),
     long: Option<Act>,
     vs: Option<u32>,
@@ -331,7 +333,7 @@ impl App {
             toast: None,
             query: String::new(),
             typing: false,
-            touch: Touch { pts: vec![], mode: Mode::Idle, start: (0.0, 0.0), t0: 0.0, last: (0.0, 0.0), long: None, vs: None, hs: None, drag: None, track: Tracker::default(), pinch: (1.0, 0.0, 0.0) },
+            touch: Touch { pts: vec![], mode: Mode::Idle, start: (0.0, 0.0), held: 0.0, last: (0.0, 0.0), long: None, vs: None, hs: None, drag: None, track: Tracker::default(), pinch: (1.0, 0.0, 0.0) },
             scrub: Spring::new(0.0, 0.3, 0.9),
             done: Inbox::default(),
             access,
@@ -466,7 +468,7 @@ impl App {
         let tc = &mut self.touch;
         tc.start = (x, y);
         tc.last = (x, y);
-        tc.t0 = t;
+        tc.held = 0.0;
         tc.mode = Mode::Pending;
         tc.track.clear();
         tc.track.push(t, x, y);
@@ -1109,8 +1111,9 @@ impl App {
         self.ui.time = now;
         self.poll();
         // Long press.
+        self.touch.held += self.ui.dt;
         if self.touch.mode == Mode::Pending && self.touch.long.is_some() {
-            if now - self.touch.t0 > 0.36 {
+            if self.touch.held > 0.36 {
                 let a = self.touch.long.take().unwrap();
                 self.touch.mode = Mode::Dead;
                 self.release_press();

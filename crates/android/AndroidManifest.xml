@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.lumina.photos">
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
+    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <!-- Lets the owner allow deleting without a confirmation each time, in the system settings. -->
+    <uses-permission android:name="android.permission.MANAGE_MEDIA" />
+    <uses-feature android:name="android.hardware.vulkan.level" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:appCategory="image"
+        android:enableOnBackInvokedCallback="false"
+        android:extractNativeLibs="false"
+        android:hasCode="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Lumina Photos"
+        android:largeHeap="true"
+        android:supportsRtl="false"
+        android:theme="@style/App">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection|colorMode"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize|stateHidden">
+            <meta-data android:name="android.app.lib_name" android:value="lumina_android" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.APP_GALLERY" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

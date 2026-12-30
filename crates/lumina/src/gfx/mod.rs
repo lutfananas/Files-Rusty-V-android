@@ -537,17 +537,28 @@ impl Canvas {
             Align::Center => r.cx() - w / 2.0,
             Align::Right => r.right() - w,
         };
-        self.draw_layout(&l, x, r.y, c);
+        if al == Align::Center && l.lines.len() > 1 {
+            // Each line is centred on its own.
+            for (i, (from, lw)) in l.lines.iter().enumerate() {
+                let to = l.lines.get(i + 1).map_or(l.glyphs.len(), |n| n.0);
+                self.draw_glyphs(&l, *from..to, r.cx() - lw / 2.0 / self.scale, r.y, c);
+            }
+        } else {
+            self.draw_layout(&l, x, r.y, c);
+        }
         l.h / self.scale
     }
     fn draw_layout(&mut self, l: &Rc<Layout>, x: f32, y: f32, c: Color) {
+        self.draw_glyphs(l, 0..l.glyphs.len(), x, y, c);
+    }
+    fn draw_glyphs(&mut self, l: &Rc<Layout>, part: std::ops::Range<usize>, x: f32, y: f32, c: Color) {
         let o = self.px(rect(x, y, 0.0, 0.0));
         let s = self.st.s;
         let (ox, oy) = if s == 1.0 { (o[0].round(), o[1].round()) } else { (o[0], o[1]) };
         if oy > self.st.clip[1] + self.st.clip[3] || oy + l.h * s < self.st.clip[1] {
             return;
         }
-        for &(key, gx, gy) in &l.glyphs {
+        for &(key, gx, gy) in &l.glyphs[part] {
             let Some(g) = self.text.glyph(key) else { continue };
             let mut q = self.base(Rect::default(), 0.0, if g.color { 2.0 } else { 1.0 }, c);
             q.rect = [ox + (gx + g.left) * s, oy + (gy - g.top) * s, g.w * s, g.h * s];
@@ -628,6 +639,7 @@ struct Targets {
 
 pub struct Renderer {
     pub dev: Device,
+    pub adapter: wgpu::Adapter,
     tiers: [Tier; 2],
     atlas: wgpu::Texture,
     color_atlas: wgpu::Texture,
@@ -802,6 +814,7 @@ impl Renderer {
             targets: None,
             frame: 1,
             dev,
+            adapter,
         })
     }
 

@@ -10,6 +10,7 @@ use std::path::Path;
 pub enum Done {
     Media(Vec<Media>, Vec<Media>),
     Facts(u64, Option<Facts>),
+    Dates(Vec<(u64, i64)>),
     Meta(u64, Meta),
     Saved(Result<(u64, Edit), String>),
     Say(String),
@@ -92,6 +93,15 @@ impl App {
                         self.indexer.save(&self.lib, &self.ui.plat.data_dir());
                     }
                 }
+                Done::Dates(v) => {
+                    let found = v.iter().any(|d| d.1 != 0);
+                    self.lib.index.dates.extend(v);
+                    self.indexer.since_save += 1;
+                    if found {
+                        let (all, trash) = (self.lib.all.clone(), self.lib.trash.clone());
+                        self.arrange(all, trash);
+                    }
+                }
                 Done::Meta(id, m) => {
                     self.metas.insert(id, m);
                 }
@@ -170,8 +180,8 @@ impl App {
         let before: HashMap<u64, (i64, u64)> = if same { self.lib.all.iter().map(|m| (m.id, (m.added, m.size))).collect() } else { HashMap::new() };
         let unchanged = same && all.iter().all(|m| before.get(&m.id) == Some(&(m.added, m.size)));
         if !unchanged {
-            self.lib.set_media(all, trash);
-            self.ver += 1;
+            self.arrange(all, trash);
+            self.find_dates();
             let seen = &self.lib.index.seen;
             // Newest first: those are the ones people look for.
             self.indexer.queue = self.lib.all.iter().filter(|m| !m.video && !seen.contains_key(&m.id)).map(|m| m.id).collect();
@@ -185,6 +195,25 @@ impl App {
         self.loaded = true;
         if std::mem::take(&mut self.reload_again) {
             self.reload();
+        }
+    }
+
+    fn arrange(&mut self, mut all: Vec<Media>, trash: Vec<Media>) {
+        for m in all.iter_mut().filter(|m| m.undated) {
+            if let Some(t) = self.lib.index.dates.get(&m.id).filter(|t| **t != 0) {
+                m.taken = t - self.lib.offset;
+            }
+        }
+        self.lib.set_media(all, trash);
+        self.ver += 1;
+    }
+    /// Copied and restored photos often have a date only inside the file.
+    fn find_dates(&mut self) {
+        let dates = &self.lib.index.dates;
+        let v: Vec<Media> = self.lib.all.iter().filter(|m| m.undated && !m.video && !dates.contains_key(&m.id)).cloned().collect();
+        if !v.is_empty() {
+            let plat = self.ui.plat.clone();
+            self.job(false, move || Done::Dates(v.iter().map(|m| (m.id, plat.head(m, EXIF_BYTES).and_then(|h| meta::read(&h).taken).unwrap_or(0))).collect()));
         }
     }
 

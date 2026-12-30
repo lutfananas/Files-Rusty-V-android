@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/lumina", "crates/lab"]
+members = ["crates/lumina", "crates/lab", "crates/android", "xtask"]
+default-members = ["crates/lumina", "crates/lab"]
 
 
 [workspace.package]

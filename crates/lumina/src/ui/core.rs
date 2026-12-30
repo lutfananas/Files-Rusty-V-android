@@ -522,6 +522,11 @@ impl Ui {
         self.gpu.forget_thumb(id);
         self.pics.have.retain(|k, _| k.0 != id);
         self.failed.remove(&id);
+        self.pics.failed.remove(&id);
+    }
+    /// Memory is short: big pictures go, they load again in a moment.
+    pub fn trim(&mut self) {
+        self.pics.have.clear();
     }
 
     // -- widgets --------------------------------------------------------------

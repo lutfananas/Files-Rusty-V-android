@@ -4,6 +4,8 @@ use std::io::Cursor;
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Meta {
+    /// When it was taken, in the local time of the place, as if that were UTC.
+    pub taken: Option<i64>,
     pub camera: String,
     pub lens: String,
     pub iso: String,
@@ -42,7 +44,14 @@ pub fn read(head: &[u8]) -> Meta {
     let (make, model) = (text(Tag::Make), text(Tag::Model));
     let camera = if make.is_empty() || model.to_lowercase().starts_with(&make.to_lowercase()) { model } else { format!("{make} {model}") };
     let place = geo(Tag::GPSLatitude, Tag::GPSLatitudeRef, "S").zip(geo(Tag::GPSLongitude, Tag::GPSLongitudeRef, "W"));
+    let stamp = text(Tag::DateTimeOriginal);
+    let n: Vec<i64> = stamp.split([':', ' ', '-']).filter_map(|p| p.trim().parse().ok()).collect();
+    let taken = match n[..] {
+        [y, m, d, h, i, s] if (1970..2200).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) && h < 24 && i < 60 && s < 61 => Some(((crate::util::days(y, m, d) * 24 + h) * 60 + i) * 60_000 + s * 1000),
+        _ => None,
+    };
     Meta {
+        taken,
         camera,
         lens: text(Tag::LensModel),
         iso: num(Tag::PhotographicSensitivity).map(|v| format!("ISO {v:.0}")).unwrap_or_default(),

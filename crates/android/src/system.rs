@@ -1,0 +1,748 @@
+//! `Platform` on Android: MediaStore, permissions, sharing, the keyboard and the device lock.
+use crate::jvm::{Env, Jvm, Obj, call, new, obj, service, sobj, str, strings, text};
+use crate::video::Clip;
+use android_activity::{AndroidApp, AndroidAppWaker, WindowManagerFlags};
+use anyhow::{Result, anyhow, ensure};
+use jni::objects::{GlobalRef, JObject, JValue};
+use lumina::gfx::Image;
+use lumina::platform::{Access, Haptic, Media, Platform, Video};
+use lumina::ui::Insets;
+use lumina::util::tr;
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+
+const PACKAGE: &str = "app.lumina.photos";
+const IMAGES: &str = "content://media/external/images/media";
+const VIDEOS: &str = "content://media/external/video/media";
+const PERMS: [&str; 4] = ["android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_VISUAL_USER_SELECTED", "android.permission.ACCESS_MEDIA_LOCATION"];
+const GRANT_READ: i32 = 1;
+
+pub struct System {
+    pub app: AndroidApp,
+    pub jvm: Arc<Jvm>,
+    pub waker: AndroidAppWaker,
+    pub sdk: i32,
+    /// The library changed behind the app's back.
+    pub reload: AtomicBool,
+    field: Mutex<Option<GlobalRef>>,
+    typed: Arc<Mutex<Option<(String, bool)>>>,
+    pub typing: AtomicBool,
+    reading: Arc<AtomicBool>,
+    pub insets: Arc<Mutex<[i32; 3]>>,
+    insets_busy: Arc<AtomicBool>,
+    bars: AtomicU8,
+    awake: AtomicBool,
+}
+
+fn uri<'a>(env: &mut Env<'a>, m: &Media) -> Result<Obj<'a>> {
+    let s = str(env, &format!("{}/{}", if m.video { VIDEOS } else { IMAGES }, m.id))?;
+    sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
+}
+fn parse<'a>(env: &mut Env<'a>, s: &str) -> Result<Obj<'a>> {
+    let s = crate::jvm::str(env, s)?;
+    sobj(env, "android/net/Uri", "parse", "(Ljava/lang/String;)Landroid/net/Uri;", &[(&s).into()])
+}
+fn resolver<'a>(env: &mut Env<'a>, act: &Obj) -> Result<Obj<'a>> {
+    obj(env, act, "getContentResolver", "()Landroid/content/ContentResolver;", &[])
+}
+fn granted(env: &mut Env, act: &Obj, perm: &str) -> Result<bool> {
+    let p = str(env, perm)?;
+    Ok(call(env, act, "checkSelfPermission", "(Ljava/lang/String;)I", &[(&p).into()])?.i()? == 0)
+}
+fn clear(env: &mut Env) {
+    let _ = env.exception_clear();
+}
+fn open_fd(env: &mut Env, act: &Obj, u: &Obj, mode: &str) -> Result<File> {
+    let r = resolver(env, act)?;
+    let mode = str(env, mode)?;
+    let p = obj(env, &r, "openFileDescriptor", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;", &[u.into(), (&mode).into()])?;
+    ensure!(!p.is_null(), "no descriptor");
+    let fd = call(env, &p, "detachFd", "()I", &[])?.i()?;
+    // SAFETY: detachFd hands the descriptor over to us.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn put(env: &mut Env, v: &Obj, key: &str, val: &str) -> Result<()> {
+    let (k, s) = (str(env, key)?, str(env, val)?);
+    call(env, v, "put", "(Ljava/lang/String;Ljava/lang/String;)V", &[(&k).into(), (&s).into()])?;
+    Ok(())
+}
+fn intent<'a>(env: &mut Env<'a>, action: &str) -> Result<Obj<'a>> {
+    let a = str(env, action)?;
+    new(env, "android/content/Intent", "(Ljava/lang/String;)V", &[(&a).into()])
+}
+fn start(env: &mut Env, act: &Obj, i: &Obj, title: Option<&str>) -> Result<()> {
+    call(env, i, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(GRANT_READ)])?;
+    let sig = "(Landroid/content/Intent;)V";
+    match title {
+        Some(t) => {
+            let t = str(env, t)?;
+            let c = sobj(env, "android/content/Intent", "createChooser", "(Landroid/content/Intent;Ljava/lang/CharSequence;)Landroid/content/Intent;", &[i.into(), (&t).into()])?;
+            call(env, act, "startActivity", sig, &[(&c).into()])?;
+        }
+        None => {
+            call(env, act, "startActivity", sig, &[i.into()])?;
+        }
+    }
+    Ok(())
+}
+fn common_type(items: &[Media]) -> &'static str {
+    match (items.iter().any(|m| m.video), items.iter().any(|m| !m.video)) {
+        (true, false) => "video/*",
+        (false, _) => "image/*",
+        _ => "*/*",
+    }
+}
+
+// ------------------------------------------------------------------ native decoding
+#[repr(C)]
+struct AImageDecoder {
+    _p: [u8; 0],
+}
+#[link(name = "jnigraphics")]
+unsafe extern "C" {
+    fn AImageDecoder_createFromFd(fd: i32, out: *mut *mut AImageDecoder) -> i32;
+    fn AImageDecoder_delete(d: *mut AImageDecoder);
+    fn AImageDecoder_getHeaderInfo(d: *const AImageDecoder) -> *const c_void;
+    fn AImageDecoderHeaderInfo_getWidth(i: *const c_void) -> i32;
+    fn AImageDecoderHeaderInfo_getHeight(i: *const c_void) -> i32;
+    fn AImageDecoder_setAndroidBitmapFormat(d: *mut AImageDecoder, f: i32) -> i32;
+    fn AImageDecoder_setDataSpace(d: *mut AImageDecoder, s: i32) -> i32;
+    fn AImageDecoder_setTargetSize(d: *mut AImageDecoder, w: i32, h: i32) -> i32;
+    fn AImageDecoder_getMinimumStride(d: *mut AImageDecoder) -> usize;
+    fn AImageDecoder_decodeImage(d: *mut AImageDecoder, px: *mut c_void, stride: usize, size: usize) -> i32;
+    fn AndroidBitmap_getInfo(env: *mut c_void, bmp: *mut c_void, info: *mut BitmapInfo) -> i32;
+    fn AndroidBitmap_lockPixels(env: *mut c_void, bmp: *mut c_void, px: *mut *mut c_void) -> i32;
+    fn AndroidBitmap_unlockPixels(env: *mut c_void, bmp: *mut c_void) -> i32;
+}
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    w: u32,
+    h: u32,
+    stride: u32,
+    format: i32,
+    flags: u32,
+}
+const RGBA_8888: i32 = 1;
+const SRGB: i32 = 142_671_872;
+
+/// Decodes upright into sRGB, shrinking while decoding, which is far faster than after.
+fn decode_fd(f: &File, max: u32) -> Option<Image> {
+    // SAFETY: the decoder lives only inside this function, and the buffer is as large as it says.
+    unsafe {
+        let mut d = std::ptr::null_mut();
+        if AImageDecoder_createFromFd(f.as_raw_fd(), &mut d) != 0 {
+            return None;
+        }
+        let i = AImageDecoder_getHeaderInfo(d);
+        let (w, h) = (AImageDecoderHeaderInfo_getWidth(i), AImageDecoderHeaderInfo_getHeight(i));
+        let k = (max as f32 / w.max(h).max(1) as f32).min(1.0);
+        let (tw, th) = (((w as f32 * k).round() as i32).max(1), ((h as f32 * k).round() as i32).max(1));
+        let mut ok = w > 0 && h > 0 && AImageDecoder_setAndroidBitmapFormat(d, RGBA_8888) == 0;
+        AImageDecoder_setDataSpace(d, SRGB);
+        if ok && (tw, th) != (w, h) {
+            ok = AImageDecoder_setTargetSize(d, tw, th) == 0;
+        }
+        let mut px = vec![];
+        if ok {
+            let stride = AImageDecoder_getMinimumStride(d);
+            ok = stride == tw as usize * 4;
+            if ok {
+                px = vec![0u8; stride * th as usize];
+                // Broken or cut-off files still give a partial picture (-1 .. -3 are such errors).
+                let r = AImageDecoder_decodeImage(d, px.as_mut_ptr().cast(), stride, px.len());
+                ok = r == 0 || r == -1 || r == -3;
+            }
+        }
+        AImageDecoder_delete(d);
+        ok.then_some(Image { w: tw as u32, h: th as u32, px })
+    }
+}
+fn bitmap(env: &mut Env, b: &Obj) -> Option<Image> {
+    if b.is_null() {
+        return None;
+    }
+    let (e, raw) = (env.get_raw().cast::<c_void>(), b.as_raw().cast::<c_void>());
+    let mut i = BitmapInfo::default();
+    // SAFETY: `b` is a live bitmap reference and is unlocked before returning.
+    let img = unsafe {
+        let mut p = std::ptr::null_mut();
+        if AndroidBitmap_getInfo(e, raw, &mut i) != 0 || i.format != RGBA_8888 || AndroidBitmap_lockPixels(e, raw, &mut p) != 0 {
+            return None;
+        }
+        let row = i.w as usize * 4;
+        let mut px = Vec::with_capacity(row * i.h as usize);
+        for y in 0..i.h as usize {
+            px.extend_from_slice(std::slice::from_raw_parts(p.cast::<u8>().add(y * i.stride as usize), row));
+        }
+        AndroidBitmap_unlockPixels(e, raw);
+        Image { w: i.w, h: i.h, px }
+    };
+    let _ = call(env, b, "recycle", "()V", &[]);
+    Some(img)
+}
+
+impl System {
+    pub fn new(app: AndroidApp) -> Result<Self> {
+        // SAFETY: both pointers belong to the activity this thread serves.
+        let jvm = unsafe { Jvm::new(app.vm_as_ptr(), app.activity_as_ptr()) }?;
+        Ok(System {
+            waker: app.create_waker(),
+            sdk: AndroidApp::sdk_version(),
+            app,
+            jvm,
+            reload: AtomicBool::new(false),
+            field: Mutex::new(None),
+            typed: Arc::default(),
+            typing: AtomicBool::new(false),
+            reading: Arc::default(),
+            insets: Arc::default(),
+            insets_busy: Arc::default(),
+            bars: AtomicU8::new(255),
+            awake: AtomicBool::new(false),
+        })
+    }
+    fn on_main(&self, what: &'static str, f: impl FnOnce(&mut Env, &Obj) -> Result<()> + Send + 'static) {
+        let jvm = self.jvm.clone();
+        self.app.run_on_java_main_thread(Box::new(move || jvm.quiet(what, f)));
+    }
+    pub fn refresh_rate(&self) -> f32 {
+        self.jvm.with(|env, act| {
+            let d = obj(env, act, "getDisplay", "()Landroid/view/Display;", &[])?;
+            Ok(call(env, &d, "getRefreshRate", "()F", &[])?.f()?)
+        }).unwrap_or(60.0)
+    }
+    /// Asks for the fastest mode the panel has at its current resolution.
+    pub fn prefer_fast_display(&self) {
+        self.on_main("display mode", |env, act| {
+            let d = obj(env, act, "getDisplay", "()Landroid/view/Display;", &[])?;
+            let now = obj(env, &d, "getMode", "()Landroid/view/Display$Mode;", &[])?;
+            let read = |env: &mut Env, m: &Obj| -> Result<(i32, i32, f32)> { Ok((call(env, m, "getModeId", "()I", &[])?.i()?, call(env, m, "getPhysicalWidth", "()I", &[])?.i()?, call(env, m, "getRefreshRate", "()F", &[])?.f()?)) };
+            let mut best = read(env, &now)?;
+            let modes: jni::objects::JObjectArray = obj(env, &d, "getSupportedModes", "()[Landroid/view/Display$Mode;", &[])?.into();
+            for i in 0..env.get_array_length(&modes)? {
+                let m = env.get_object_array_element(&modes, i)?;
+                let c = read(env, &m)?;
+                // 120 Hz is the target; more only costs battery.
+                if c.1 == best.1 && c.2 > best.2 + 1.0 && c.2 < 125.0 {
+                    best = c;
+                }
+                env.delete_local_ref(m)?;
+            }
+            let w = obj(env, act, "getWindow", "()Landroid/view/Window;", &[])?;
+            let a = obj(env, &w, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;", &[])?;
+            env.set_field(&a, "preferredDisplayModeId", "I", JValue::Int(best.0))?;
+            env.set_field(&a, "layoutInDisplayCutoutMode", "I", JValue::Int(3))?;
+            call(env, &w, "setAttributes", "(Landroid/view/WindowManager$LayoutParams;)V", &[(&a).into()])?;
+            Ok(())
+        });
+    }
+    /// Reads bar and keyboard sizes on the main thread; the result is there a moment later.
+    pub fn poll_insets(&self) {
+        if self.insets_busy.swap(true, Relaxed) {
+            return;
+        }
+        let (out, busy, waker) = (self.insets.clone(), self.insets_busy.clone(), self.waker.clone());
+        let jvm = self.jvm.clone();
+        self.app.run_on_java_main_thread(Box::new(move || {
+            let r = jvm.with(|env, act| {
+                let w = obj(env, act, "getWindow", "()Landroid/view/Window;", &[])?;
+                let v = obj(env, &w, "getDecorView", "()Landroid/view/View;", &[])?;
+                let i = obj(env, &v, "getRootWindowInsets", "()Landroid/view/WindowInsets;", &[])?;
+                ensure!(!i.is_null(), "not attached yet");
+                let sig = "(I)Landroid/graphics/Insets;";
+                // Bars and cutout, whether or not the bars are hidden right now.
+                let bars = obj(env, &i, "getInsetsIgnoringVisibility", sig, &[JValue::Int(1 | 2 | 128)])?;
+                let ime = obj(env, &i, "getInsets", sig, &[JValue::Int(8)])?;
+                Ok([env.get_field(&bars, "top", "I")?.i()?, env.get_field(&bars, "bottom", "I")?.i()?, env.get_field(&ime, "bottom", "I")?.i()?])
+            });
+            busy.store(false, Relaxed);
+            if let Ok(v) = r {
+                let mut o = out.lock().unwrap();
+                if *o != v {
+                    *o = v;
+                    crate::wake(&waker);
+                }
+            }
+        }));
+    }
+    pub fn insets(&self, scale: f32) -> Insets {
+        let [t, b, k] = *self.insets.lock().unwrap();
+        Insets { top: (t as f32 / scale).max(14.0), bottom: b as f32 / scale, keyboard: k as f32 / scale }
+    }
+    /// Dark or light icons in the system bars, and whether they show at all.
+    pub fn bars(&self, light: bool, hide: bool) {
+        let v = light as u8 | (hide as u8) << 1;
+        if self.bars.swap(v, Relaxed) == v {
+            return;
+        }
+        self.on_main("system bars", move |env, act| {
+            let w = obj(env, act, "getWindow", "()Landroid/view/Window;", &[])?;
+            let c = obj(env, &w, "getInsetsController", "()Landroid/view/WindowInsetsController;", &[])?;
+            ensure!(!c.is_null(), "no controller");
+            call(env, &c, "setSystemBarsAppearance", "(II)V", &[JValue::Int(if light { 0 } else { 24 }), JValue::Int(24)])?;
+            call(env, &c, "setSystemBarsBehavior", "(I)V", &[JValue::Int(2)])?;
+            call(env, &c, if hide { "hide" } else { "show" }, "(I)V", &[JValue::Int(3)])?;
+            Ok(())
+        });
+    }
+    /// Fetches the text field's content for `typed`.
+    pub fn poll_text(&self) {
+        let Some(f) = self.field.lock().unwrap().clone() else { return };
+        if self.reading.swap(true, Relaxed) {
+            return;
+        }
+        let (out, busy, waker, jvm) = (self.typed.clone(), self.reading.clone(), self.waker.clone(), self.jvm.clone());
+        self.app.run_on_java_main_thread(Box::new(move || {
+            let t = jvm.with(|env, _| {
+                let e = obj(env, f.as_obj(), "getText", "()Landroid/text/Editable;", &[])?;
+                let s = obj(env, &e, "toString", "()Ljava/lang/String;", &[])?;
+                Ok(text(env, &s).unwrap_or_default())
+            });
+            if let Ok(t) = t {
+                // Enter types a line break: that is how it is noticed without a listener.
+                let v = (t.replace('\n', ""), t.contains('\n'));
+                let mut o = out.lock().unwrap();
+                if o.as_ref().is_some_and(|o| *o != v) {
+                    *o = Some(v);
+                    crate::wake(&waker);
+                }
+            }
+            busy.store(false, Relaxed);
+        }));
+    }
+
+    fn rows(&self, video: bool, trashed: bool) -> Result<Vec<Media>> {
+        self.jvm.with(|env, act| {
+            let r = resolver(env, act)?;
+            let u = parse(env, if video { VIDEOS } else { IMAGES })?;
+            let mut cols = vec!["_id", "datetaken", "date_added", "date_modified", "width", "height", "orientation", "_size", "_display_name", "bucket_display_name", "relative_path", "mime_type", "owner_package_name", "is_favorite"];
+            if video {
+                cols.push("duration");
+            }
+            let proj = strings(env, &cols)?;
+            let args = new(env, "android/os/Bundle", "()V", &[])?;
+            let k = str(env, "android:query-arg-match-trashed")?;
+            call(env, &args, "putInt", "(Ljava/lang/String;I)V", &[(&k).into(), JValue::Int(if trashed { 3 } else { 0 })])?;
+            let c = obj(env, &r, "query", "(Landroid/net/Uri;[Ljava/lang/String;Landroid/os/Bundle;Landroid/os/CancellationSignal;)Landroid/database/Cursor;", &[(&u).into(), (&proj).into(), (&args).into(), (&JObject::null()).into()])?;
+            ensure!(!c.is_null(), "MediaStore gave no cursor");
+            let cls = env.get_object_class(&c)?;
+            let next = env.get_method_id(&cls, "moveToNext", "()Z")?;
+            let long = env.get_method_id(&cls, "getLong", "(I)J")?;
+            let string = env.get_method_id(&cls, "getString", "(I)Ljava/lang/String;")?;
+            use jni::signature::{Primitive, ReturnType};
+            let mut out = vec![];
+            // SAFETY: method ids and signatures were looked up on this very class.
+            unsafe {
+                while env.call_method_unchecked(&c, next, ReturnType::Primitive(Primitive::Boolean), &[])?.z()? {
+                    let n = |env: &mut Env, i: i32| env.call_method_unchecked(&c, long, ReturnType::Primitive(Primitive::Long), &[JValue::Int(i).as_jni()]).and_then(|v| v.j());
+                    let s = |env: &mut Env, i: i32| -> jni::errors::Result<String> {
+                        let o = env.call_method_unchecked(&c, string, ReturnType::Object, &[JValue::Int(i).as_jni()])?.l()?;
+                        let t = text(env, &o).unwrap_or_default();
+                        env.delete_local_ref(o)?;
+                        Ok(t)
+                    };
+                    let (added, modified) = (n(env, 2)? * 1000, n(env, 3)? * 1000);
+                    let taken = n(env, 1)?;
+                    let (mut w, mut h) = (n(env, 4)? as u32, n(env, 5)? as u32);
+                    if n(env, 6)? % 180 == 90 {
+                        (w, h) = (h, w);
+                    }
+                    out.push(Media {
+                        id: n(env, 0)? as u64,
+                        video,
+                        taken: if taken > 0 { taken } else { modified.max(1) },
+                        undated: taken <= 0,
+                        added,
+                        w,
+                        h,
+                        dur: if video { n(env, 14)? as u32 } else { 0 },
+                        size: n(env, 7)? as u64,
+                        name: s(env, 8)?,
+                        folder: s(env, 9)?,
+                        path: s(env, 10)?,
+                        mime: s(env, 11)?,
+                        owner: s(env, 12)?,
+                        fav: n(env, 13)? != 0,
+                    });
+                }
+            }
+            call(env, &c, "close", "()V", &[])?;
+            Ok(out)
+        })
+    }
+    fn insert(&self, data: &[u8], name: &str, mime: &str, taken: i64) -> Result<u64> {
+        self.jvm.with(|env, act| {
+            let r = resolver(env, act)?;
+            let v = new(env, "android/content/ContentValues", "()V", &[])?;
+            put(env, &v, "_display_name", name)?;
+            put(env, &v, "mime_type", mime)?;
+            put(env, &v, "relative_path", "DCIM/Lumina/")?;
+            put(env, &v, "is_pending", "1")?;
+            if taken > 0 {
+                put(env, &v, "datetaken", &taken.to_string())?;
+            }
+            let base = parse(env, IMAGES)?;
+            let u = obj(env, &r, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;", &[(&base).into(), (&v).into()])?;
+            ensure!(!u.is_null(), "MediaStore refused the new photo");
+            let done = (|| -> Result<u64> {
+                let mut f = open_fd(env, act, &u, "w")?;
+                f.write_all(data)?;
+                f.sync_all()?;
+                drop(f);
+                let v = new(env, "android/content/ContentValues", "()V", &[])?;
+                put(env, &v, "is_pending", "0")?;
+                call(env, &r, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Landroid/os/Bundle;)I", &[(&u).into(), (&v).into(), (&JObject::null()).into()])?;
+                let id = env.call_static_method("android/content/ContentUris", "parseId", "(Landroid/net/Uri;)J", &[(&u).into()])?.j()?;
+                Ok(id as u64)
+            })();
+            if done.is_err() {
+                // Never leave half a photo behind.
+                clear(env);
+                let _ = call(env, &r, "delete", "(Landroid/net/Uri;Landroid/os/Bundle;)I", &[(&u).into(), (&JObject::null()).into()]);
+                clear(env);
+            }
+            done
+        })
+    }
+    /// Own files change silently, others go through the system's confirmation sheet.
+    fn change(&self, items: &[Media], method: &str, trash: Option<bool>) {
+        let (mine, other): (Vec<_>, Vec<_>) = items.iter().partition(|m| m.owner == PACKAGE);
+        for m in &mine {
+            self.jvm.quiet(method, |env, act| {
+                let (r, u) = (resolver(env, act)?, uri(env, m)?);
+                match trash {
+                    Some(on) => {
+                        let v = new(env, "android/content/ContentValues", "()V", &[])?;
+                        put(env, &v, "is_trashed", if on { "1" } else { "0" })?;
+                        call(env, &r, "update", "(Landroid/net/Uri;Landroid/content/ContentValues;Landroid/os/Bundle;)I", &[(&u).into(), (&v).into(), (&JObject::null()).into()])?;
+                    }
+                    None => {
+                        call(env, &r, "delete", "(Landroid/net/Uri;Landroid/os/Bundle;)I", &[(&u).into(), (&JObject::null()).into()])?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        if !mine.is_empty() {
+            self.reload.store(true, Relaxed);
+            crate::wake(&self.waker);
+        }
+        if other.is_empty() {
+            return;
+        }
+        self.jvm.quiet(method, |env, act| {
+            let r = resolver(env, act)?;
+            let list = new(env, "java/util/ArrayList", "()V", &[])?;
+            // The system takes at most 2000 per request.
+            for m in other.iter().take(2000) {
+                let u = uri(env, m)?;
+                call(env, &list, "add", "(Ljava/lang/Object;)Z", &[(&u).into()])?;
+                env.delete_local_ref(u)?;
+            }
+            let p = match trash {
+                Some(on) => sobj(env, "android/provider/MediaStore", method, "(Landroid/content/ContentResolver;Ljava/util/Collection;Z)Landroid/app/PendingIntent;", &[(&r).into(), (&list).into(), JValue::Bool(on as u8)])?,
+                None => sobj(env, "android/provider/MediaStore", method, "(Landroid/content/ContentResolver;Ljava/util/Collection;)Landroid/app/PendingIntent;", &[(&r).into(), (&list).into()])?,
+            };
+            let s = obj(env, &p, "getIntentSender", "()Landroid/content/IntentSender;", &[])?;
+            call(env, act, "startIntentSenderForResult", "(Landroid/content/IntentSender;ILandroid/content/Intent;III)V", &[(&s).into(), JValue::Int(7), (&JObject::null()).into(), JValue::Int(0), JValue::Int(0), JValue::Int(0)])?;
+            Ok(())
+        });
+    }
+    /// A key that only works for a few seconds after the owner proved it is them.
+    fn gate(&self) -> Result<()> {
+        self.jvm.with(|env, _| {
+            let (store, name) = (str(env, "AndroidKeyStore")?, str(env, "hidden-album")?);
+            let ks = sobj(env, "java/security/KeyStore", "getInstance", "(Ljava/lang/String;)Ljava/security/KeyStore;", &[(&store).into()])?;
+            call(env, &ks, "load", "(Ljava/security/KeyStore$LoadStoreParameter;)V", &[(&JObject::null()).into()])?;
+            let mut key = obj(env, &ks, "getKey", "(Ljava/lang/String;[C)Ljava/security/Key;", &[(&name).into(), (&JObject::null()).into()])?;
+            if key.is_null() {
+                let b = new(env, "android/security/keystore/KeyGenParameterSpec$Builder", "(Ljava/lang/String;I)V", &[(&name).into(), JValue::Int(1)])?;
+                let me = "Landroid/security/keystore/KeyGenParameterSpec$Builder;";
+                let (cbc, pad) = (strings(env, &["CBC"])?, strings(env, &["PKCS7Padding"])?);
+                call(env, &b, "setBlockModes", &format!("([Ljava/lang/String;){me}"), &[(&cbc).into()])?;
+                call(env, &b, "setEncryptionPaddings", &format!("([Ljava/lang/String;){me}"), &[(&pad).into()])?;
+                call(env, &b, "setUserAuthenticationRequired", &format!("(Z){me}"), &[JValue::Bool(1)])?;
+                call(env, &b, "setUserAuthenticationParameters", &format!("(II){me}"), &[JValue::Int(15), JValue::Int(3)])?;
+                let spec = obj(env, &b, "build", "()Landroid/security/keystore/KeyGenParameterSpec;", &[])?;
+                let aes = str(env, "AES")?;
+                let g = sobj(env, "javax/crypto/KeyGenerator", "getInstance", "(Ljava/lang/String;Ljava/lang/String;)Ljavax/crypto/KeyGenerator;", &[(&aes).into(), (&store).into()])?;
+                call(env, &g, "init", "(Ljava/security/spec/AlgorithmParameterSpec;)V", &[(&spec).into()])?;
+                key = obj(env, &g, "generateKey", "()Ljavax/crypto/SecretKey;", &[])?;
+            }
+            let t = str(env, "AES/CBC/PKCS7Padding")?;
+            let c = sobj(env, "javax/crypto/Cipher", "getInstance", "(Ljava/lang/String;)Ljavax/crypto/Cipher;", &[(&t).into()])?;
+            // Throws UserNotAuthenticatedException unless the lock was opened just now.
+            call(env, &c, "init", "(ILjava/security/Key;)V", &[JValue::Int(1), (&key).into()])?;
+            Ok(())
+        })
+    }
+    fn secure(&self) -> bool {
+        self.jvm.with(|env, act| {
+            let k = service(env, act, "keyguard")?;
+            Ok(call(env, &k, "isDeviceSecure", "()Z", &[])?.z()?)
+        }).unwrap_or(true)
+    }
+}
+
+impl Platform for System {
+    fn access(&self) -> Access {
+        self.jvm.with(|env, act| {
+            Ok(if self.sdk < 33 {
+                if granted(env, act, "android.permission.READ_EXTERNAL_STORAGE")? { Access::Full } else { Access::None }
+            } else if granted(env, act, PERMS[0])? && granted(env, act, PERMS[1])? {
+                Access::Full
+            } else if (self.sdk >= 34 && granted(env, act, PERMS[2])?) || granted(env, act, PERMS[0])? || granted(env, act, PERMS[1])? {
+                Access::Partial
+            } else {
+                Access::None
+            })
+        }).unwrap_or(Access::None)
+    }
+    fn request_access(&self) {
+        let list: Vec<&'static str> = match self.sdk {
+            ..33 => vec!["android.permission.READ_EXTERNAL_STORAGE", PERMS[3]],
+            33 => vec![PERMS[0], PERMS[1], PERMS[3]],
+            _ => PERMS.to_vec(),
+        };
+        // Refused twice, Android no longer asks: the way back is the app's settings page.
+        self.on_main("permissions", move |env, act| {
+            let a = strings(env, &list)?;
+            call(env, act, "requestPermissions", "([Ljava/lang/String;I)V", &[(&a).into(), JValue::Int(1)])?;
+            Ok(())
+        });
+    }
+    fn media(&self, trashed: bool) -> Vec<Media> {
+        let mut v = vec![];
+        for video in [false, true] {
+            match self.rows(video, trashed) {
+                Ok(r) => v.extend(r),
+                Err(e) => log::error!("reading MediaStore: {e}"),
+            }
+        }
+        v
+    }
+    fn decode(&self, m: &Media, max: u32) -> Option<Image> {
+        if !m.video {
+            let f = self.jvm.with(|env, act| { let u = uri(env, m)?; open_fd(env, act, &u, "r") });
+            match f {
+                Ok(f) => {
+                    if let Some(i) = decode_fd(&f, max) {
+                        return Some(i);
+                    }
+                }
+                Err(e) => log::warn!("opening {}: {e}", m.id),
+            }
+        }
+        // Raw files and video covers come from the system's own previews.
+        self.thumbnail(m, max.min(2048))
+    }
+    fn thumbnail(&self, m: &Media, px: u32) -> Option<Image> {
+        let r = self.jvm.with(|env, act| {
+            let (r, u) = (resolver(env, act)?, uri(env, m)?);
+            let s = new(env, "android/util/Size", "(II)V", &[JValue::Int(px as i32), JValue::Int(px as i32)])?;
+            let b = obj(env, &r, "loadThumbnail", "(Landroid/net/Uri;Landroid/util/Size;Landroid/os/CancellationSignal;)Landroid/graphics/Bitmap;", &[(&u).into(), (&s).into(), (&JObject::null()).into()])?;
+            bitmap(env, &b).ok_or_else(|| anyhow!("unusual bitmap"))
+        });
+        match r {
+            Ok(i) => Some(i),
+            Err(e) => {
+                log::warn!("thumbnail {}: {e}", m.id);
+                let f = (!m.video).then(|| self.jvm.with(|env, act| { let u = uri(env, m)?; open_fd(env, act, &u, "r") }).ok()).flatten()?;
+                decode_fd(&f, px)
+            }
+        }
+    }
+    fn head(&self, m: &Media, bytes: usize) -> Option<Vec<u8>> {
+        let mut f = self.jvm.with(|env, act| {
+            let u = uri(env, m)?;
+            if granted(env, act, PERMS[3])? {
+                // The original, with its location still inside.
+                let o = sobj(env, "android/provider/MediaStore", "setRequireOriginal", "(Landroid/net/Uri;)Landroid/net/Uri;", &[(&u).into()])?;
+                match open_fd(env, act, &o, "r") {
+                    Ok(f) => return Ok(f),
+                    Err(_) => clear(env),
+                }
+            }
+            open_fd(env, act, &u, "r")
+        }).ok()?;
+        let mut v = Vec::with_capacity(bytes.min(1 << 20));
+        (&mut f).take(bytes as u64).read_to_end(&mut v).ok()?;
+        Some(v)
+    }
+    fn save_jpeg(&self, data: &[u8], name: &str, taken: i64) -> Result<u64> {
+        self.insert(data, name, "image/jpeg", taken)
+    }
+    fn save_png(&self, data: &[u8], name: &str) -> Result<u64> {
+        self.insert(data, name, "image/png", 0)
+    }
+    fn share(&self, items: &[Media]) {
+        if items.is_empty() {
+            return;
+        }
+        self.jvm.quiet("share", |env, act| {
+            let one = items.len() == 1;
+            let i = intent(env, if one { "android.intent.action.SEND" } else { "android.intent.action.SEND_MULTIPLE" })?;
+            let t = str(env, if one && !items[0].mime.is_empty() { &items[0].mime } else { common_type(items) })?;
+            call(env, &i, "setType", "(Ljava/lang/String;)Landroid/content/Intent;", &[(&t).into()])?;
+            let k = str(env, "android.intent.extra.STREAM")?;
+            if one {
+                let u = uri(env, &items[0])?;
+                call(env, &i, "putExtra", "(Ljava/lang/String;Landroid/os/Parcelable;)Landroid/content/Intent;", &[(&k).into(), (&u).into()])?;
+            } else {
+                let list = new(env, "java/util/ArrayList", "()V", &[])?;
+                // An intent has to stay well below one megabyte.
+                for m in items.iter().take(500) {
+                    let u = uri(env, m)?;
+                    call(env, &list, "add", "(Ljava/lang/Object;)Z", &[(&u).into()])?;
+                    env.delete_local_ref(u)?;
+                }
+                call(env, &i, "putParcelableArrayListExtra", "(Ljava/lang/String;Ljava/util/ArrayList;)Landroid/content/Intent;", &[(&k).into(), (&list).into()])?;
+            }
+            start(env, act, &i, Some(tr("Share", "Bagikan")))
+        });
+    }
+    fn trash(&self, items: &[Media], on: bool) {
+        self.change(items, "createTrashRequest", Some(on));
+    }
+    fn delete(&self, items: &[Media]) {
+        self.change(items, "createDeleteRequest", None);
+    }
+    fn set_wallpaper(&self, m: &Media) {
+        self.view("android.intent.action.ATTACH_DATA", m, tr("Use as Wallpaper", "Jadikan Wallpaper"));
+    }
+    fn open_with(&self, m: &Media) {
+        self.view("android.intent.action.VIEW", m, tr("Open With", "Buka Dengan"));
+    }
+    fn keyboard(&self, t: Option<&str>) {
+        self.typing.store(t.is_some(), Relaxed);
+        *self.typed.lock().unwrap() = t.map(|t| (t.to_owned(), false));
+        let old = self.field.lock().unwrap().take();
+        let Some(t) = t else {
+            if let Some(f) = old {
+                self.on_main("hiding the keyboard", move |env, act| {
+                    let imm = service(env, act, "input_method")?;
+                    let tok = obj(env, f.as_obj(), "getWindowToken", "()Landroid/os/IBinder;", &[])?;
+                    call(env, &imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z", &[(&tok).into(), JValue::Int(0)])?;
+                    let p = obj(env, f.as_obj(), "getParent", "()Landroid/view/ViewParent;", &[])?;
+                    if !p.is_null() {
+                        call(env, &p, "removeView", "(Landroid/view/View;)V", &[f.as_obj().into()])?;
+                    }
+                    Ok(())
+                });
+            }
+            return;
+        };
+        let t = t.to_owned();
+        // A real, invisible text field, so every keyboard, suggestion and language works.
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.on_main("showing the keyboard", move |env, act| {
+            let f = match old {
+                Some(f) => f,
+                None => {
+                    let f = new(env, "android/widget/EditText", "(Landroid/content/Context;)V", &[act.into()])?;
+                    call(env, &f, "setAlpha", "(F)V", &[JValue::Float(0.0)])?;
+                    // Text, sentence capitals, several lines; no full-screen editor in landscape.
+                    call(env, &f, "setInputType", "(I)V", &[JValue::Int(1 | 0x4000 | 0x20000)])?;
+                    call(env, &f, "setImeOptions", "(I)V", &[JValue::Int(0x0200_0000 | 0x1000_0000)])?;
+                    let lp = new(env, "android/view/ViewGroup$LayoutParams", "(II)V", &[JValue::Int(2), JValue::Int(2)])?;
+                    call(env, act, "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V", &[(&f).into(), (&lp).into()])?;
+                    env.new_global_ref(f)?
+                }
+            };
+            let s = str(env, &t)?;
+            call(env, f.as_obj(), "setText", "(Ljava/lang/CharSequence;)V", &[(&s).into()])?;
+            let n = call(env, f.as_obj(), "length", "()I", &[])?.i()?;
+            call(env, f.as_obj(), "setSelection", "(I)V", &[JValue::Int(n)])?;
+            call(env, f.as_obj(), "requestFocus", "()Z", &[])?;
+            let imm = service(env, act, "input_method")?;
+            call(env, &imm, "showSoftInput", "(Landroid/view/View;I)Z", &[f.as_obj().into(), JValue::Int(0)])?;
+            let _ = tx.send(f);
+            Ok(())
+        });
+        // Creating a view takes a millisecond or two; without it the text could not be read.
+        *self.field.lock().unwrap() = rx.recv_timeout(std::time::Duration::from_millis(400)).ok();
+    }
+    fn typed(&self) -> Option<(String, bool)> {
+        self.typed.lock().unwrap().clone()
+    }
+    fn haptic(&self, h: Haptic) {
+        let c = match h {
+            Haptic::Tick => 4,
+            Haptic::Tap => 6,
+            Haptic::Success => 16,
+        };
+        self.on_main("haptics", move |env, act| {
+            let w = obj(env, act, "getWindow", "()Landroid/view/Window;", &[])?;
+            let v = obj(env, &w, "getDecorView", "()Landroid/view/View;", &[])?;
+            call(env, &v, "performHapticFeedback", "(I)Z", &[JValue::Int(c)])?;
+            Ok(())
+        });
+    }
+    fn unlock(&self) {
+        self.jvm.quiet("device lock", |env, act| {
+            let k = service(env, act, "keyguard")?;
+            let (t, d) = (str(env, tr("Hidden Album", "Album Tersembunyi"))?, str(env, tr("Unlock to view", "Buka kunci untuk melihat"))?);
+            let i = obj(env, &k, "createConfirmDeviceCredentialIntent", "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/Intent;", &[(&t).into(), (&d).into()])?;
+            ensure!(!i.is_null(), "the phone has no screen lock");
+            call(env, act, "startActivityForResult", "(Landroid/content/Intent;I)V", &[(&i).into(), JValue::Int(9)])?;
+            Ok(())
+        });
+    }
+    fn unlocked(&self) -> bool {
+        // A phone without a screen lock has nothing to check against.
+        !self.secure() || self.gate().map_err(|e| log::info!("hidden album stays locked: {e}")).is_ok()
+    }
+    fn video(&self, m: &Media) -> Option<Box<dyn Video>> {
+        Some(Box::new(Clip::open(self.jvm.clone(), self.waker.clone(), m)))
+    }
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.app.internal_data_path().unwrap_or_else(|| "/data/local/tmp".into())
+    }
+    fn utc_offset(&self) -> i64 {
+        let now = self.now();
+        self.jvm.with(|env, _| {
+            let z = sobj(env, "java/util/TimeZone", "getDefault", "()Ljava/util/TimeZone;", &[])?;
+            Ok(call(env, &z, "getOffset", "(J)I", &[JValue::Long(now)])?.i()? as i64)
+        }).unwrap_or(0)
+    }
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+    }
+    fn keep_awake(&self, on: bool) {
+        if self.awake.swap(on, Relaxed) != on {
+            let f = WindowManagerFlags::KEEP_SCREEN_ON;
+            if on { self.app.set_window_flags(f, WindowManagerFlags::empty()) } else { self.app.set_window_flags(WindowManagerFlags::empty(), f) }
+        }
+    }
+    fn dark(&self) -> bool {
+        self.app.config().ui_mode_night() == ndk::configuration::UiModeNight::Yes
+    }
+    fn open_map(&self, lat: f32, lon: f32, name: &str) {
+        self.jvm.quiet("map", |env, act| {
+            let i = intent(env, "android.intent.action.VIEW")?;
+            let n = str(env, name)?;
+            let n = sobj(env, "android/net/Uri", "encode", "(Ljava/lang/String;)Ljava/lang/String;", &[(&n).into()])?;
+            let u = format!("geo:{lat},{lon}?q={lat},{lon}({})", text(env, &n).unwrap_or_default());
+            let u = parse(env, &u)?;
+            call(env, &i, "setData", "(Landroid/net/Uri;)Landroid/content/Intent;", &[(&u).into()])?;
+            start(env, act, &i, None)
+        });
+    }
+}
+impl System {
+    fn view(&self, action: &str, m: &Media, title: &str) {
+        self.jvm.quiet(title, |env, act| {
+            let i = intent(env, action)?;
+            let (u, t) = (uri(env, m)?, str(env, if m.mime.is_empty() { "image/*" } else { &m.mime })?);
+            call(env, &i, "setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;", &[(&u).into(), (&t).into()])?;
+            let k = str(env, "mimeType")?;
+            call(env, &i, "putExtra", "(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;", &[(&k).into(), (&t).into()])?;
+            start(env, act, &i, Some(title))
+        });
+    }
+}

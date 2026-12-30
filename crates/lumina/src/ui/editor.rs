@@ -847,7 +847,7 @@ impl Editor {
         let f = self.frame;
         self.shot = rect(f.cx() - f.w * z / 2.0 + self.px.x, f.cy() - f.h * z / 2.0 + self.py.x, f.w * z, f.h * z);
         let r = self.from.lerp(&self.shot, t);
-        let touching = a.touch.mode == Mode::Pending && a.ui.time - a.touch.t0 > 0.16;
+        let touching = a.touch.mode == Mode::Pending && a.touch.held > 0.16;
         let compare = touching && a.ui.press.as_ref().is_some_and(|p| p.act == Act::Ed(Ed::Compare));
         if a.touch.mode == Mode::Pending && a.ui.press.as_ref().is_some_and(|p| p.act == Act::Ed(Ed::Compare)) {
             a.ui.busy = true;

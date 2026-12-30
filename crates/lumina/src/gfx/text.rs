@@ -65,6 +65,8 @@ struct LayoutKey {
 }
 
 pub struct Layout {
+    /// First glyph and width of every line.
+    pub lines: Vec<(usize, f32)>,
     pub glyphs: Vec<(CacheKey, f32, f32)>,
     pub w: f32,
     pub h: f32,
@@ -193,11 +195,12 @@ impl TextEngine {
             .letter_spacing(tracking);
         buf.set_text(text, &attrs, Shaping::Advanced, None);
         buf.shape_until_scroll(&mut self.fonts, false);
-        let mut out = Layout { glyphs: vec![], w: 0.0, h: 0.0 };
+        let mut out = Layout { glyphs: vec![], lines: vec![], w: 0.0, h: 0.0 };
         for (n, run) in buf.layout_runs().enumerate() {
             if lines > 0 && n >= lines as usize {
                 break;
             }
+            out.lines.push((out.glyphs.len(), run.line_w));
             out.w = out.w.max(run.line_w);
             out.h = run.line_top + run.line_height;
             for g in run.glyphs {

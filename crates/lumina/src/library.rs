@@ -50,6 +50,8 @@ pub struct Edit {
 #[serde(default)]
 pub struct Index {
     pub seen: BTreeMap<u64, Facts>,
+    /// Dates found inside files the system has no date for; 0 where there is none.
+    pub dates: BTreeMap<u64, i64>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
