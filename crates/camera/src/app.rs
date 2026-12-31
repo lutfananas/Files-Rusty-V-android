@@ -805,7 +805,10 @@ impl App {
         }
         out.push(head(tr("ON THIS PHONE", "DI HP INI")));
         match (&self.found, self.store.shelf()) {
-            (_, None) => out.push(val(tr("Allow Access to Files", "Izinkan Akses Berkas"), String::new(), Pick::Ask)),
+            (_, None) => {
+                out.push(val(tr("Allow Access to Files", "Izinkan Akses Berkas"), String::new(), Pick::Ask));
+                out.push(head(tr("Needed to find .agc and .xml files", "Untuk menemukan berkas .agc dan .xml")));
+            }
             (None, _) => out.push(head(tr("Searching…", "Mencari…"))),
             (Some(f), _) if f.is_empty() => out.push(head(tr("No .agc or .xml found, for example in Download", "Tidak ada .agc atau .xml, misalnya di Download"))),
             (Some(f), _) => out.extend(f.iter().enumerate().map(|(i, f)| val(&f.name, f.folder.clone(), Pick::File(i)))),
@@ -870,7 +873,10 @@ impl App {
                 self.retune();
                 self.say(tr("Config is off", "Config nonaktif"));
             }
-            Some(Pick::Ask) => self.rig.ask_shelf(),
+            Some(Pick::Ask) => {
+                self.rig.ask_shelf();
+                self.say(tr("Turn on access to all files, then come back", "Nyalakan akses semua file, lalu kembali"));
+            }
             Some(Pick::File(i)) => {
                 if let Some(f) = self.found.as_ref().and_then(|f| f.get(i)).cloned() {
                     self.take_config(&f);

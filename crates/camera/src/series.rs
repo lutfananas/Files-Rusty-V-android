@@ -278,11 +278,13 @@ mod tests {
             shade: Some((17, 13, vec![1.0; 884])),
             ..Default::default()
         };
-        let at = std::time::Instant::now();
-        let r = Raws { about, shots: vec![px; 4], noise: [4.0, 9.95], zoom: 1.0, kind: Kind::Day, mirror: false };
-        let Done { img: i, raw, .. } = finish(r, &Look { mean: 0.6, ..Look::default() }, false).unwrap();
-        let mean = i.px.iter().map(|v| *v as f64).sum::<f64>() / i.px.len() as f64;
-        println!("{:?}, mean {mean:.0}", at.elapsed());
-        assert!(raw.is_none() && (60.0..220.0).contains(&mean), "{mean}");
+        for (n, finest) in [(4, false), (15, true)] {
+            let at = std::time::Instant::now();
+            let r = Raws { about: about.clone(), shots: vec![px.clone(); n], noise: [4.0, 9.95], zoom: 1.0, kind: Kind::Day, mirror: false };
+            let Done { img: i, raw, .. } = finish(r, &Look { mean: 0.6, finest, ..Look::default() }, false).unwrap();
+            let mean = i.px.iter().map(|v| *v as f64).sum::<f64>() / i.px.len() as f64;
+            println!("{n} shots, finest {finest}: {:?}, mean {mean:.0}", at.elapsed());
+            assert!(raw.is_none() && (60.0..220.0).contains(&mean), "{mean}");
+        }
     }
 }

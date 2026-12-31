@@ -7,7 +7,7 @@ use lumina::edit::look::Group;
 use lumina::gfx::*;
 use lumina::ui::{ease, lerp};
 use lumina::util::tr;
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::TAU;
 
 pub const YELLOW: Color = Color::hex(0xFFD60A);
 const RED: Color = Color::hex(0xFF3B30);
@@ -401,10 +401,11 @@ impl App {
         self.cv.restore();
         self.top_bar(photo_top - 45.0, w);
         self.panel_layer((shutter_y - 54.0, h - 8.0), w);
-        self.overlays(w, h);
+        self.overlays(w);
         if self.sheet.x > 0.002 {
             self.sheet_layer(top, bottom);
         }
+        self.toast_layer(w, h);
     }
 
     // ------------------------------------------------------------------ picture
@@ -1205,7 +1206,7 @@ impl App {
     }
 
     // ------------------------------------------------------------------ over everything
-    fn overlays(&mut self, w: f32, h: f32) {
+    fn overlays(&mut self, w: f32) {
         let v = self.view;
         if let Some(end) = self.countdown {
             let left = end - self.now;
@@ -1236,17 +1237,20 @@ impl App {
             self.cv.icon("camera", v.cx(), v.cy() - 30.0, 46.0, W.a(0.6));
             self.cv.paragraph(tr("Lumina Camera needs permission to use the camera. Allow it in Settings.", "Kamera Lumina memerlukan izin memakai kamera. Izinkan di Pengaturan."), rect(40.0, v.cy() + 14.0, w - 80.0, 90.0), 15.0, 500, W.a(0.8), Align::Center, 4);
         }
+    }
+    /// What there is to say, above everything else.
+    fn toast_layer(&mut self, w: f32, h: f32) {
         if let Some((t, at)) = self.toast.clone() {
             let a = (((self.now - at) / 0.15).min((3.2 - (self.now - at)) / 0.3)).clamp(0.0, 1.0) as f32;
             let tw = (self.cv.measure(&t, 14.0, 600) + 30.0).min(w - 40.0);
-            let r = rect(w / 2.0 - tw / 2.0, v.y.max(60.0) + 44.0, tw, 32.0);
+            let y = lerp(self.view.y.max(60.0) + 44.0, h - 120.0, (self.sheet.x > 0.5) as u8 as f32);
+            let r = rect(w / 2.0 - tw / 2.0, y, tw, 32.0);
             self.cv.save();
             self.cv.fade(a);
             self.cv.rrect(r, 10.0, YELLOW);
             self.cv.label_max(&t, r.cx(), r.cy(), 14.0, 600, K, Align::Center, tw - 20.0);
             self.cv.restore();
         }
-        let _ = (h, FRAC_PI_2);
     }
 
     // ------------------------------------------------------------------ settings
