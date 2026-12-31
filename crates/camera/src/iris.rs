@@ -6,9 +6,9 @@ use std::f32::consts::FRAC_PI_4;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
 
-/// Milliseconds: closing, staying shut, opening.
+/// Milliseconds: closing, staying shut long enough to be enjoyed, opening.
 pub const CLOSE: f64 = 150.0;
-pub const SHUT: f64 = 45.0;
+pub const SHUT: f64 = 1200.0;
 pub const OPEN: f64 = 220.0;
 /// The short dark blink for those who want less motion.
 pub const CALM: f64 = 120.0;
@@ -265,11 +265,11 @@ mod tests {
     fn it_closes_stays_and_opens_in_time() {
         let p = |ms| pose(ms, false);
         assert_eq!(p(0.0), Some(Pose::default()));
-        for ms in [150.0, 170.0, 194.9] {
+        for ms in [150.0, 700.0, 1349.9] {
             assert_eq!(p(ms), Some(Pose { shut: 1.0, turn: 38.0, shade: 0.28, dim: 0.0 }));
         }
-        assert!(p(149.0).unwrap().shut < 1.0 && p(200.0).unwrap().shut < 1.0);
-        assert!(p(414.0).unwrap().shut < 0.001 && p(415.0).is_none());
+        assert!(p(149.0).unwrap().shut < 1.0 && p(1355.0).unwrap().shut < 1.0);
+        assert!(p(1569.0).unwrap().shut < 0.001 && p(1570.0).is_none());
         let c = |ms| pose(ms, true);
         assert!((c(60.0).unwrap().dim - 0.85).abs() < 1e-6 && c(0.0).unwrap().dim == 0.0 && c(120.0).is_none());
         assert!(c(60.0).unwrap().shut == 0.0 && c(60.0).unwrap().turn == 0.0);
@@ -293,7 +293,7 @@ mod tests {
                     }
                     assert!(!i.start(calm), "a second press while it runs");
                 }
-                let (due, end) = if calm { (60.0, 120.0) } else { (150.0, 415.0) };
+                let (due, end) = if calm { (60.0, 120.0) } else { (150.0, 1570.0) };
                 assert_eq!(taken.len(), 1);
                 assert!((taken[0] - due).abs() <= 500.0 / hz + 0.01, "{hz} {calm}: {taken:?}");
                 assert!((n as f64 / hz * 1e3 - end).abs() <= 1000.0 / hz + 0.01);
