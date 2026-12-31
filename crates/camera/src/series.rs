@@ -97,6 +97,18 @@ pub struct Raws {
     pub kind: Kind,
     pub mirror: bool,
 }
+/// How many rows hold a picture: a driver that has set the sensor to 16:9 leaves the rest empty.
+pub fn filled(px: &[u16], w: usize, h: usize) -> usize {
+    let n = px.chunks_exact(w.max(1)).rposition(|l| l.iter().step_by(7).any(|v| *v != 0)).map_or(h, |i| i + 1);
+    // Not for a line or two, and never into the middle of a square of colours.
+    if n + 16 > h || n < 64 { h } else { n & !1 }
+}
+/// The middle of the filled rows with the proportions of the whole, and its size.
+pub fn middle(px: &[u16], w: usize, h: usize, full: usize) -> (Vec<u16>, (usize, usize)) {
+    let wide = (full * w / h) & !1;
+    let x = (w - wide) / 2 & !1;
+    (px.chunks_exact(w).take(full).flat_map(|l| &l[x..x + wide]).copied().collect(), (wide, full))
+}
 /// Photosites that shine by themselves in long exposures: alone, while light falls on several.
 fn mend(px: &mut [u16], w: usize, h: usize, black: &[f32; 4], white: f32) {
     let old = px.to_vec();
@@ -117,9 +129,17 @@ fn mend(px: &mut [u16], w: usize, h: usize, black: &[f32; 4], white: f32) {
         }
     });
 }
+pub struct Done {
+    pub img: Image,
+    /// How much of its middle is still to be cut out.
+    pub zoom: f32,
+    pub raw: Option<Vec<u8>>,
+    /// Its light beyond white.
+    pub map: Option<lumina::hdr::Map>,
+}
 /// The finished picture, upright; how much of its middle is still to be cut out; and, if asked
 /// for, all exposures as one raw file.
-pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<(Image, f32, Option<Vec<u8>>)> {
+pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
     let (w, h) = (r.about.w, r.about.h);
     r.shots.retain(|s| s.len() == w * h);
     if r.shots.is_empty() || w < 64 || h < 64 {
@@ -152,12 +172,13 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<(Image, f32, Optio
     let raw = keep.then(|| dng::write(&Raw { px: v.par_iter().map(|v| (v * 65_535.0).clamp(0.0, 65_535.0) as u16).collect(), black: [0.0; 4], white: 65_535, ..r.about.clone() }));
     let took = std::time::Instant::now();
     let look = Look { night: matches!(r.kind, Kind::Night | Kind::Stars), zoom: done, ..*look };
-    let mut i = finish::picture(&r.about, v, r.noise.map(|v| v / n), &look);
+    let (mut img, mut map) = finish::picture(&r.about, v, r.noise.map(|v| v / n), &look);
     log::info!("series: {} shots of {w}x{h} merged in {:.0} ms, finished in {:.0} ms", b.shots.len(), (took - began).as_secs_f32() * 1e3, took.elapsed().as_secs_f32() * 1e3);
     if r.mirror {
-        i = lumina::hdr::turned(i, 2);
+        img = lumina::hdr::turned(img, 2);
+        map = map.map(|m| lumina::hdr::Map { img: lumina::hdr::turned(m.img, 2), ..m });
     }
-    Some((i, left, raw))
+    Some(Done { img, zoom: left, raw, map })
 }
 
 #[cfg(test)]
@@ -207,6 +228,20 @@ mod tests {
         mend(&mut px, w, h, &[64.0; 4], 1023.0);
         assert!(px[20 * w + 20] == 900 && px[40 * w + 41] < 80, "{} {}", px[20 * w + 20], px[40 * w + 41]);
     }
+    #[test]
+    fn empty_rows_are_left_out() {
+        let (w, h) = (400, 300);
+        let mut px = vec![64u16; w * h];
+        assert_eq!(filled(&px, w, h), h);
+        px[225 * w..].fill(0);
+        px[1] = 900;
+        px[50] = 700;
+        let n = filled(&px, w, h);
+        let (m, size) = middle(&px, w, h, n);
+        assert_eq!((n, size, m.len(), m[0]), (224, (298, 224), 298 * 224, 700));
+        // A dark picture is not an empty one.
+        assert_eq!(filled(&vec![0; w * h], w, h), h);
+    }
     /// A drawn scene without any noise, and a driver that gives numbers in units of its own.
     #[test]
     fn odd_sensors_give_a_photo_too() {
@@ -229,7 +264,7 @@ mod tests {
         };
         let at = std::time::Instant::now();
         let r = Raws { about, shots: vec![px; 4], noise: [4.0, 9.95], zoom: 1.0, kind: Kind::Day, mirror: false };
-        let (i, _, raw) = finish(r, &Look { mean: 0.6, ..Look::default() }, false).unwrap();
+        let Done { img: i, raw, .. } = finish(r, &Look { mean: 0.6, ..Look::default() }, false).unwrap();
         let mean = i.px.iter().map(|v| *v as f64).sum::<f64>() / i.px.len() as f64;
         println!("{:?}, mean {mean:.0}", at.elapsed());
         assert!(raw.is_none() && (60.0..220.0).contains(&mean), "{mean}");

@@ -1,7 +1,7 @@
 //! Drives the camera on a thread of its own. The app says what it wants; this finds the way there.
 use crate::clock;
 use crate::phone::Phone;
-use crate::tape::{Pace, Spec, Tape};
+use crate::tape::{Feeder, Pace, Spec, Tape};
 use anyhow::{Result, bail, ensure};
 use camera::dng::{self, Raw};
 use camera::eyes::Eyes;
@@ -186,6 +186,8 @@ struct Ctx {
     phone: Arc<Phone>,
     about: About,
     watch: Mutex<Watch>,
+    /// Takes the preview for Live Photos.
+    live: Mutex<Option<Feeder>>,
     /// Callbacks read it for as long as they use their reader.
     closed: RwLock<bool>,
 }
@@ -291,6 +293,11 @@ unsafe extern "C" fn on_preview(p: *mut c_void, r: *mut sys::AImageReader) {
         eyes.show(&frame);
         t
     });
+    if let Some(l) = &*c.live.lock().unwrap()
+        && let Some(f) = i.frame(c.about, zoom, None)
+    {
+        l.give(&f);
+    }
     // Measured here, so that the drawing thread keeps its time for the 120 pictures a second.
     let (zoom, step, wrong) = {
         let mut w = c.watch.lock().unwrap();
@@ -437,6 +444,7 @@ impl Drop for Session {
         // Waits for callbacks that are at work; later ones do nothing. A picture still in the slot,
         // or in the hands of the drawing thread, goes back before its reader.
         *self.ctx.closed.write().unwrap() = true;
+        *self.ctx.live.lock().unwrap() = None;
         let mut s = self.ctx.shared.slot.lock().unwrap();
         if s.about.serial == self.ctx.serial {
             (s.image, s.tex) = (None, None);
@@ -1031,9 +1039,10 @@ impl Engine {
         let size = k.lens.photos.get(w.photo).or(k.lens.photos.last()).map(|s| (s.0 as i32, s.1 as i32)).unwrap_or((640, 480));
         let raw = c.largest(cams::RAW16).filter(|_| w.raw);
         let a = ratio(size);
-        let live = c.streams.iter().filter(|s| s.0 == cams::PRIVATE && s.1 <= 1920 && (ratio((s.1, s.2)) - a).abs() < 0.03).max_by_key(|s| s.1).map(|s| Spec { w: s.1 as u32, h: s.2 as u32, fps: 30 });
-        for (wide, raw, live) in [(1600, raw, live.filter(|_| w.live)), (1600, None, live.filter(|_| w.live)), (1600, raw, None), (1600, None, None), (1280, None, None), (720, None, None)] {
-            v.push(Plan { view: self.view(c, a, wide, 24), jpeg: Some(size), raw, film: live, live: live.is_some(), way: PLAIN });
+        for (wide, raw, live) in [(1600, raw, w.live), (1600, None, w.live), (1600, raw, false), (1600, None, false), (1280, None, false), (720, None, false)] {
+            let view = self.view(c, a, wide, 24);
+            let film = live.then_some(Spec { w: view.0 as u32, h: view.1 as u32, fps: 30 });
+            v.push(Plan { view, jpeg: Some(size), raw, film, live, way: PLAIN });
         }
         v
     }
@@ -1061,7 +1070,7 @@ impl Engine {
         let k = self.cams.clone();
         let k = &k[w.lens];
         let about = About { lens: w.lens, serial: self.serial, turn: k.cam.turn, mirror: k.lens.front, base: k.lens.base };
-        let c: &'static Ctx = Box::leak(Box::new(Ctx { serial: self.serial, tx: self.tx.clone(), shared: self.shared.clone(), phone: self.phone.clone(), about, watch: Default::default(), closed: RwLock::new(false) }));
+        let c: &'static Ctx = Box::leak(Box::new(Ctx { serial: self.serial, tx: self.tx.clone(), shared: self.shared.clone(), phone: self.phone.clone(), about, watch: Default::default(), live: Mutex::new(None), closed: RwLock::new(false) }));
         let t0 = clock::us();
         let mut last = anyhow::anyhow!("no way to set it up");
         for (i, p) in plans.into_iter().enumerate().skip(self.skip) {
@@ -1135,9 +1144,9 @@ impl Engine {
         let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 8, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
         let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
-        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr())].into_iter().flatten().collect();
+        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().and_then(|t| t.window.as_ref()).map(|t| t.ptr().as_ptr())].into_iter().flatten().collect();
         // The frame rate is part of the setup: many drivers plan their buffers and clocks by it.
-        let first = Request::new(d, if s.tape.is_some() { 3 } else { 1 }, &[])?;
+        let first = Request::new(d, if s.tape.is_some() && !p.live { 3 } else { 1 }, &[])?;
         self.dress(&first, w, &s, false);
         if s.fps == 60 {
             // SAFETY: only asks; the entry is not kept.
@@ -1168,6 +1177,7 @@ impl Engine {
             }
             ensure!(r == 0 && !s.ptr.is_null(), "refused ({ok}, {r})");
         }
+        *c.live.lock().unwrap() = s.tape.as_ref().filter(|_| p.live).map(|t| t.feeder());
         Ok(s)
     }
 
@@ -1202,6 +1212,15 @@ impl Engine {
             _ => 1,
         });
         r.u8(T::ACAMERA_FLASH_MODE, if w.torch && c.flash && film { 2 } else { 0 });
+        if let Some((iso, time)) = w.hand.filter(|_| k.lens.sensor.is_some()) {
+            // The view goes on at a pace one can follow, with the same light as far as that is possible.
+            let most = if film { 1.0 / s.fps.max(1) as f32 } else if still { 60.0 } else { 1.0 / 15.0 };
+            let t = time.min(most).max(c.shutter.0 as f32 * 1e-9);
+            r.u8(T::ACAMERA_CONTROL_AE_MODE, 0);
+            r.i32s(T::ACAMERA_SENSOR_SENSITIVITY, &[((iso * time / t) as i32).clamp(c.iso.0, c.iso.1)]);
+            r.i64(T::ACAMERA_SENSOR_EXPOSURE_TIME, ((t * 1e9) as i64).clamp(c.shutter.0, c.shutter.1));
+            r.i64(T::ACAMERA_SENSOR_FRAME_DURATION, (t.max(1.0 / range.1.max(1) as f32) * 1e9) as i64);
+        }
         // Drivers that offer the switch want it both ways, or keep the last state.
         if film && c.sixty.is_some() {
             r.i32s(T(cams::tag::MTK_SIXTY), &[(s.fps == 60 && range.1 == 60) as i32]);
@@ -1224,6 +1243,10 @@ impl Engine {
         let af = if tapped { 1 } else if film && c.af.contains(&3) { 3 } else if c.af.contains(&4) { 4 } else { c.af.first().copied().unwrap_or(0) };
         r.u8(T::ACAMERA_CONTROL_AF_MODE, af as u8);
         r.u8(T::ACAMERA_CONTROL_AF_TRIGGER, 0);
+        if let Some(f) = w.focus.filter(|_| c.closest > 0.0) {
+            r.u8(T::ACAMERA_CONTROL_AF_MODE, 0);
+            r.f32(T::ACAMERA_LENS_FOCUS_DISTANCE, f.clamp(0.0, 1.0) * c.closest);
+        }
         if let Some((u, v, _)) = w.point {
             let a = self.area(w, s, u, v);
             if c.regions.1 > 0 {
@@ -1263,7 +1286,7 @@ impl Engine {
     fn state(&self, w: &Want) -> String {
         let lock = w.lock && clock::us() - self.aim_at > SEC;
         let film = self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse);
-        format!("{:.4} {:.2} {:?} {} {:?} {lock} {film} {}", w.zoom, w.ev, w.flash, w.torch, w.point, w.steady)
+        format!("{:.4} {:.2} {:?} {} {:?} {lock} {film} {} {:?} {:?}", w.zoom, w.ev, w.flash, w.torch, w.point, w.steady, w.hand, w.focus)
     }
     fn callbacks(c: &'static Ctx, shot: bool) -> sys::ACameraCaptureSession_captureCallbacks {
         sys::ACameraCaptureSession_captureCallbacks {
@@ -1281,9 +1304,9 @@ impl Engine {
     fn stream(&self, w: &Want) -> Result<Request> {
         let (Some(d), Some(s)) = (&self.dev, &self.ses) else { bail!("closed") };
         let mut to = vec![s.view.1];
-        let on = s.plan.live || self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse);
-        if let Some(t) = s.tape.as_ref().filter(|_| on) {
-            to.push(t.window.ptr().as_ptr());
+        let on = self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse);
+        if let Some(t) = s.tape.as_ref().filter(|_| on).and_then(|t| t.window.as_ref()) {
+            to.push(t.ptr().as_ptr());
         }
         let r = Request::new(d, if s.tape.is_some() && !s.plan.live { 3 } else { 1 }, &to)?;
         self.dress(&r, w, s, false);
@@ -1370,7 +1393,8 @@ impl Engine {
             all.push(r);
         }
         let last = Request::new(d, 2, &[s.view.1, jpeg.1])?;
-        self.dress(&last, w, s, true);
+        // It is only there for the notes in the file: quick, however long the others take.
+        self.dress(&last, &Want { hand: w.hand.map(|(i, t)| (i, t.min(1.0 / 15.0))), ..w.clone() }, s, true);
         all.push(last);
         let mut cb = Self::callbacks(s.ctx, true);
         let mut ps: Vec<_> = all.iter().map(|r| r.0).collect();
@@ -1380,7 +1404,7 @@ impl Engine {
         log::info!("series {x:?} at zoom {:.2}", w.zoom);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
         let zoom = w.zoom / self.cams[w.lens].lens.base;
-        self.pending.push_back(Pending { n: all.len(), each: 1, shot, raws: all.len() - 1, px: vec![], series: Some(x), zoom, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT + (x.seconds * 3e6) as i64, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
+        self.pending.push_back(Pending { n: all.len(), each: 1, shot, raws: all.len() - 1, px: vec![], series: Some(x), zoom, seen: None, live: s.plan.live && w.live && x.long() < 1.0, at: None, news: clock::us(), wait: WAIT + (x.seconds * 3e6) as i64, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
         Ok(())
     }
     /// Ends a series early.
@@ -1430,10 +1454,10 @@ impl Engine {
         for _ in 0..n {
             let mut to: Vec<_> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().filter(|_| raw).map(|r| r.1)].into_iter().flatten().collect();
             // The film goes on while a picture is taken.
-            if let Some(t) = &s.tape
-                && (s.plan.live || self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse))
+            if let Some(t) = s.tape.as_ref().and_then(|t| t.window.as_ref())
+                && self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse)
             {
-                to.push(t.window.ptr().as_ptr());
+                to.push(t.ptr().as_ptr());
             }
             let r = Request::new(d, if film { 4 } else { 2 }, &to)?;
             self.dress(&r, w, s, true);
@@ -1464,8 +1488,16 @@ impl Engine {
                 self.trouble(tr("The camera gave no picture", "Kamera tidak memberi gambar"));
                 continue;
             }
-            if let (Some((w, h, _)), Some(m)) = (p.px.first(), p.seen.take()) {
-                let mut about = self.raw(*w, *h, &m, p.turn, p.shot.taken);
+            if let (Some((w, h)), Some(m)) = (p.px.first().map(|s| (s.0, s.1)), p.seen.take()) {
+                let mut about = self.raw(w, h, &m, p.turn, p.shot.taken);
+                let full = camera::series::filled(&p.px[0].2, w, h);
+                if full < h {
+                    log::warn!("only {full} of {h} rows came from the sensor");
+                    p.px.iter_mut().for_each(|s| s.2 = camera::series::middle(&s.2, w, h, full).0);
+                    (about.w, about.h) = camera::series::middle(&[], w, h, full).1;
+                    // It is meant for the whole sensor.
+                    about.shade = None;
+                }
                 if let Some(x) = p.series {
                     log::info!("series: {} raw of {}, {} lost, noise {:?}, neutral {:?}, shading {:?}", p.px.len(), p.raws, p.lost, m.noise, m.neutral, about.shade.as_ref().map(|s| (s.0, s.1, s.2.len())));
                     p.shot.raws = Some(Raws { about, shots: p.px.drain(..).map(|p| p.2).collect(), noise: m.noise, zoom: p.zoom, kind: x.kind, mirror: p.mirror });
@@ -1549,6 +1581,7 @@ impl Engine {
         let pace = match w.mode {
             Mode::TimeLapse => Pace::Lapse,
             Mode::SloMo => Pace::Slow(spec.fps as f32 / 30.0),
+            _ if w.glide && spec.fps >= 48 => Pace::Slow(2.0),
             _ => Pace::Real,
         };
         let (uri, file) = self.phone.film()?;
@@ -1588,8 +1621,8 @@ impl Engine {
         self.next_lapse = now + every;
         self.lapses += 1;
         let (Some(d), Some(s)) = (&self.dev, &self.ses) else { return };
-        let Some(t) = &s.tape else { return };
-        if let Ok(r) = Request::new(d, 3, &[s.view.1, t.window.ptr().as_ptr()]) {
+        let Some(film) = s.tape.as_ref().and_then(|t| t.window.as_ref()) else { return };
+        if let Ok(r) = Request::new(d, 3, &[s.view.1, film.ptr().as_ptr()]) {
             self.dress(&r, w, s, false);
             self.once(&r, false);
         }

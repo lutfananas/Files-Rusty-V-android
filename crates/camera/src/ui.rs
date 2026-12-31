@@ -48,6 +48,14 @@ pub(crate) fn tool_icon(t: Tool) -> &'static str {
         Tool::Shadows => "circle_lefthalf_fill",
         Tool::Warmth => "thermometer",
         Tool::Motion => "wind",
+        Tool::Iso => "sun_max",
+        Tool::Shutter => "timer",
+        Tool::Focus => "viewfinder",
+        Tool::Sharp => "triangle",
+        Tool::Smooth => "circle_grid_hex",
+        Tool::Contrast => "circle_lefthalf_fill",
+        Tool::Glide => "film",
+        Tool::AddMe => "person_2",
     }
 }
 fn tool_name(t: Tool) -> &'static str {
@@ -71,11 +79,23 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Shadows => tr("SHADOWS", "BAYANGAN"),
         Tool::Warmth => tr("WARMTH", "KEHANGATAN"),
         Tool::Motion => tr("MOTION", "GERAK"),
+        Tool::Iso => "ISO",
+        Tool::Shutter => tr("SHUTTER", "RANA"),
+        Tool::Focus => tr("FOCUS", "FOKUS"),
+        Tool::Sharp => tr("SHARPNESS", "KETAJAMAN"),
+        Tool::Smooth => tr("NOISE", "DERAU"),
+        Tool::Contrast => tr("CONTRAST", "KONTRAS"),
+        Tool::Glide => "CINEMATIC PAN",
+        Tool::AddMe => "ADD ME",
     }
 }
 /// Capitals with a little more air between them.
 fn spaced(t: &str) -> String {
     t.chars().flat_map(|c| [c, '\u{200A}']).collect::<String>().trim_end().to_owned()
+}
+/// As on the dials of cameras: 125, not 126.
+fn camera_time(v: f32) -> i32 {
+    [4, 5, 6, 8, 10, 13, 15, 20, 25, 30, 40, 50, 60, 80, 100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1000, 1250, 1600, 2000, 2500, 3200, 4000, 5000, 6400, 8000].into_iter().min_by_key(|n| ((*n as f32 / v).log2().abs() * 1e4) as i32).unwrap()
 }
 /// What the lens blur stands for as an aperture.
 fn stop(depth: f32) -> f32 {
@@ -97,12 +117,13 @@ fn turned(s: &Shown) -> [[f32; 3]; 3] {
 impl App {
     fn tools(&self) -> Vec<Tool> {
         // Only for cameras that show what their sensor saw.
-        let own = |t: &Tool| !matches!(t, Tool::Hdr | Tool::Motion) || self.lens_now().is_some_and(|l| l.sensor.is_some());
+        let own = |t: &Tool| !matches!(t, Tool::Hdr | Tool::Motion | Tool::Iso | Tool::Shutter | Tool::Focus | Tool::Sharp | Tool::Smooth) || self.lens_now().is_some_and(|l| l.sensor.is_some());
         let v = match self.mode {
-            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Motion, Tool::Depth, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
-            Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Grid, Tool::Level],
+            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Motion, Tool::AddMe, Tool::Depth, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
+            Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Grid, Tool::Level],
             Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
             Mode::Sphere => vec![Tool::Exposure, Tool::Level],
+            Mode::Video => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Glide, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Grid],
             _ => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Grid],
         };
         v.into_iter().filter(own).collect()
@@ -133,8 +154,27 @@ impl App {
             Tool::Shadows => self.shadows != 0.0,
             Tool::Warmth => self.warm != 0.0,
             Tool::Motion => matches!(self.motion, 1 | 2),
+            Tool::Iso => self.pro[0] >= 0.5,
+            Tool::Shutter => self.pro[1] >= 0.5,
+            Tool::Focus => self.pro[2] >= 0.5,
+            Tool::Sharp => p.sharp != 0.0,
+            Tool::Smooth => p.smooth != 0.0,
+            Tool::Contrast => p.contrast != 0.0,
+            Tool::Glide => self.glide,
+            Tool::AddMe => self.add != Add::Off,
             _ => false,
         }
+    }
+    /// What a setting by hand says; nothing while it is automatic.
+    fn set_to(&self, t: Tool) -> Option<String> {
+        let v = self.on_ruler(t)?;
+        Some(match t {
+            Tool::Iso => format!("{v:.0}"),
+            Tool::Shutter if v < 0.3 => format!("1/{}", camera_time(1.0 / v)),
+            Tool::Shutter => format!("{v:.1}s"),
+            _ if v <= 0.0 => "∞".into(),
+            _ => format!("{:.0}", (1.0 - v.sqrt()) * 100.0),
+        })
     }
     fn held(&self, a: Act) -> f32 {
         (self.pressed == Some(a)) as u8 as f32
@@ -245,8 +285,18 @@ impl App {
                     self.slash(x, y, size, c);
                 }
             }
-            Tool::Shadows if self.shadows != 0.0 => self.word(&format!("{:+.0}", self.shadows * 100.0), x, y, size * 0.56, 600, c),
-            Tool::Warmth if self.warm != 0.0 => self.word(&format!("{:+.0}", self.warm * 100.0), x, y, size * 0.56, 600, c),
+            Tool::Shadows | Tool::Warmth | Tool::Sharp | Tool::Smooth | Tool::Contrast if self.lit(t) => {
+                let v = *self.value(t);
+                self.word(&format!("{:+.0}", v * 100.0), x, y, size * 0.56, 600, c);
+            }
+            Tool::Iso | Tool::Shutter | Tool::Focus => match self.set_to(t) {
+                Some(s) => self.word(&s, x, y, size * if s.len() > 4 { 0.36 } else { 0.5 }, 650, c),
+                None => match t {
+                    Tool::Iso => self.word("ISO", x, y, size * 0.5, 700, c),
+                    Tool::Shutter => self.word("S", x, y, size * 0.8, 600, c),
+                    _ => self.word("MF", x, y, size * 0.56, 700, c),
+                },
+            },
             Tool::Night if self.motion == 3 => self.sign("sparkles", x, y, size * 1.05, c),
             Tool::Motion => {
                 // Lines of what went by, and the thing itself.
@@ -423,6 +473,14 @@ impl App {
                 }
             }
             (self.cur, self.under) = (Some(s), under);
+        }
+        // The first photo of "Add Me", for the second to be taken from the same place.
+        if let Add::Second(_, t) = &self.add {
+            let (t, p) = (t.clone(), self.picture);
+            let a = t.w as f32 / t.h as f32;
+            // It may have been cut to another shape than the view's picture.
+            let (iw, ih) = if a > p.w / p.h { (p.w, p.w / a) } else { (p.h * a, p.h) };
+            self.cv.image(&t, rect(p.cx() - iw / 2.0, p.cy() - ih / 2.0, iw, ih), 0.0, [0.0, 0.0, 1.0, 1.0], W.a(0.45), 0.0);
         }
         // The other lens's last picture melts into this one.
         if let Some(o) = self.old.take() {
@@ -934,7 +992,9 @@ impl App {
             return;
         }
         let tools = self.tools();
-        let rows = tools.len().div_ceil(3) as f32;
+        // More than five rows of three would lie on top of each other.
+        let cols = if tools.len() > 15 { 4 } else { 3 };
+        let rows = tools.len().div_ceil(cols) as f32;
         match self.tool {
             Some(Tool::Styles) => self.page = 268.0,
             Some(Tool::Size | Tool::Format) => {
@@ -975,23 +1035,24 @@ impl App {
                     self.cv.icon("gear", x, ty, 20.0, W.a(0.75 - 0.35 * self.held(act)));
                     self.hits.push((rect(x - 24.0, ty - 22.0, 48.0, 44.0), Zone::Act(act)));
                 }
-                let step = 115.4 * w / 402.0;
+                let step = if cols == 4 { 91.0 } else { 115.4 } * w / 402.0;
+                let size = if cols == 4 { 0.85 } else { 1.0 };
                 let pins = if self.mode.films() { self.prefs.film_pins.clone() } else { self.prefs.pins.clone() };
                 for (i, t) in tools.into_iter().enumerate() {
-                    let (x, y) = (r.cx() + step * ((i % 3) as f32 - 1.0), r.y + 84.0 + (i / 3) as f32 * step_y);
+                    let (x, y) = (r.cx() + step * ((i % cols) as f32 - (cols - 1) as f32 / 2.0), r.y + 84.0 + (i / cols) as f32 * step_y);
                     let act = Act::Tool(t);
                     let h = self.held(act);
-                    let d = 68.0 + h * 4.0;
+                    let d = 68.0 * size + h * 4.0;
                     self.cv.rrect(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, K.mix(W, 0.16 * h).a(0.44));
-                    self.draw_tool(t, x, y, 27.0, if self.lit(t) && t != Tool::Night { YELLOW } else { W });
-                    self.cv.label(&spaced(tool_name(t)), x, y + 51.0, 13.5, 420, W.a(0.88), Align::Center);
+                    self.draw_tool(t, x, y, 27.0 * size, if self.lit(t) && t != Tool::Night { YELLOW } else { W });
+                    self.cv.label_max(&spaced(tool_name(t)), x, y + 34.0 * size + 17.0, 13.5 * size, 420, W.a(0.88), Align::Center, step - 4.0);
                     if ed {
                         let on = pins.contains(&t);
-                        let (bx, by) = (x + 25.0, y - 25.0);
+                        let (bx, by) = (x + 25.0 * size, y - 25.0 * size);
                         self.cv.rrect(rect(bx - 10.0, by - 10.0, 20.0, 20.0), 10.0, if on { RED } else { Color::hex(0x34C759) });
                         self.cv.icon(if on { "minus" } else { "plus" }, bx, by, 12.0, W);
                     }
-                    self.hits.push((rect(x - step / 2.0, y - 40.0, step, 104.0), Zone::Act(act)));
+                    self.hits.push((rect(x - step / 2.0, y - 40.0, step, step_y.min(104.0)), Zone::Act(act)));
                 }
             }
             Some(t) => {
@@ -1070,13 +1131,13 @@ impl App {
                 let v = self.prefs.depth;
                 self.ruler(Slider::Depth, r, v * 26.0, 10.0, (1, 26), &format!("ƒ{:.1}", stop(v)));
             }
-            Tool::Shadows => {
-                let v = self.shadows;
-                self.ruler(Slider::Shadows, r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
+            Tool::Shadows | Tool::Warmth | Tool::Sharp | Tool::Smooth | Tool::Contrast => {
+                let v = *self.value(t);
+                self.ruler(Slider::Of(t), r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
             }
-            Tool::Warmth => {
-                let v = self.warm;
-                self.ruler(Slider::Warmth, r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
+            Tool::Iso | Tool::Shutter | Tool::Focus => {
+                let (v, text) = (*self.value(t), self.set_to(t));
+                self.ruler(Slider::Of(t), r, v, STEP, (0, self.steps(t)), text.as_deref().unwrap_or(tr("Auto", "Otomatis")));
             }
             Tool::Hdr => self.choices(t, r, &s(&[tr("Off", "Mati"), tr("On", "Nyala"), tr("Enhanced", "Ditingkatkan")]), self.prefs.hdr as usize, 3),
             Tool::Night => {
@@ -1214,6 +1275,7 @@ impl App {
             val(tr("Record Slo-mo", "Rekam Slo-mo"), slow),
             sw(tr("Video Stabilization", "Stabilisasi Video"), p.steady),
             sw(tr("Night Mode by Itself", "Mode Malam Otomatis"), p.night),
+            sw("Ultra HDR", p.ultra),
             head(tr("COMPOSITION", "KOMPOSISI")),
             sw(tr("Grid", "Kisi"), p.grid),
             sw(tr("Level", "Penanda Datar"), p.level),
@@ -1235,13 +1297,14 @@ impl App {
             3 => p.slow = next(&l.map(|l| l.fast).unwrap_or_default(), p.slow),
             4 => p.steady = !p.steady,
             5 => p.night = !p.night,
-            7 => p.grid = !p.grid,
-            8 => p.level = !p.level,
-            9 => p.mirror = !p.mirror,
-            11 => p.classic = !p.classic,
-            12 => p.codes = !p.codes,
-            13 => p.sound = !p.sound,
-            14 => p.keep = !p.keep,
+            6 => p.ultra = !p.ultra,
+            8 => p.grid = !p.grid,
+            9 => p.level = !p.level,
+            10 => p.mirror = !p.mirror,
+            12 => p.classic = !p.classic,
+            13 => p.codes = !p.codes,
+            14 => p.sound = !p.sound,
+            15 => p.keep = !p.keep,
             _ => {}
         }
     }

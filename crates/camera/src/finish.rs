@@ -18,6 +18,12 @@ pub struct Look {
     /// How bright the preview was on the whole, 0..1 as on the screen, so that the photo is no
     /// surprise; 0 when nobody looked.
     pub mean: f32,
+    /// The owner's taste, -1..1: finer edges, less noise, deeper contrast.
+    pub sharp: f32,
+    pub smooth: f32,
+    pub contrast: f32,
+    /// Also tell how the lights shine on a screen that goes beyond white.
+    pub ultra: bool,
 }
 
 type M3 = [[f32; 3]; 3];
@@ -273,7 +279,7 @@ fn fuse(y: &Plane, short: f32, long: f32, look: &Look) -> Light {
     let mut v: Vec<f32> = all.v.iter().copied().step_by(3).collect();
     v.sort_by(f32::total_cmp);
     let black = (v[v.len() / 100] - 0.02).clamp(0.0, 0.09);
-    let mean = v.iter().map(|v| tone(*v, black, 1.0)).sum::<f32>() / v.len() as f32;
+    let mean = v.iter().map(|v| tone(*v, black, 1.0, 0.5)).sum::<f32>() / v.len() as f32;
     // Few scenes should look darker than this as a whole, unless they are.
     let mid = if look.night { 0.30 } else { 0.46 };
     let (mid, least, most) = if look.mean > 0.0 {
@@ -287,13 +293,41 @@ fn fuse(y: &Plane, short: f32, long: f32, look: &Look) -> Light {
     Light { a, b, black, bend: (f32::ln(mid) / mean.clamp(0.02, 0.98).ln()).clamp(least, most) }
 }
 
+/// The most a light may shine beyond white, in stops.
+const SHINE: f32 = 2.0;
+/// Paper white hides how much brighter lamps, sky and glitter really were: the picture had to push
+/// them down to fit them in. Where it did, a screen with more light may give some of it back.
+fn lights(y: &Plane, l: &Light, turn: u8) -> Option<lumina::hdr::Map> {
+    let gain = |i: usize| l.a.v[i] * (y.v[i] + DARK).ln() + l.b.v[i];
+    let shown = |i: usize| tone(encode(((y.v[i]) * gain(i).exp()).min(1.0)), l.black, l.bend, 0.5);
+    // What the middling parts got is the measure for all.
+    let mut mid: Vec<f32> = (0..y.v.len()).step_by(5).filter(|i| (0.25..0.6).contains(&shown(*i))).map(gain).collect();
+    if mid.len() < 32 {
+        return None;
+    }
+    let k = mid.len() / 2;
+    let usual = *mid.select_nth_unstable_by(k, f32::total_cmp).1;
+    let step = |v: f32, a: f32, b: f32| { let t = ((v - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    let v = Plane { w: y.w, h: y.h, v: (0..y.v.len()).into_par_iter().map(|i| {
+        let lost = ((usual - gain(i)) / std::f32::consts::LN_2).max(0.0) * 0.7;
+        // Where the sensor was full, nobody knows how bright it was: rather bright.
+        let full = step(y.v[i], 0.85, 1.0) * 0.8;
+        ((lost + full) * step(shown(i), 0.55, 0.95) / SHINE).clamp(0.0, 1.0)
+    }).collect() }.blur(1);
+    if v.v.iter().all(|v| *v < 0.02) {
+        return None;
+    }
+    let px = v.v.iter().flat_map(|v| { let v = (v * 255.0 + 0.5) as u8; [v, v, v, 255] }).collect();
+    Some(lumina::hdr::Map { img: lumina::hdr::turned(Image { w: y.w as u32, h: y.h as u32, px }, turn), stops: SHINE })
+}
+
 /// Rows worked on at a time, and how many more are looked at on each side.
 const STRIP: usize = 64;
 const EDGE: usize = 12;
 
 /// `v`: the sensor's values above black, 0..1, row by row. `noise`: what is left of it, as in
 /// [`crate::plus::Burst::noise`].
-pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Image {
+pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (Image, Option<lumina::hdr::Map>) {
     let (w, h) = (about.w & !1, about.h & !1);
     let full = about.w;
     // Which colour each photosite of a square has.
@@ -323,7 +357,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
             *v = (*v * (a + (b - a) * (t - i as f32))).min(1.0);
         }
     });
-    calm(&mut v, full, w, h, &cfa, wb, noise);
+    calm(&mut v, full, w, h, &cfa, wb, noise.map(|n| n * (look.smooth * 3.0).exp2()));
 
     let small = {
         let (sw, sh) = (w / SMALL, h / SMALL);
@@ -340,6 +374,10 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
     };
     let (short, long) = needs(&small, look);
     let light = fuse(&small, short, long, look);
+    let map = look.ultra.then(|| lights(&small, &light, about.turn as u8)).flatten();
+    // The smallest differences are noise rather than detail.
+    let (fine, strong) = (0.006 * (look.smooth * 2.0).exp2(), (look.sharp * 1.6).exp2());
+    let bend = look.contrast.clamp(-1.0, 1.0) * 0.5 + 0.5;
 
     // What was enlarged has its detail in wider waves.
     let ring = (look.zoom.round() as isize).clamp(1, 5);
@@ -365,7 +403,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
             let (sx, sy) = ((x as f32 + 0.5) / SMALL as f32 - 0.5, (y as f32 + 0.5) / SMALL as f32 - 0.5);
             let g = (light.a.smooth(sx, sy) * (l + DARK).ln() + light.b.smooth(sx, sy)).exp().clamp(0.05, 64.0);
             *c = o.map(|v| v * g);
-            shine[i] = tone(encode(luma(*c)), light.black, light.bend);
+            shine[i] = tone(encode(luma(*c)), light.black, light.bend, bend);
         }
         for y in 0..rows {
             let r = y0 - top + y;
@@ -381,8 +419,8 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
                 // Two rings around it say what is fine detail here.
                 let near = (s(-n, 0) + s(n, 0) + s(0, -n) + s(0, n)) * 0.15 + (s(-n, -n) + s(n, -n) + s(-n, n) + s(n, n)) * 0.1;
                 let far = (s(-f, 0) + s(f, 0) + s(0, -f) + s(0, f)) * 0.15 + (s(-f, -f) + s(f, -f) + s(-f, f) + s(f, f)) * 0.1;
-                let core = |d: f32| d * (d.abs() / (d.abs() + 0.006));
-                let sharp = (core(here - near) * 1.5 + core(near - far) * 0.7) * edge.clamp(-0.15, 0.15);
+                let core = |d: f32| d * (d.abs() / (d.abs() + fine));
+                let sharp = (core(here - near) * 1.5 + core(near - far) * 0.7) * edge.clamp(-0.15, 0.15) * strong;
                 let want = decode((here + sharp).clamp(0.0, 1.0));
                 let l = luma(c).max(1e-6);
                 // The same light in less or more colour: towards white where it gets too bright.
@@ -401,13 +439,13 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
         }
     });
     let img = Image { w: w as u32, h: h as u32, px };
-    lumina::hdr::turned(img, about.turn as u8)
+    (lumina::hdr::turned(img, about.turn as u8), map)
 }
 /// A gentle S: deeper shade, clearer lights.
-fn tone(x: f32, black: f32, bend: f32) -> f32 {
+fn tone(x: f32, black: f32, bend: f32, deep: f32) -> f32 {
     let x = ((x - black) / (1.0 - black)).clamp(0.0, 1.0).powf(bend);
     let s = x * x * (3.0 - 2.0 * x);
-    x + (s - x) * 0.5
+    x + (s - x) * deep
 }
 /// How much a place (0..1) has to be brightened for photosite `c` of the order R, G, G, B.
 pub fn shade(r: &Raw, x: f32, y: f32, c: usize) -> f32 {

@@ -9,7 +9,7 @@ use crate::rig::*;
 use crate::series::{Kind, Series};
 use crate::sphere::{self, Sphere};
 use crate::still::{Cut, Pano};
-use crate::work::{Done, Job, Worker};
+use crate::work::{Done, Job, With, Worker};
 use lumina::edit::{Adj, Recipe};
 use lumina::edit::look::{LOOKS, Look};
 use lumina::gfx::*;
@@ -41,6 +41,18 @@ pub enum Tool {
     Shadows,
     Warmth,
     Motion,
+    /// Set by hand: how sensitive, how long, how far.
+    Iso,
+    Shutter,
+    Focus,
+    /// How photos made of raw ones are finished.
+    Sharp,
+    Smooth,
+    Contrast,
+    /// A slow, calm sweep over a place, at half the speed.
+    Glide,
+    /// Two photos by two people become one of all.
+    AddMe,
 }
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -74,6 +86,11 @@ pub struct Prefs {
     pub classic: bool,
     /// Photos made of several raw ones: 0 not, 1 as many as the light asks for, 2 more.
     pub hdr: u8,
+    /// Light beyond white, for screens that have it.
+    pub ultra: bool,
+    pub sharp: f32,
+    pub smooth: f32,
+    pub contrast: f32,
     /// Which arrangement of the screen the pins were chosen for; 0 before there were several.
     #[serde(default)]
     pub layout: u8,
@@ -119,6 +136,10 @@ impl Default for Prefs {
             film_pins: vec![Tool::Size, Tool::Flash],
             classic: false,
             hdr: 1,
+            ultra: true,
+            sharp: 0.0,
+            smooth: 0.0,
+            contrast: 0.0,
             layout: LAYOUT,
         }
     }
@@ -147,8 +168,8 @@ pub enum Act {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slider {
     Exposure,
-    Shadows,
-    Warmth,
+    /// The value of a tool that has just one.
+    Of(Tool),
     Tone,
     Depth,
     Looks,
@@ -208,6 +229,26 @@ pub(crate) struct Shown {
     /// How the view moved since it was taken.
     pub moved: Motion,
 }
+
+/// How far "Add Me" is.
+#[derive(Clone, Default)]
+pub(crate) enum Add {
+    #[default]
+    Off,
+    First,
+    /// The first photo, and as it is laid over the view.
+    Second(Arc<lumina::gfx::Image>, Arc<Tex>),
+}
+impl PartialEq for Add {
+    fn eq(&self, o: &Self) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(o)
+    }
+}
+/// The shortest time on the ruler, and the steps of the one for the distance.
+const QUICK: f32 = 1.0 / 8000.0;
+const FAR: i32 = 21;
+/// Between the marks of the rulers for settings by hand.
+pub(crate) const STEP: f32 = 12.0;
 
 pub struct App {
     pub gpu: Renderer,
@@ -282,6 +323,12 @@ pub struct App {
     /// How much the dark parts are lifted and how warm the light looks, -1 to 1.
     pub(crate) shadows: f32,
     pub(crate) warm: f32,
+    /// ISO, time and distance set by hand, in steps of the ruler; 0 is automatic.
+    pub(crate) pro: [f32; 3],
+    /// The light (ISO × seconds) and the brightness on screen when the camera last chose itself.
+    metered: (f32, f32),
+    pub(crate) glide: bool,
+    pub(crate) add: Add,
     /// For the next photos: 0 as always, 1 traces of what moves, 2 the phone follows something,
     /// 3 the sky at night.
     pub(crate) motion: u8,
@@ -417,6 +464,10 @@ impl App {
             ev: 0.0,
             shadows: 0.0,
             warm: 0.0,
+            pro: [0.0; 3],
+            metered: (0.0, 0.0),
+            glide: false,
+            add: Add::Off,
             motion: 0,
             drift: 0.0,
             rest: 0.0,
@@ -513,6 +564,8 @@ impl App {
         let Some(l) = self.lens_now() else { return self.prefs.film };
         let (want, all) = if self.mode == Mode::SloMo { (self.prefs.slow, &l.fast) } else { (self.prefs.film, &l.films) };
         let all = if all.is_empty() { &l.films } else { all };
+        // Twice as many pictures as it is shown with.
+        let want = if self.glides() { Film { fps: 60, ..want } } else { want };
         let far = |f: &&Film| (f.h.abs_diff(want.h) * 1000 + f.fps.abs_diff(want.fps), u32::MAX - f.fps);
         all.iter().min_by_key(far).copied().unwrap_or(want)
     }
@@ -539,7 +592,7 @@ impl App {
             raw: self.many() || self.keeps(),
             keep: self.keeps(),
             live: self.prefs.live && self.mode == Mode::Photo,
-            steady: self.prefs.steady,
+            steady: self.prefs.steady || self.glides(),
             zoom,
             ev: self.ev,
             flash: if self.night() > 0 { Flash::Off } else { self.prefs.flash },
@@ -549,13 +602,20 @@ impl App {
             turn: self.turn,
             mirror: self.front && self.prefs.mirror,
             sound: true,
+            hand: self.by_hand().filter(|_| self.mode != Mode::SloMo),
+            focus: self.on_ruler(Tool::Focus),
+            glide: self.glides(),
         }
+    }
+    /// Whether films are slowed for a calm sweep.
+    pub(crate) fn glides(&self) -> bool {
+        self.glide && self.mode == Mode::Video
     }
     /// How many exposures a night shot takes; 0 when it is bright enough.
     pub(crate) fn night(&self) -> u32 {
         let l = self.rig.light();
         let dark = l.iso * l.seconds;
-        if self.mode != Mode::Photo || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
+        if self.mode != Mode::Photo || self.by_hand().is_some() || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
     }
     /// The exposures the next photo is made of, when it is made of raw ones.
     pub(crate) fn series(&self) -> Option<Series> {
@@ -569,6 +629,10 @@ impl App {
         if light.iso <= 0.0 || light.seconds <= 0.0 {
             return None;
         }
+        if let Some((iso, seconds)) = self.by_hand().filter(|_| !matches!(self.motion, 1 | 2)) {
+            let frames = if seconds < 1.0 / 15.0 { 5 } else { ((0.6 / seconds) as u32).clamp(1, 6) };
+            return Some(Series { frames, iso, seconds, kind: Kind::Day });
+        }
         let still = self.now - self.rest > 1.5;
         Some(match self.motion {
             1 | 2 => Series::motion(&light, &s, self.motion == 2),
@@ -578,6 +642,61 @@ impl App {
             _ if self.waiting + self.saving >= 2 => return None,
             _ => Series::day(&light, &s, self.clipped, self.prefs.hdr > 1),
         })
+    }
+    /// How many steps the ruler of a setting by hand has, after "automatic".
+    pub(crate) fn steps(&self, t: Tool) -> i32 {
+        let Some(s) = self.lens_now().and_then(|l| l.sensor) else { return 0 };
+        let third = |a: f32, b: f32| ((b / a).log2() * 3.0).floor() as i32 + 1;
+        match t {
+            Tool::Iso => third(s.iso.0, s.iso.1),
+            Tool::Shutter => third(s.seconds.0.max(QUICK), s.seconds.1.min(30.0)),
+            _ => FAR,
+        }
+    }
+    pub(crate) fn on_ruler(&self, t: Tool) -> Option<f32> {
+        let i = match t { Tool::Iso => 0, Tool::Shutter => 1, _ => 2 };
+        let (n, s) = (self.pro[i].round(), self.lens_now()?.sensor?);
+        if n < 1.0 {
+            return None;
+        }
+        Some(match t {
+            Tool::Iso => (s.iso.0 * ((n - 1.0) / 3.0).exp2()).min(s.iso.1),
+            Tool::Shutter => s.seconds.0.max(QUICK) * ((n - 1.0) / 3.0).exp2(),
+            // Of the nearest it can: far away in fine steps.
+            _ => (1.0 - (n - 1.0) / (FAR - 1) as f32).powi(2),
+        })
+    }
+    /// ISO and seconds, if the owner set one of them or both; the other then follows the light.
+    pub(crate) fn by_hand(&self) -> Option<(f32, f32)> {
+        let s = self.lens_now()?.sensor?;
+        let light = self.metered.0;
+        match (self.on_ruler(Tool::Iso), self.on_ruler(Tool::Shutter)) {
+            (Some(i), Some(t)) => Some((i, t)),
+            (Some(i), None) if light > 0.0 => Some((i, (light / i).clamp(s.seconds.0, s.seconds.1.min(0.25)))),
+            (None, Some(t)) if light > 0.0 => Some(((light / t).clamp(s.iso.0, s.iso.1), t)),
+            _ => None,
+        }
+    }
+    /// What the camera does by itself no longer happens once one of the two is set by hand: then the
+    /// brightness on screen is held here.
+    fn meter(&mut self) {
+        let l = self.rig.light();
+        match (self.on_ruler(Tool::Iso), self.on_ruler(Tool::Shutter), self.lens_now().and_then(|l| l.sensor)) {
+            (Some(_), Some(_), _) => {}
+            (None, None, _) | (_, _, None) => {
+                if l.iso > 0.0 && l.seconds > 0.0 {
+                    self.metered = (l.iso * l.seconds, self.mean);
+                }
+            }
+            (i, t, Some(s)) => {
+                let k = (self.metered.1.clamp(0.1, 0.7) / self.mean.max(0.02)).clamp(0.25, 4.0).powf(0.25);
+                let (lo, hi) = match (i, t) {
+                    (Some(i), _) => (i * s.seconds.0, i * s.seconds.1.min(0.25)),
+                    (_, t) => { let t = t.unwrap_or(1.0); (t * s.iso.0, t * s.iso.1) }
+                };
+                self.metered.0 = (self.metered.0 * k).clamp(lo, hi);
+            }
+        }
     }
     /// Whether photos are made of several raw ones here. Larger pictures than the sensor's usual
     /// ones only come from the camera itself.
@@ -598,6 +717,7 @@ impl App {
         if !self.mode.films() {
             r.adj[Adj::Shadows as usize] = self.shadows * 0.6;
             r.adj[Adj::Warmth as usize] = self.warm * 0.6;
+            r.adj[Adj::Contrast as usize] = p.contrast * 0.5;
         }
         r
     }
@@ -709,8 +829,16 @@ impl App {
                     }
                     self.going = None;
                     let night = shot.jpegs.len() > 1;
-                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, ..Default::default() };
-                    let job = Job::Shot { shot, recipe: self.recipe(), cut: Cut { aspect: self.aspect(), zoom: 1.0 }, night, look, keep: self.keeps() };
+                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, sharp: self.prefs.sharp, smooth: self.prefs.smooth, contrast: self.prefs.contrast, ultra: self.prefs.ultra, ..Default::default() };
+                    let mut recipe = self.recipe();
+                    recipe.adj[Adj::Sharpness as usize] = self.prefs.sharp * 0.6;
+                    recipe.adj[Adj::Noise as usize] = self.prefs.smooth.max(0.0) * 0.6;
+                    let with = match &self.add {
+                        Add::First => With::First,
+                        Add::Second(i, _) => With::Second(i.clone()),
+                        Add::Off => With::Alone,
+                    };
+                    let job = Job::Shot { shot, with, recipe, cut: Cut { aspect: self.aspect(), zoom: 1.0 }, night, look, keep: self.keeps() };
                     self.worker.give(job);
                     if matches!(&self.touch, Some(Touch { hand: Hand::Shutter { burst: true, .. }, .. })) {
                         self.burst += 1;
@@ -760,6 +888,16 @@ impl App {
                 Done::Saved(img, uri) => {
                     self.thumb = Some(self.gpu.dev.upload_mips(&img, 4));
                     self.last_uri = Some(uri);
+                }
+                Done::First(i) => {
+                    if self.add == Add::First {
+                        self.add = Add::Second(i.clone(), self.gpu.dev.upload_mips(&i.fit_within(1024), 1));
+                        self.say(tr("Now swap: line up the picture, then shoot", "Sekarang bertukar: paskan gambarnya, lalu potret"));
+                    }
+                }
+                Done::Both(ok) => {
+                    self.add = Add::Off;
+                    self.say(if ok { tr("Everyone is in", "Semua sudah masuk") } else { tr("The two photos do not fit; both were saved", "Kedua foto tidak cocok; keduanya disimpan") });
                 }
                 Done::Failed(t) => self.say(t),
             }
@@ -848,6 +986,7 @@ impl App {
                 self.tuned = None;
             }
             self.small = Some(i);
+            self.meter();
         }
         self.eyes.wish(deep, self.prefs.codes && self.mode == Mode::Photo);
     }
@@ -928,7 +1067,7 @@ impl App {
         self.mode = m;
         self.prefs.mode = m;
         (self.torch, self.focus, self.lock, self.ev) = (false, None, false, 0.0);
-        (self.shadows, self.warm, self.motion) = (0.0, 0.0, 0);
+        (self.shadows, self.warm, self.motion, self.pro, self.glide, self.add) = (0.0, 0.0, 0, [0.0; 3], false, Add::Off);
         (self.pano, self.sphere, self.due) = (None, None, None);
         if m == Mode::Sphere {
             // The whole of the main lens.
@@ -1195,7 +1334,8 @@ impl App {
                     Zone::Modes => Hand::Modes { base: self.mode_x.x, moved: false },
                     Zone::Slide(s) => {
                         let h = Hand::Slide(s, self.slide_from(s));
-                        self.slide(s, self.slide_from(s), x, y, x, y);
+                        let from = self.slide_from(s);
+                        self.slide(s, from, x, y, x, y);
                         h
                     }
                     Zone::View => Hand::View { kind: View::Fresh },
@@ -1399,12 +1539,24 @@ impl App {
         }
         self.ev = v;
     }
-    fn slide_from(&self, s: Slider) -> f32 {
+    /// The value behind a tool with a ruler.
+    pub(crate) fn value(&mut self, t: Tool) -> &mut f32 {
+        match t {
+            Tool::Warmth => &mut self.warm,
+            Tool::Iso => &mut self.pro[0],
+            Tool::Shutter => &mut self.pro[1],
+            Tool::Focus => &mut self.pro[2],
+            Tool::Sharp => &mut self.prefs.sharp,
+            Tool::Smooth => &mut self.prefs.smooth,
+            Tool::Contrast => &mut self.prefs.contrast,
+            _ => &mut self.shadows,
+        }
+    }
+    fn slide_from(&mut self, s: Slider) -> f32 {
         match s {
             Slider::Exposure => self.ev,
             Slider::Depth => self.prefs.depth,
-            Slider::Shadows => self.shadows,
-            Slider::Warmth => self.warm,
+            Slider::Of(t) => *self.value(t),
             Slider::Looks => self.looks_x,
             Slider::Sheet => self.sheet_y,
             Slider::Tone => 0.0,
@@ -1417,10 +1569,16 @@ impl App {
                 self.set_ev(if v.abs() < 0.06 { 0.0 } else { v });
             }
             Slider::Depth => self.prefs.depth = (from - (x - x0) / 260.0).clamp(0.05, 1.0),
-            Slider::Shadows | Slider::Warmth => {
+            Slider::Of(t @ (Tool::Iso | Tool::Shutter | Tool::Focus)) => {
+                let v = (from - (x - x0) / STEP).clamp(0.0, self.steps(t) as f32);
+                if v.round() != self.value(t).round() {
+                    self.tick();
+                }
+                *self.value(t) = v;
+            }
+            Slider::Of(t) => {
                 let v = (from - (x - x0) / 140.0).clamp(-1.0, 1.0);
-                let v = if v.abs() < 0.04 { 0.0 } else { v };
-                if s == Slider::Shadows { self.shadows = v } else { self.warm = v }
+                *self.value(t) = if v.abs() < 0.04 { 0.0 } else { v };
             }
             Slider::Looks => self.looks_x = (from + x0 - x).clamp(0.0, self.looks_span),
             Slider::Sheet => {
@@ -1537,6 +1695,8 @@ impl App {
             Tool::Level => p.level = !p.level,
             Tool::Steady => p.steady = !p.steady,
             Tool::Classic => p.classic = !p.classic,
+            Tool::Glide => self.glide = !self.glide,
+            Tool::AddMe => self.add = if self.add == Add::Off { Add::First } else { Add::Off },
             // Depth is what the portrait mode is for.
             Tool::Depth if self.mode != Mode::Portrait => {
                 self.open_panel(false);
@@ -1556,6 +1716,14 @@ impl App {
         }
         if t == Tool::Live {
             self.say(if self.prefs.live { tr("Live On", "Live Aktif") } else { tr("Live Off", "Live Nonaktif") });
+        }
+        if t == Tool::Glide {
+            self.veil_on();
+            self.say(if self.glide { tr("Cinematic Pan: sweep slowly", "Cinematic Pan: gerakkan perlahan") } else { tr("Cinematic Pan Off", "Cinematic Pan Nonaktif") });
+        }
+        if t == Tool::AddMe {
+            self.open_panel(false);
+            self.say(if self.add == Add::Off { tr("Add Me Off", "Add Me Nonaktif") } else { tr("Shoot the others, leave room for yourself", "Potret yang lain, sisakan tempat untukmu") });
         }
         if t == Tool::Classic {
             self.say(if self.prefs.classic { tr("Classic Mode On", "Mode Klasik Aktif") } else { tr("Classic Mode Off", "Mode Klasik Nonaktif") });

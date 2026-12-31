@@ -142,6 +142,9 @@ fn hold(rx: &Receiver<u32>, best: f32, granted: &AtomicBool, graphics: &AtomicBo
             let new = crate::shell::HURRIED.lock().unwrap().get(hurried..).unwrap_or_default().to_vec();
             for (thread, least) in new {
                 hurried += 1;
+                if !std::path::Path::new(&format!("/proc/self/task/{thread}")).exists() {
+                    continue;
+                }
                 writeln!(to, "clock {thread} {least}")?;
                 log::info!("clock of thread {thread} at least {least}: {:?}", answer().context("closed")?);
             }

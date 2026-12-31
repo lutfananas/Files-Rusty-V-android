@@ -1,6 +1,7 @@
 //! Lumina Camera: everything that does not depend on the phone.
 mod app;
 pub mod eyes;
+pub mod both;
 pub mod dng;
 pub mod feed;
 pub mod finish;

@@ -645,10 +645,10 @@ fn main() {
         p.app.act_for_tests(Act::Panel);
         p.run(1.0);
         p.shot("plus-panel");
-        for (t, n) in [(Tool::Hdr, "hdr"), (Tool::Shadows, "shadows"), (Tool::Warmth, "warmth"), (Tool::Motion, "motion")] {
+        for (t, n) in [(Tool::Hdr, "hdr"), (Tool::Shadows, "shadows"), (Tool::Warmth, "warmth"), (Tool::Motion, "motion"), (Tool::Iso, "iso"), (Tool::Shutter, "shutter"), (Tool::Focus, "focus"), (Tool::Sharp, "sharp"), (Tool::Smooth, "smooth"), (Tool::Contrast, "contrast")] {
             p.app.act_for_tests(Act::Tool(t));
             p.run(0.8);
-            if matches!(t, Tool::Shadows | Tool::Warmth) {
+            if !matches!(t, Tool::Hdr | Tool::Motion) {
                 p.drag((201.0, 610.0), (120.0, 610.0), 0.3);
                 p.at(Phase::Up, 120.0, 610.0);
                 p.run(0.6);
@@ -660,6 +660,47 @@ fn main() {
         p.app.back();
         p.run(0.6);
         take(&mut p, "lifted", 0.3);
+        println!("  by hand: {:?} focus {:?}", p.world.borrow().want.as_ref().unwrap().hand, p.world.borrow().want.as_ref().unwrap().focus);
+    }
+    if go("addme") {
+        p.app.act_for_tests(Act::Tool(Tool::AddMe));
+        p.run(0.8);
+        p.shot("add-first");
+        p.tap(201.0, 720.0);
+        for _ in 0..60 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            p.run(0.03);
+        }
+        // Somebody new, and the hands of another.
+        {
+            let mut w = p.world.borrow_mut();
+            let mut i = Image { w: w.img.w, h: w.img.h, px: w.img.px.clone() };
+            let (cx, cy, r) = (i.w as f32 * 0.5, i.h as f32 * 0.6, i.h as f32 * 0.09);
+            for y in 0..i.h {
+                for x in 0..i.w {
+                    let (dx, dy) = ((x as f32 - cx) / r, (y as f32 - cy) / r);
+                    if dx * dx + dy * dy / 4.0 < 1.0 || dx.hypot(dy + 2.4) < 0.7 {
+                        let k = ((y * i.w + x) * 4) as usize;
+                        i.px[k..k + 3].copy_from_slice(&[200, 40, 120]);
+                    }
+                }
+            }
+            w.img = i.into();
+            w.pan = 14.0;
+        }
+        p.run(0.6);
+        p.shot("add-second");
+        p.tap(201.0, 720.0);
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            p.run(0.03);
+        }
+        p.shot("add-done");
+        let all = store.0.lock().unwrap();
+        println!("  saved: {:?}", all.iter().map(|(n, d)| (n, d.len())).collect::<Vec<_>>());
+        for (i, (_, d)) in all.iter().filter(|(n, _)| n.ends_with(".jpg")).enumerate() {
+            std::fs::write(format!("{}/addme-{i}.jpg", p.out), d).unwrap();
+        }
     }
     if go("sphere") {
         p.app.set_mode(Mode::Sphere);

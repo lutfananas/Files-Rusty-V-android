@@ -108,6 +108,12 @@ pub struct Want {
     pub turn: i32,
     pub mirror: bool,
     pub sound: bool,
+    /// ISO and seconds, when not the camera's own choice.
+    pub hand: Option<(f32, f32)>,
+    /// Where it is sharp: 0 far away, 1 as near as it can.
+    pub focus: Option<f32>,
+    /// Films at half their speed.
+    pub glide: bool,
 }
 
 /// How bright it is, as the camera sees it.
@@ -141,6 +147,37 @@ pub struct Frame<'a> {
     pub time: i64,
     /// How the view moved since the picture handed over before, from `flow::Watch`.
     pub step: Option<crate::flow::Motion>,
+}
+
+impl Frame<'_> {
+    /// Writes it as most encoders want it, brightness and then both colours by turns, with `row`
+    /// bytes from line to line and `rows` lines before the colours. How many bytes that were; 0 if
+    /// there is no room.
+    pub fn nv12(&self, to: &mut [u8], row: usize, rows: usize) -> usize {
+        let (w, h) = (self.w as usize, self.h as usize);
+        let (cw, ch) = (w / 2, h / 2);
+        let n = row * rows + row * (ch.max(1) - 1) + cw * 2;
+        if to.len() < n || row < w || rows < h || self.y.len() < self.y_row * (h - 1) + w {
+            return 0;
+        }
+        let (light, colour) = to[..n].split_at_mut(row * rows);
+        for (o, l) in light.chunks_mut(row).zip(self.y.chunks(self.y_row)).take(h) {
+            o[..w].copy_from_slice(&l[..w]);
+        }
+        // Often they lie in memory just like that already.
+        let same = self.c_step == 2 && self.v.as_ptr() as usize == self.u.as_ptr() as usize + 1;
+        for (y, o) in colour.chunks_mut(row).take(ch).enumerate() {
+            let (u, v) = (self.u.get(y * self.c_row..).unwrap_or_default(), self.v.get(y * self.c_row..).unwrap_or_default());
+            if same && u.len() >= cw * 2 {
+                o[..cw * 2].copy_from_slice(&u[..cw * 2]);
+                continue;
+            }
+            for ((o, u), v) in o[..cw * 2].chunks_exact_mut(2).zip(u.iter().step_by(self.c_step.max(1))).zip(v.iter().step_by(self.c_step.max(1))) {
+                (o[0], o[1]) = (*u, *v);
+            }
+        }
+        n
+    }
 }
 
 /// Where a spot of the upright picture lies on the sensor, both 0..1. `turn` and `mirror` as in [`Frame`].
@@ -249,5 +286,23 @@ mod tests {
             let at = (v * fh as f32) as usize * fw as usize + (x * fw as f32) as usize;
             assert!(y[at] > 200, "turn {turn} mirror {mirror}: {x} {v}");
         }
+    }
+    #[test]
+    fn an_encoder_gets_the_same_picture_from_any_layout() {
+        let y: Vec<u8> = (0..6 * 4).collect();
+        // Colours by turns, V first, the last V-U pair cut short as Android does it.
+        let vu = [21u8, 11, 22, 12, 0, 0, 23, 13, 24, 14];
+        let f = |u, v, c_row, c_step| Frame { w: 4, h: 4, y: &y, y_row: 6, u, v, c_row, c_step, turn: 0, mirror: false, lens: 0, serial: 0, zoom: 1.0, time: 0, step: None };
+        let (mut a, mut b, mut c) = ([0u8; 64], [0u8; 64], [0u8; 64]);
+        let n = f(&vu[1..], &vu[..9], 6, 2).nv12(&mut a, 8, 5);
+        assert_eq!(n, 40 + 8 + 4);
+        assert_eq!((&a[..4], &a[8..12], &a[24..28]), (&y[..4], &y[6..10], &y[18..22]));
+        assert_eq!((&a[40..44], &a[48..52]), (&[11, 21, 12, 22][..], &[13, 23, 14, 24][..]));
+        // Each in a plane of its own; and already as wanted.
+        f(&[11, 12, 0, 13, 14], &[21, 22, 0, 23, 24], 3, 1).nv12(&mut b, 8, 5);
+        let uv = [11u8, 21, 12, 22, 0, 0, 13, 23, 14, 24];
+        f(&uv[..9], &uv[1..], 6, 2).nv12(&mut c, 8, 5);
+        assert!(a == b && a[..51] == c[..51], "{a:?} {b:?} {c:?}");
+        assert_eq!(f(&uv[..9], &uv[1..], 6, 2).nv12(&mut c[..30], 8, 5), 0);
     }
 }

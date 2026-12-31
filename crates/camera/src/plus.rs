@@ -274,7 +274,8 @@ fn lay(b: &Burst, base: usize, others: &[(&[u16], Moves)], calm: f32) -> Vec<f32
                 for c in 0..4 {
                     let (cx, cy) = (c % 2, c / 2);
                     let (black, span) = (b.black[c], span[c]);
-                    let take = |s: &[u16], x: i32, y: i32, t: &mut [Lane; T]| {
+                    // What lies outside is taken from `own`, or from the edge if there is none.
+                    let take = |s: &[u16], x: i32, y: i32, t: &mut [Lane; T], own: Option<&[Lane; T]>| {
                         if x >= 0 && y >= 0 && x as usize + T <= pw && y as usize + T <= ph {
                             for (r, l) in t.iter_mut().enumerate() {
                                 let line = &s[((y as usize + r) * 2 + cy) * w + x as usize * 2..][..T * 2];
@@ -285,6 +286,12 @@ fn lay(b: &Burst, base: usize, others: &[(&[u16], Moves)], calm: f32) -> Vec<f32
                         } else {
                             for (r, l) in t.iter_mut().enumerate() {
                                 for (q, o) in l.iter_mut().enumerate() {
+                                    if let Some(own) = own
+                                        && !((0..pw as i32).contains(&(x + q as i32)) && (0..ph as i32).contains(&(y + r as i32)))
+                                    {
+                                        *o = own[r][q];
+                                        continue;
+                                    }
                                     let (x, y) = ((x + q as i32).clamp(0, pw as i32 - 1) as usize, (y + r as i32).clamp(0, ph as i32 - 1) as usize);
                                     *o = (s[(y * 2 + cy) * w + x * 2 + cx] as f32 - black) * span;
                                 }
@@ -292,7 +299,8 @@ fn lay(b: &Burst, base: usize, others: &[(&[u16], Moves)], calm: f32) -> Vec<f32
                         }
                     };
                     let mut t0 = NONE;
-                    take(b.shots[base], ox, oy, &mut t0.re);
+                    take(b.shots[base], ox, oy, &mut t0.re, None);
+                    let own = t0.re;
                     let mean = (t0.re.iter().flatten().map(|v| v * v).sum::<f32>() / 256.0).sqrt();
                     let var = (b.noise[0] * mean + b.noise[1]) * 256.0;
                     t0.waves();
@@ -302,7 +310,7 @@ fn lay(b: &Burst, base: usize, others: &[(&[u16], Moves)], calm: f32) -> Vec<f32
                     for (s, m) in others {
                         let (dx, dy) = m.v[ty * cols + tx];
                         let mut t = NONE;
-                        take(s, ox + dx as i32, oy + dy as i32, &mut t.re);
+                        take(s, ox + dx as i32, oy + dy as i32, &mut t.re, Some(&own));
                         t.waves();
                         let mut kept = 0.0f32;
                         for y in 0..T {
@@ -512,6 +520,9 @@ pub fn zoomed(b: &Burst, zoom: f32, lit: impl Fn(f32, f32, usize) -> f32 + Sync)
     // Narrow where many shots help each other, wider where only one is left.
     let k_all = 1.0 / (2.0 * 0.42f32.powi(2));
     let k_one = 1.0 / (2.0 * 1.0f32.powi(2));
+    // The same curve a billion times over: from a table.
+    const FINE: f32 = 128.0;
+    let table: Vec<f32> = (0..=(6.5 * FINE) as usize + 1).map(|i| (-(i as f32) / FINE * k_all).exp()).collect();
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_exact_mut(w).enumerate().for_each(|(oy, line)| {
         for (ox, o) in line.iter_mut().enumerate() {
@@ -550,7 +561,7 @@ pub fn zoomed(b: &Burst, zoom: f32, lit: impl Fn(f32, f32, usize) -> f32 + Sync)
                             continue;
                         }
                         let v = s.px[y as usize * w + x as usize] as f32;
-                        let g = (-e * k_all).exp() * r;
+                        let g = table[(e * FINE + 0.5) as usize] * r;
                         (sum, n) = (sum + v * g, n + g);
                         if own {
                             let g = (-e * k_one).exp();

@@ -85,8 +85,8 @@ fn main() {
     let n = shots.len() as f32;
     println!("{n} merged onto {base} in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
     let t = Instant::now();
-    let look = finish::Look { night: a.iter().any(|a| a == "night"), zoom: if plain { 1.0 } else { zoom }, ..Default::default() };
-    let i = finish::picture(&about, v, [noise[0] / n, noise[1] / n], &look);
+    let look = finish::Look { night: a.iter().any(|a| a == "night"), zoom: if plain { 1.0 } else { zoom }, ultra: true, ..Default::default() };
+    let (i, map) = finish::picture(&about, v, [noise[0] / n, noise[1] / n], &look);
     println!("finished in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
     let i = if plain && zoom > 1.0 {
         // What enlarging alone gives.
@@ -102,5 +102,9 @@ fn main() {
     } else {
         i
     };
-    std::fs::write(&a[2], lumina::meta::jpeg(&i, 95, None).unwrap()).unwrap();
+    if let Some(m) = &map {
+        println!("light beyond white: {}x{}", m.img.w, m.img.h);
+        std::fs::write(format!("{}.map.jpg", a[2]), lumina::meta::jpeg(&m.img, 95, None).unwrap()).unwrap();
+    }
+    std::fs::write(&a[2], lumina::hdr::file(&i, None, map.as_ref().filter(|_| !plain), None).unwrap()).unwrap();
 }

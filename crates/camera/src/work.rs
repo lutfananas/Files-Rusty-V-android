@@ -11,13 +11,23 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Job {
-    Shot { shot: Shot, recipe: Recipe, cut: Cut, night: bool, look: Look, keep: bool },
+    Shot { shot: Shot, with: With, recipe: Recipe, cut: Cut, night: bool, look: Look, keep: bool },
     Pano(Arc<Mutex<Pano>>, Recipe),
     Sphere(Arc<Mutex<Sphere>>),
+}
+/// The part of a photo in "Add Me".
+pub enum With {
+    Alone,
+    First,
+    Second(Arc<Image>),
 }
 pub enum Done {
     /// A small copy, and where it is.
     Saved(Image, String),
+    /// The first photo of "Add Me", which is saved as well.
+    First(Arc<Image>),
+    /// Whether the second fitted.
+    Both(bool),
     Failed(String),
 }
 pub struct Worker {
@@ -38,7 +48,7 @@ impl Worker {
         let (tx, from) = channel();
         std::thread::spawn(move || {
             for j in jobs {
-                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dev, &*store, j))).unwrap_or_else(|_| Err(anyhow::anyhow!("the picture could not be finished")));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&dev, &*store, j, &tx))).unwrap_or_else(|_| Err(anyhow::anyhow!("the picture could not be finished")));
                 let d = r.map(|(i, u)| Done::Saved(i, u)).unwrap_or_else(|e| {
                     log::error!("saving: {e:#}");
                     Done::Failed(format!("{}: {e}", lumina::util::tr("Not saved", "Tidak tersimpan")))
@@ -71,8 +81,8 @@ pub fn name(ms: i64) -> String {
 fn upright(d: &[u8]) -> Result<Image> {
     Ok(lumina::hdr::turned(lumina::meta::unjpeg(d)?, lumina::meta::orientation(d)))
 }
-fn run(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
-    let (small, uri) = make(dev, store, j)?;
+fn run(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(Image, String)> {
+    let (small, uri) = make(dev, store, j, tx)?;
     remember(store, &small, &uri);
     Ok((small, uri))
 }
@@ -87,22 +97,42 @@ pub fn last(store: &dyn Store) -> Option<(Image, String)> {
     let i = lumina::meta::unjpeg(&store.load("last.jpg")?).ok()?;
     Some((i, String::from_utf8(store.load("last")?).ok()?))
 }
-fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
+fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(Image, String)> {
     match j {
-        Job::Shot { mut shot, recipe, cut, night, look, keep } => {
+        Job::Shot { mut shot, with, recipe, cut, night, look, keep } => {
             let name = name(shot.taken + store.offset() * 1000);
             let small = |i: &Image| i.fit_within(256);
-            if let Some((img, zoom, raw)) = shot.raws.take().and_then(|r| crew(|| series::finish(r, &look, keep))) {
+            let alone = matches!(with, With::Alone);
+            let both = |img: Image| -> Image {
+                match with {
+                    With::Alone => img,
+                    With::First => {
+                        let _ = tx.send(Done::First(Arc::new(Image { w: img.w, h: img.h, px: img.px.clone() })));
+                        img
+                    }
+                    With::Second(first) => {
+                        let all = crew(|| crate::both::join(&first, &img));
+                        let _ = tx.send(Done::Both(all.is_some()));
+                        all.unwrap_or(img)
+                    }
+                }
+            };
+            if let Some(series::Done { img, zoom, raw, map }) = shot.raws.take().and_then(|r| crew(|| series::finish(r, &look, keep))) {
                 if let Some(r) = raw {
                     store.save(&r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
                 }
-                // Light and warmth went into the raw picture already.
+                // These went into the raw picture already.
                 let mut recipe = recipe;
-                (recipe.adj[Adj::Shadows as usize], recipe.adj[Adj::Warmth as usize]) = (0.0, 0.0);
-                let img = still::develop(dev, still::cut(img, Cut { zoom: cut.zoom * zoom, ..cut }), &recipe)?;
+                for a in [Adj::Shadows, Adj::Warmth, Adj::Contrast, Adj::Sharpness, Adj::Noise] {
+                    recipe.adj[a as usize] = 0.0;
+                }
+                let cut = Cut { zoom: cut.zoom * zoom, ..cut };
+                let img = still::develop(dev, still::cut(img, cut), &recipe)?;
+                let map = map.filter(|_| alone).map(|m| lumina::hdr::Map { img: still::cut(m.img, cut), ..m });
+                let img = both(img);
                 let exif = shot.jpegs.first().and_then(|j| lumina::meta::exif_for_copy(j));
                 let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
-                let data = lumina::hdr::file(&img, exif.as_deref(), None, film)?;
+                let data = lumina::hdr::file(&img, exif.as_deref(), map.as_ref(), film)?;
                 let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
                 return Ok((small(&img), uri));
             }
@@ -114,7 +144,7 @@ fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
             let one = upright(first)?;
             let (w, h) = (one.w as f32, one.h as f32);
             let same = (w.min(h) / w.max(h) - cut.aspect.min(1.0 / cut.aspect)).abs() < 0.01;
-            if !night && same && recipe.plain_colors() && recipe.blur == 0.0 {
+            if alone && !night && same && recipe.plain_colors() && recipe.blur == 0.0 {
                 let data = match &shot.film {
                     Some((f, us)) => lumina::hdr::attach(first, f, *us)?,
                     None => first.clone(),
@@ -133,7 +163,7 @@ fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
                 one
             };
             img = still::cut(img, cut);
-            img = still::develop(dev, img, &recipe)?;
+            img = both(still::develop(dev, img, &recipe)?);
             let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
             let data = lumina::hdr::file(&img, exif.as_deref(), None, film)?;
             let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;

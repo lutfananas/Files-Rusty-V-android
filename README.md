@@ -100,6 +100,10 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 | Zoom of photos | Beyond 1.15x the raw exposures are laid out finer than the sensor, using the shake of the hand |
 | Motion | Long exposure (what moves leaves traces, the rest stays sharp) and action pan (what is followed stays sharp) |
 | Sphere | Dots in the room to aim at; the pictures are set right by what they have in common and saved as a 360° photo that viewers can turn (GPano) |
+| Add Me | Two photos of the same place, taken by two people in turn, become one with everybody in it; the first lies over the view to aim by |
+| By hand | ISO, shutter and focus; with one of ISO and shutter set, the other goes on following the light. Sharpness, noise and contrast of the finished photo |
+| Ultra HDR | What a photo had to push down to fit into paper white goes along as a gain map, for screens that can show it |
+| Cinematic Pan | Films of 60 pictures a second, steadied and shown at half the speed |
 | Tools | A row of plain icons above the picture, and a glass sheet with all of them, three in a row; "Edit" chooses what stays in the row, the gear opens the settings. On black the controls are flat, glass is only drawn over the picture |
 | Classic mode | In the sheet and in the settings: the shutter of iOS 6 with eight blades, see below |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
@@ -138,6 +142,9 @@ that app, neither code nor models.
 * `finish.rs` develops the result: shading, colours of the sensor for the light at hand, exposure fusion
   (Mertens et al. 2007) carried over by a guided filter, sharpening.
 * `traces.rs` makes long exposures and action pans, `sphere.rs` the 360° photo.
+* `both.rs` finds how the second photo of Add Me lies on the first (squares that look alike, then the plane-to-plane
+  map most of them agree on), looks for what differs, and takes from the second whatever stands out of its
+  background there.
 
 The first exposures go without the preview, so it stands still for a fifth of a second. If the driver refuses raw
 pictures, or for sizes above the sensor's usual one, the camera's own picture is taken as before.
@@ -154,6 +161,10 @@ happen on another thread. A blade is painted once, as soon as the mode is on, an
 turned by the graphics chip. Eight blades that each lie on the one before have no order in which they can be painted at
 once, so every quarter of the view has its own. Holding the shutter to film and sliding it for a burst are off in this mode, as
 the picture is taken at the touch. With "Remove animations" set in Android there is a short dark blink instead.
+
+Live Photos get their film from the preview: the app hands each picture to the encoder itself (`tape::Feeder`).
+With an encoder among the camera's outputs MediaTek's driver switches the sensor to 16:9 and leaves a quarter of
+every raw picture empty. Should a driver do so all the same, the empty rows are cut off (`series::filled`).
 
 Android, and ColorOS more so, slows the screen itself to 60 while an app uses the camera. `crates/camera/src/hold.rs`
 watches for that and asks the window for its rate anew each time, as a wish that was there before counts for

@@ -1,7 +1,8 @@
-//! Films: the phone's own encoder fed straight by the camera, sound from the microphone, an MP4 file.
+//! Films: the phone's own encoder fed straight by the camera (for Live Photos by [`Feeder`]), sound from the microphone, an MP4 file.
 //! The encoder runs as long as the session; what it gives is written, or kept for a moment for Live Photos.
 use crate::clock;
 use anyhow::{Context, Result, ensure};
+use camera::rig::Frame;
 use droid::log;
 use ndk::media::media_codec::{DequeuedInputBufferResult as In, DequeuedOutputBufferInfoResult as Out, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
@@ -23,6 +24,8 @@ const KEY: u32 = 1;
 const CONFIG: u32 = 2;
 const EOS: u32 = 4;
 const RATE: i64 = 48_000;
+/// Brightness, then both colours by turns.
+const NV12: i32 = 21;
 /// How long a Live Photo looks back, and a little more to begin on a whole picture.
 const MEMORY: i64 = 4_800_000;
 
@@ -37,6 +40,32 @@ impl Spec {
     fn bits(&self) -> i32 {
         let per_second = self.w as f64 * self.h as f64 * (self.fps as f64 / 30.0).powf(0.75);
         ((per_second * 5.4) as i32).clamp(4_000_000, 90_000_000)
+    }
+}
+
+/// Hands the pictures of the preview to the encoder of the Live Photos. The camera must not know of
+/// that encoder: with one among its outputs MediaTek's driver takes the sensor for a film, 16:9,
+/// and fills only three quarters of every raw picture.
+pub struct Feeder {
+    codec: Arc<Codec>,
+    spec: Spec,
+    row: usize,
+    rows: usize,
+}
+impl Feeder {
+    pub fn give(&self, f: &Frame) {
+        if (f.w, f.h) != (self.spec.w, self.spec.h) {
+            return;
+        }
+        // No room: this one is left out, the camera does not wait.
+        let Ok(In::Buffer(mut b)) = self.codec.0.dequeue_input_buffer(Duration::ZERO) else { return };
+        let to = b.buffer_mut();
+        // SAFETY: bytes, and all that are handed on are written first.
+        let to = unsafe { std::slice::from_raw_parts_mut(to.as_mut_ptr().cast::<u8>(), to.len()) };
+        let n = f.nv12(to, self.row, self.rows);
+        if let Err(e) = self.codec.0.queue_input_buffer(b, 0, n, (f.time / 1000).max(0) as u64, 0) {
+            log::debug!("live: {e}");
+        }
     }
 }
 
@@ -224,8 +253,9 @@ impl Sink {
         }
         if let Some(r) = &mut self.ring {
             r.push_back(s.clone());
-            while r.front().is_some_and(|f| s.us - f.us > MEMORY) {
-                r.pop_front();
+            // From a whole picture on: without one the rest is worth nothing, however late the next.
+            if s.key && let Some(i) = r.iter().rposition(|f| f.video && f.key && s.us - f.us > MEMORY) {
+                r.drain(..i);
             }
         }
         if let Some(r) = &mut self.reel {
@@ -236,7 +266,8 @@ impl Sink {
 
 pub struct Tape {
     codec: Arc<Codec>,
-    pub window: NativeWindow,
+    /// Where the camera draws; none for Live Photos.
+    pub window: Option<NativeWindow>,
     pub spec: Spec,
     pub mime: &'static str,
     sink: Arc<Mutex<Sink>>,
@@ -249,7 +280,7 @@ impl Tape {
     pub fn new(spec: Spec, live: bool) -> Result<Self> {
         let mut last = anyhow::anyhow!("no encoder");
         for (mime, plain) in [("video/hevc", false), ("video/hevc", true), ("video/avc", false), ("video/avc", true)] {
-            match Self::encoder(spec, mime, plain) {
+            match Self::encoder(spec, mime, plain, live) {
                 Ok((codec, window)) => {
                     let sink = Arc::new(Mutex::new(Sink { ring: live.then(VecDeque::new), ..Default::default() }));
                     let (codec, stop) = (Arc::new(Codec(codec)), Arc::new(AtomicBool::new(false)));
@@ -266,25 +297,31 @@ impl Tape {
         }
         Err(last)
     }
-    fn encoder(s: Spec, mime: &str, plain: bool) -> Result<(MediaCodec, NativeWindow)> {
+    fn encoder(s: Spec, mime: &str, plain: bool, live: bool) -> Result<(MediaCodec, Option<NativeWindow>)> {
         let c = MediaCodec::from_encoder_type(mime).with_context(|| format!("this phone cannot encode {mime}"))?;
         // Without a chip for it, HEVC is far too slow to film with.
         ensure!(mime != "video/hevc" || !c.name().is_ok_and(|n| n.starts_with("c2.android.") || n.starts_with("OMX.google.")), "no chip for {mime}");
         let mut f = MediaFormat::new();
         f.set_str("mime", mime);
-        for (k, v) in [("width", s.w as i32), ("height", s.h as i32), ("color-format", 0x7F00_0789), ("bitrate", s.bits()), ("frame-rate", s.fps as i32), ("i-frame-interval", 1)] {
+        for (k, v) in [("width", s.w as i32), ("height", s.h as i32), ("color-format", if live { NV12 } else { 0x7F00_0789 }), ("bitrate", s.bits()), ("frame-rate", s.fps as i32), ("i-frame-interval", 1)] {
             f.set_i32(k, v);
         }
         if !plain {
             // Real time at this speed, no pictures that wait for later ones, ordinary colours.
-            for (k, v) in [("priority", 0), ("operating-rate", s.fps as i32), ("max-bframes", 0), ("bitrate-mode", 1), ("color-standard", 1), ("color-range", 2), ("color-transfer", 3)] {
+            for (k, v) in [("priority", 0), ("operating-rate", s.fps as i32), ("max-bframes", 0), ("bitrate-mode", 1), ("color-standard", if live { 4 } else { 1 }), ("color-range", if live { 1 } else { 2 }), ("color-transfer", 3)] {
                 f.set_i32(k, v);
             }
         }
         c.configure(&f, None, MediaCodecDirection::Encoder)?;
-        let w = c.create_input_surface()?;
+        let w = if live { None } else { Some(c.create_input_surface()?) };
         c.start()?;
         Ok((c, w))
+    }
+    /// For [`Self::new`] with `live`.
+    pub fn feeder(&self) -> Feeder {
+        let f = self.codec.0.input_format();
+        let (row, rows) = (f.i32("stride").unwrap_or(0) as usize, f.i32("slice-height").unwrap_or(0) as usize);
+        Feeder { codec: self.codec.clone(), spec: self.spec, row: row.max(self.spec.w as usize), rows: rows.max(self.spec.h as usize) }
     }
     fn listen(&mut self) {
         if self.mic.is_none() {
