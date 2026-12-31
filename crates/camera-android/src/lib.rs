@@ -298,8 +298,9 @@ impl Host for Camera {
     }
     fn paused(&mut self) {
         self.tilt.on(false);
-        self.tilt.follow(false);
-        self.follows = false;
+        if std::mem::take(&mut self.follows) {
+            self.tilt.follow(false);
+        }
         self.keeper.rest();
         self.app.active(false);
     }

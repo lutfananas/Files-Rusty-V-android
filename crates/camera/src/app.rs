@@ -935,7 +935,8 @@ impl App {
             let base = self.lens_now().map_or(1.0, |l| l.base);
             self.zoom.go(base);
         }
-        self.tool = None;
+        // Its page would be left behind empty.
+        self.open_panel(false);
         self.veil_on();
         self.tick();
     }
@@ -976,6 +977,8 @@ impl App {
                 return;
             }
             match (self.sphere.take(), self.rig.held()) {
+                // Nothing taken yet: just not today.
+                (Some(s), _) if s.lock().unwrap().goals.iter().all(|g| !g.done) => self.due = None,
                 (Some(s), _) => {
                     self.due = None;
                     self.saving += 1;
@@ -1229,11 +1232,18 @@ impl App {
                     self.zoom.release(0.0);
                     return;
                 }
+                // A quick flick may end before any movement was told.
+                if ph == Phase::Up
+                    && let Some(a) = &mut self.touch
+                    && a.id == id
+                    && (a.x, a.y) != (x, y)
+                {
+                    (a.x, a.y) = (x, y);
+                    a.track.push(t, x, y);
+                    self.drag();
+                }
                 if self.touch.as_ref().is_some_and(|a| a.id == id) {
-                    let mut a = self.touch.take().unwrap();
-                    if ph == Phase::Up {
-                        (a.x, a.y) = (x, y);
-                    }
+                    let a = self.touch.take().unwrap();
                     self.lift(a, ph == Phase::Up, t);
                 }
             }

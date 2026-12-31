@@ -466,6 +466,14 @@ fn main() {
         p.app.act_for_tests(Act::Tool(Tool::Exposure));
         p.run(0.6);
         p.shot("exposure");
+        // A flick that is over before a movement is told goes on to the right; no page is left behind.
+        p.at(Phase::Down, 268.0, 813.0);
+        p.t += 0.08;
+        p.at(Phase::Up, 184.0, 813.0);
+        p.run(1.2);
+        p.shot("panel_flick");
+        p.app.set_mode(Mode::Photo);
+        p.run(1.0);
         p.app.back();
         p.app.back();
         p.app.act_for_tests(Act::Look(0));
