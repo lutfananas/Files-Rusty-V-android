@@ -2,6 +2,7 @@
 use crate::finish::Look;
 use crate::rig::{Shot, Store};
 use crate::series;
+use crate::sphere::Sphere;
 use crate::still::{self, Cut, Pano};
 use anyhow::{Context, Result};
 use lumina::edit::{Adj, Recipe};
@@ -12,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub enum Job {
     Shot { shot: Shot, recipe: Recipe, cut: Cut, night: bool, look: Look, keep: bool },
     Pano(Arc<Mutex<Pano>>, Recipe),
+    Sphere(Arc<Mutex<Sphere>>),
 }
 pub enum Done {
     /// A small copy, and where it is.
@@ -21,6 +23,14 @@ pub enum Done {
 pub struct Worker {
     to: Sender<Job>,
     from: Receiver<Done>,
+}
+/// The threads that do the sums, behind those that draw and those the camera needs.
+fn crew<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    static CREW: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    match CREW.get_or_init(|| rayon::ThreadPoolBuilder::new().start_handler(|_| lumina::work::nice(5)).build().ok()) {
+        Some(c) => c.install(f),
+        None => f(),
+    }
 }
 impl Worker {
     pub fn new(dev: Device, store: Arc<dyn Store>) -> Self {
@@ -82,7 +92,7 @@ fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
         Job::Shot { mut shot, recipe, cut, night, look, keep } => {
             let name = name(shot.taken + store.offset() * 1000);
             let small = |i: &Image| i.fit_within(256);
-            if let Some((img, zoom, raw)) = shot.raws.take().and_then(|r| series::finish(r, &look, keep)) {
+            if let Some((img, zoom, raw)) = shot.raws.take().and_then(|r| crew(|| series::finish(r, &look, keep))) {
                 if let Some(r) = raw {
                     store.save(&r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
                 }
@@ -128,6 +138,18 @@ fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
             let data = lumina::hdr::file(&img, exif.as_deref(), None, film)?;
             let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
             Ok((small(&img), uri))
+        }
+        Job::Sphere(s) => {
+            // The last picture may still be on its way.
+            let end = std::time::Instant::now();
+            while Arc::strong_count(&s) > 1 && end.elapsed().as_secs() < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let s = std::mem::take(&mut *s.lock().unwrap());
+            let (data, small) = crew(|| s.finish())?;
+            let t = now();
+            let uri = store.save(&data, &format!("{}.PHOTOSPHERE.jpg", name(t + store.offset() * 1000)), "image/jpeg", t)?;
+            Ok((small, uri))
         }
         Job::Pano(p, r) => {
             let p = std::mem::take(&mut *p.lock().unwrap());

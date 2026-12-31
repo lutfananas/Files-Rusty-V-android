@@ -102,6 +102,7 @@ impl App {
             Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Motion, Tool::Depth, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
             Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Grid, Tool::Level],
             Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
+            Mode::Sphere => vec![Tool::Exposure, Tool::Level],
             _ => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Grid],
         };
         v.into_iter().filter(own).collect()
@@ -462,7 +463,7 @@ impl App {
                 self.cv.fill(rect(v.x, v.y + v.h * i / 3.0, v.w, 0.7), W.a(0.5));
             }
         }
-        if self.prefs.level && !self.mode.films() && self.mode != Mode::Pano && self.level.is_some_and(|l| (0.0..11.0).contains(&l.abs())) {
+        if self.prefs.level && !self.mode.films() && !matches!(self.mode, Mode::Pano | Mode::Sphere) && self.level.is_some_and(|l| (0.0..11.0).contains(&l.abs())) {
             let d = self.tilt.x;
             let is = d.abs() < 0.7;
             // Once it lies level for a while the line has done its job.
@@ -547,6 +548,51 @@ impl App {
         if self.mode == Mode::Pano {
             self.sweep();
         }
+        if self.mode == Mode::Sphere && self.panel.to == 0.0 {
+            self.ball();
+        }
+    }
+    /// The places still to be aimed at, hanging in the room.
+    fn ball(&mut self) {
+        let v = self.view;
+        let (cx, cy) = (v.cx(), v.cy());
+        let held = self.rig.held();
+        let mut say = tr("Press the shutter, then aim at the dots", "Tekan rana, lalu arahkan ke titik-titik").to_owned();
+        let mut near = 0.0f32;
+        if let (Some(s), Some(q)) = (self.sphere.clone(), held) {
+            let s = s.lock().unwrap();
+            let turn = crate::sphere::matrix(q);
+            let p = if self.picture.w > 0.0 { self.picture } else { v };
+            let mut open = false;
+            for g in s.goals.iter().filter(|g| !g.done) {
+                let Some((x, y)) = s.place(&turn, g.to) else { continue };
+                let (x, y) = (p.x + x * p.w, p.y + y * p.h);
+                if !v.inset(-30.0).contains(x, y) {
+                    continue;
+                }
+                open = true;
+                let far = (x - cx).hypot(y - cy);
+                let t = (1.0 - far / 150.0).clamp(0.0, 1.0);
+                near = near.max(t);
+                let d = lerp(20.0, 34.0, t);
+                self.cv.rrect(rect(x - d / 2.0 - 2.0, y - d / 2.0 - 2.0, d + 4.0, d + 4.0), d, K.a(0.22));
+                self.cv.rrect(rect(x - d / 2.0, y - d / 2.0, d, d), d / 2.0, W.mix(YELLOW, t).a(0.95));
+            }
+            // None in sight: an arrow to the nearest.
+            if !open && let Some((dx, dy)) = s.way(&turn) {
+                let (x, y) = (cx + dx * 92.0, cy + dy * 92.0);
+                let (bx, by) = (x - dx * 16.0, y - dy * 16.0);
+                self.cv.line((cx + dx * 56.0, cy + dy * 56.0), (x, y), 4.0, YELLOW);
+                self.cv.line((x, y), (bx - dy * 11.0, by + dx * 11.0), 4.0, YELLOW);
+                self.cv.line((x, y), (bx + dy * 11.0, by - dx * 11.0), 4.0, YELLOW);
+            }
+            say = format!("{} / {}", s.taken(), s.goals.len());
+        }
+        self.cv.ring(cx, cy, 25.0, 3.0, 1.0, W.mix(YELLOW, near).a(0.95));
+        let tw = self.cv.measure(&say, 15.0, 600) + 28.0;
+        let y = v.bottom() - 46.0;
+        self.cv.rrect(rect(cx - tw / 2.0, y - 15.0, tw, 30.0), 15.0, K.a(0.45));
+        self.cv.label(&say, cx, y, 15.0, 600, W, Align::Center);
     }
     fn sweep(&mut self) {
         let v = self.view;
@@ -591,7 +637,7 @@ impl App {
         self.stops.get(i.max(0.0) as usize).copied().filter(|_| i >= 0.0)
     }
     fn zoom_controls(&mut self, y: f32, w: f32) {
-        if self.mode == Mode::Pano || self.lenses.is_empty() {
+        if matches!(self.mode, Mode::Pano | Mode::Sphere) || self.lenses.is_empty() {
             return;
         }
         let open = self.wheel.x.clamp(0.0, 1.1);
@@ -746,8 +792,8 @@ impl App {
         }
         let r0 = if self.mode == Mode::TimeLapse { 27.0 } else { 34.0 };
         let side = lerp(r0 * 2.0, 30.0, roll) * (1.0 - 0.09 * press.clamp(-0.4, 1.0));
-        let color = if films || self.pano.is_some() { RED } else { W };
-        let (side, round) = if self.pano.is_some() { (28.0, 7.0) } else { (side, lerp(side / 2.0, 8.0, roll)) };
+        let color = if films || self.pano.is_some() || self.sphere.is_some() { RED } else { W };
+        let (side, round) = if self.pano.is_some() || self.sphere.is_some() { (28.0, 7.0) } else { (side, lerp(side / 2.0, 8.0, roll)) };
         self.cv.rrect(rect(cx - side / 2.0, y - side / 2.0, side, side), round, color);
         if let Some((from, long)) = self.busy {
             let t = ((self.now - from) as f32 / long).min(1.0);

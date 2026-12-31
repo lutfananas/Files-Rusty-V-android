@@ -13,8 +13,9 @@ pub enum Mode {
     Photo,
     Portrait,
     Pano,
+    Sphere,
 }
-pub const MODES: [Mode; 6] = [Mode::TimeLapse, Mode::SloMo, Mode::Video, Mode::Photo, Mode::Portrait, Mode::Pano];
+pub const MODES: [Mode; 7] = [Mode::TimeLapse, Mode::SloMo, Mode::Video, Mode::Photo, Mode::Portrait, Mode::Pano, Mode::Sphere];
 impl Mode {
     pub fn films(self) -> bool {
         matches!(self, Mode::TimeLapse | Mode::SloMo | Mode::Video)
@@ -198,6 +199,11 @@ pub trait Rig {
     fn light(&self) -> Light;
     /// Where gravity pulls, in the plane of the screen and out of it.
     fn gravity(&self) -> [f32; 3];
+    /// The turn from the phone (x right, y up, z towards the eyes) to the world (z up) as a
+    /// quaternion x, y, z, w; known a moment after the sphere mode began, if the phone can tell.
+    fn held(&self) -> Option<[f32; 4]> {
+        None
+    }
     fn haptic(&self, h: Haptic);
     /// 0 shutter, 1 film starts, 2 film ends, 3 timer.
     fn sound(&self, _which: u8) {}

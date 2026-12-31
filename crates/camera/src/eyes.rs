@@ -2,6 +2,7 @@
 //! Everything runs on its own threads, on copies, and only on the newest picture.
 use crate::feed;
 use crate::rig::{Frame, Store};
+use crate::sphere::{M3, Sphere};
 use crate::still::Pano;
 use lumina::gfx::Image;
 use lumina::ml::depth::Near;
@@ -53,6 +54,7 @@ pub struct Eyes {
     code: SyncSender<Image>,
     depth: SyncSender<Image>,
     sweep: SyncSender<(Copy, Arc<Mutex<Pano>>)>,
+    ball: std::sync::mpsc::Sender<(Copy, M3, Arc<Mutex<Sphere>>)>,
 }
 
 /// Reads the first code in a picture.
@@ -113,7 +115,15 @@ impl Eyes {
                 p.lock().unwrap().push(i);
             }
         });
-        Eyes { seen, code, depth, sweep }
+        // None of these may be lost.
+        let (ball, from) = std::sync::mpsc::channel::<(Copy, M3, Arc<Mutex<Sphere>>)>();
+        std::thread::spawn(move || {
+            for (c, turn, s) in from {
+                let i = c.image(1600);
+                s.lock().unwrap().add(i, turn);
+            }
+        });
+        Eyes { seen, code, depth, sweep, ball }
     }
     pub fn wish(&self, deep: bool, codes: bool) {
         if self.seen.deep.swap(deep, Relaxed) && !deep {
@@ -144,6 +154,10 @@ impl Eyes {
     }
     pub fn sweep(&self, f: &Frame, p: &Arc<Mutex<Pano>>) {
         let _ = self.sweep.try_send((Copy::of(f), p.clone()));
+    }
+    /// One of the pictures of a sphere, and how the phone was held for it.
+    pub fn ball(&self, f: &Frame, turn: M3, s: &Arc<Mutex<Sphere>>) {
+        let _ = self.ball.send((Copy::of(f), turn, s.clone()));
     }
     /// The newest picture looked at, small, if it was not taken yet.
     pub fn small(&self) -> Option<Image> {

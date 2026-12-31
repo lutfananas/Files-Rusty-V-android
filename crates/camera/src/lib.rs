@@ -12,6 +12,7 @@ pub mod plus;
 pub mod series;
 pub mod traces;
 pub mod rig;
+pub mod sphere;
 pub mod still;
 mod ui;
 mod work;

@@ -7,6 +7,7 @@ use crate::lens::{self, Zoom};
 use crate::finish;
 use crate::rig::*;
 use crate::series::{Kind, Series};
+use crate::sphere::{self, Sphere};
 use crate::still::{Cut, Pano};
 use crate::work::{Done, Job, Worker};
 use lumina::edit::{Adj, Recipe};
@@ -310,6 +311,9 @@ pub struct App {
     waiting: u32,
     pub(crate) saving: u32,
     pub(crate) pano: Option<Arc<std::sync::Mutex<Pano>>>,
+    pub(crate) sphere: Option<Arc<std::sync::Mutex<Sphere>>>,
+    /// How the phone was held for the picture of it that is due.
+    due: Option<sphere::M3>,
     pub(crate) thumb: Option<Arc<Tex>>,
     last_uri: Option<String>,
     pub(crate) toast: Option<(String, f64)>,
@@ -335,6 +339,7 @@ pub(crate) fn mode_name(m: Mode) -> &'static str {
         Mode::Photo => tr("PHOTO", "FOTO"),
         Mode::Portrait => tr("PORTRAIT", "POTRET"),
         Mode::Pano => tr("PANO", "PANO"),
+        Mode::Sphere => "SPHERE",
     }
 }
 
@@ -435,6 +440,8 @@ impl App {
             waiting: 0,
             saving: 0,
             pano: None,
+            sphere: None,
+            due: None,
             toast: None,
             hits: vec![],
             touch: None,
@@ -651,7 +658,7 @@ impl App {
             self.behind = (need, if need > 0.0 && dt > 0.0 { (need - from) / dt } else { 0.0 });
         }
         self.gravity();
-        let mut busy = moving | self.path.moving() | (self.behind.0 > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.saving > 0) | self.toast.is_some() | self.iris.busy();
+        let mut busy = moving | self.path.moving() | (self.behind.0 > 0.0) | self.touch.is_some() | self.countdown.is_some() | self.busy.is_some() | (self.mode == Mode::Sphere) | (self.saving > 0) | self.toast.is_some() | self.iris.busy();
         for s in [&mut self.fade, &mut self.veil, &mut self.view_y, &mut self.view_h, &mut self.wheel, &mut self.mode_x, &mut self.mode_open, &mut self.panel, &mut self.tool_in, &mut self.sheet, &mut self.press, &mut self.rolling, &mut self.blink, &mut self.spin, &mut self.tilt, &mut self.thumb_in] {
             busy |= s.step(dt);
         }
@@ -773,6 +780,8 @@ impl App {
         let (feed, dev) = (&mut self.feed, &self.gpu.dev);
         let mut serial = 0;
         let pano = self.pano.clone();
+        let ball = self.sphere.clone();
+        let mut due = self.due.take();
         let eyes = &self.eyes;
         let mut new = None;
         let mut drift = self.drift;
@@ -792,7 +801,14 @@ impl App {
             if let Some(p) = &pano {
                 eyes.sweep(f, p);
             }
+            if let Some(s) = &ball
+                && let Some(turn) = due.take()
+            {
+                eyes.ball(f, turn, s);
+            }
         });
+        drop(ball);
+        self.due = due;
         self.drift = drift;
         if let Some(n) = new {
             if serial != self.serial {
@@ -913,10 +929,19 @@ impl App {
         self.prefs.mode = m;
         (self.torch, self.focus, self.lock, self.ev) = (false, None, false, 0.0);
         (self.shadows, self.warm, self.motion) = (0.0, 0.0, 0);
-        self.pano = None;
+        (self.pano, self.sphere, self.due) = (None, None, None);
+        if m == Mode::Sphere {
+            // The whole of the main lens.
+            let base = self.lens_now().map_or(1.0, |l| l.base);
+            self.zoom.go(base);
+        }
         self.tool = None;
         self.veil_on();
         self.tick();
+    }
+    /// Whether it matters which way the phone points.
+    pub fn turns(&self) -> bool {
+        self.mode == Mode::Sphere
     }
     fn fire(&mut self, c: Cmd) {
         self.waiting += 1;
@@ -941,6 +966,27 @@ impl App {
                 let w = self.want();
                 self.rig.want(&w);
                 self.rig.send(Cmd::Record(true));
+            }
+            return;
+        }
+        if self.mode == Mode::Sphere {
+            self.rig.haptic(Haptic::Tap);
+            if self.front {
+                self.say(tr("Use the back camera for this", "Pakai kamera belakang untuk ini"));
+                return;
+            }
+            match (self.sphere.take(), self.rig.held()) {
+                (Some(s), _) => {
+                    self.due = None;
+                    self.saving += 1;
+                    self.worker.give(Job::Sphere(s));
+                    self.picture_in();
+                }
+                (None, Some(q)) => {
+                    let l = self.lens_now().map_or((26.0, 1.0), |l| (l.mm, l.base));
+                    self.sphere = Some(Arc::new(std::sync::Mutex::new(Sphere::new(l.0 * self.zoom.now() / l.1, q))));
+                }
+                _ => self.say(tr("This phone does not tell which way it points", "HP ini tidak memberi tahu arahnya (tanpa giroskop)")),
             }
             return;
         }
@@ -1083,6 +1129,22 @@ impl App {
         {
             self.shoot();
         }
+        if let Some(s) = self.sphere.clone()
+            && self.due.is_none()
+            && let Some(q) = self.rig.held()
+        {
+            let turn = sphere::matrix(q);
+            let mut s = s.lock().unwrap();
+            if s.aim(&turn, now).is_some() {
+                self.due = Some(turn);
+                self.blink.snap(0.6);
+                self.blink.to = 0.0;
+                self.rig.haptic(Haptic::Tick);
+            } else if s.goals.iter().all(|g| g.done) {
+                drop(s);
+                self.shoot();
+            }
+        }
     }
     fn point(&mut self, x: f32, y: f32) {
         let n = self.focus.as_ref().map_or(1, |f| f.n + 1);
@@ -1095,7 +1157,7 @@ impl App {
             Phase::Down => {
                 if let Some(a) = &self.touch {
                     // The second finger on the picture zooms.
-                    if self.second.is_none() && matches!(a.hand, Hand::View { .. }) {
+                    if self.second.is_none() && self.mode != Mode::Sphere && matches!(a.hand, Hand::View { .. }) {
                         self.second = Some((id, x, y));
                         self.pinch = Some((a.x - x).hypot(a.y - y).max(20.0));
                         self.zoom.grab();
@@ -1299,7 +1361,7 @@ impl App {
             Hand::View { kind: View::Fresh } if up && dx.hypot(dy) < 12.0 => {
                 if self.panel.to > 0.0 {
                     self.open_panel(false);
-                } else if self.mode != Mode::Pano {
+                } else if !matches!(self.mode, Mode::Pano | Mode::Sphere) {
                     self.lock = false;
                     self.ev = 0.0;
                     self.point(a.x, a.y);
@@ -1542,7 +1604,7 @@ impl App {
             self.act(Act::PanelBack);
         } else if self.panel.to > 0.0 {
             self.open_panel(false);
-        } else if self.countdown.take().is_some() || self.pano.take().is_some() {
+        } else if self.countdown.take().is_some() || self.pano.take().is_some() || self.sphere.take().is_some() {
         } else if self.recording {
             self.rig.send(Cmd::Record(false));
         } else {

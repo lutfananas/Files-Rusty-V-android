@@ -522,7 +522,9 @@ struct Pending {
     live: bool,
     /// Moment of the first exposure on the steady clock, microseconds.
     at: Option<i64>,
-    since: i64,
+    /// When something was heard of it last, and how long to wait for more.
+    news: i64,
+    wait: i64,
     turn: i32,
     mirror: bool,
     lost: usize,
@@ -700,6 +702,8 @@ pub struct Engine {
 }
 
 const SEC: i64 = 1_000_000;
+/// So long without any news of a picture, and it is taken for lost.
+const WAIT: i64 = 12 * SEC;
 /// Stands for the best way where none was good.
 const NONE: &str = "none";
 /// Older versions wrote these lines differently.
@@ -773,6 +777,7 @@ impl Engine {
             }
             Msg::Began(s, t) if s == now => {
                 if let Some(p) = self.pending.iter_mut().find(|p| p.began < p.n) {
+                    p.news = clock::us();
                     p.began += 1;
                     if p.at.is_none() {
                         p.at = Some(clock::mono(t / 1000));
@@ -791,11 +796,13 @@ impl Engine {
             }
             Msg::Jpeg(s, d) if s == now => {
                 if let Some(p) = self.pending.iter_mut().find(|p| !p.whole()) {
+                    p.news = clock::us();
                     p.shot.jpegs.push(d);
                 }
             }
             Msg::Raw(s, w, h, px) if s == now => {
                 if let Some(p) = self.pending.iter_mut().find(|p| p.px.len() < p.raws) {
+                    p.news = clock::us();
                     p.px.push((w, h, px));
                 }
             }
@@ -1373,7 +1380,7 @@ impl Engine {
         log::info!("series {x:?} at zoom {:.2}", w.zoom);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
         let zoom = w.zoom / self.cams[w.lens].lens.base;
-        self.pending.push_back(Pending { n: all.len(), each: 1, shot, raws: all.len() - 1, px: vec![], series: Some(x), zoom, seen: None, live: s.plan.live && w.live, at: None, since: clock::us(), turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
+        self.pending.push_back(Pending { n: all.len(), each: 1, shot, raws: all.len() - 1, px: vec![], series: Some(x), zoom, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT + (x.seconds * 3e6) as i64, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
         Ok(())
     }
     /// Ends a series early.
@@ -1382,11 +1389,9 @@ impl Engine {
         let now = clock::us();
         let mut any = false;
         for p in &mut self.pending {
-            if let Some(x) = p.series
-                && !p.whole()
-            {
+            if p.series.is_some() && !p.whole() {
                 // Those that will not come any more may not say so.
-                p.since = now - Self::patience(x) + 1_500_000;
+                (p.news, p.wait) = (now, 1_500_000);
                 any = true;
             }
         }
@@ -1397,10 +1402,6 @@ impl Engine {
             // That took the preview along.
             self.running.clear();
         }
-    }
-    /// How long to wait for a series.
-    fn patience(x: Series) -> i64 {
-        9 * SEC + (x.long() * 1.3e6) as i64
     }
     /// Lights up first, waits until the brightness is known, then takes the picture.
     fn flash(&mut self, w: &Want, now: i64) -> Result<()> {
@@ -1444,7 +1445,7 @@ impl Engine {
         let e = unsafe { sys::ACameraCaptureSession_capture(s.ptr, &mut cb, ps.len() as c_int, ps.as_mut_ptr(), null_mut()) };
         ensure!(e.0 == 0, "{} ({})", tr("The camera refused the picture", "Kamera menolak pengambilan"), e.0);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
-        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, since: clock::us(), turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
+        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
         Ok(())
     }
     /// Passes on what is complete.
@@ -1454,7 +1455,7 @@ impl Engine {
             let all = p.whole() && (p.px.is_empty() || p.seen.is_some());
             // The encoder needs a moment for the last pictures.
             let filmed = !p.live || p.at.is_some_and(|a| now > a + AFTER + 200_000);
-            let late = now - p.since > p.series.map_or(9 * SEC, Self::patience);
+            let late = now - p.news > p.wait;
             if !late && !(all && filmed) {
                 return;
             }
@@ -1513,7 +1514,8 @@ impl Engine {
             }
         }
         if m.neutral.len() == 3 {
-            r.neutral.copy_from_slice(&m.neutral);
+            let most = m.neutral.iter().copied().fold(1e-3, f32::max);
+            r.neutral = std::array::from_fn(|i| m.neutral[i] / most);
         } else {
             r.neutral = [0.5, 1.0, 0.6];
         }

@@ -39,6 +39,8 @@ struct World {
     late: Option<(i64, Shot)>,
     light: Light,
     gravity: [f32; 3],
+    /// Which way it points: around, and up.
+    point: (f32, f32),
     store: Arc<Files>,
     pan: f32,
     least: f32,
@@ -194,6 +196,11 @@ impl Rig for Fake {
     fn gravity(&self) -> [f32; 3] {
         self.0.borrow().gravity
     }
+    fn held(&self) -> Option<[f32; 4]> {
+        let (yaw, pitch) = self.0.borrow().point;
+        let ((a, b), (c, d)) = ((-yaw / 2.0).sin_cos(), ((std::f32::consts::FRAC_PI_2 + pitch) / 2.0).sin_cos());
+        Some([b * c, a * c, a * d, b * d])
+    }
     fn haptic(&self, _: Haptic) {}
     fn sound(&self, which: u8) {
         if which == 0 {
@@ -295,6 +302,7 @@ fn main() {
         late: None,
         light: Light { iso: 200.0, seconds: 0.01, focused: true },
         gravity: [0.0, 9.8, 0.0],
+        point: (0.0, 0.0),
         store: store.clone(),
         pan: 0.0,
         least: 99.0,
@@ -441,9 +449,9 @@ fn main() {
     if go("panel") {
         p.tap(344.0, 720.0);
         p.shot("panel");
-        p.tap(44.0, 325.0);
+        p.tap(44.0, 172.0);
         p.shot("panel_edit");
-        p.tap(44.0, 325.0);
+        p.tap(44.0, 172.0);
         p.app.act_for_tests(Act::Tool(Tool::Size));
         p.run(0.5);
         p.shot("panel_b");
@@ -644,6 +652,39 @@ fn main() {
         p.app.back();
         p.run(0.6);
         take(&mut p, "lifted", 0.3);
+    }
+    if go("sphere") {
+        p.app.set_mode(Mode::Sphere);
+        p.run(1.2);
+        p.shot("sphere-before");
+        p.tap(201.0, 720.0);
+        p.run(0.5);
+        for i in 1..12 {
+            // From dot to dot around the horizon.
+            let to = i as f32 / 10.0 * std::f32::consts::TAU;
+            for k in 0..20 {
+                p.world.borrow_mut().point.0 = to - (1.0 - k as f32 / 19.0) * 0.62;
+                p.run(1.0 / 60.0);
+                if i == 3 && k == 12 {
+                    p.shot("sphere-aim");
+                }
+            }
+            p.run(0.4);
+        }
+        p.world.borrow_mut().point.1 = 0.3;
+        p.run(0.3);
+        p.shot("sphere-ring");
+        p.tap(201.0, 720.0);
+        for _ in 0..200 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            p.run(0.02);
+            if let Some((_, d)) = store.0.lock().unwrap().iter().find(|(n, _)| n.contains("SPHERE")) {
+                std::fs::write(format!("{}/sphere.jpg", p.out), d).unwrap();
+                break;
+            }
+        }
+        p.app.set_mode(Mode::Photo);
+        p.run(1.0);
     }
     if go("save") {
         // Plain, square with a style, night, live.

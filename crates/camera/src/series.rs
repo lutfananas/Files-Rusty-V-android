@@ -125,12 +125,14 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<(Image, f32, Optio
     if r.shots.is_empty() || w < 64 || h < 64 {
         return None;
     }
+    let began = std::time::Instant::now();
     let white = r.about.white as f32;
     if matches!(r.kind, Kind::Night | Kind::Stars) {
         let black = r.about.black;
         r.shots.iter_mut().for_each(|s| mend(s, w, h, &black, white));
     }
-    if r.noise[0] <= 0.0 {
+    // Some say it in other units than they should; no sensor is as noisy as that.
+    if !(r.noise[0] > 0.0 && r.noise[0] < 0.05 && r.noise[1] < 0.05) {
         r.noise = plus::guess(&r.shots[0], w, h, r.about.black[0], white);
     }
     let b = Burst { w, h, shots: r.shots.iter().map(|s| s.as_slice()).collect(), black: r.about.black, white, noise: r.noise };
@@ -148,8 +150,10 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<(Image, f32, Optio
     };
     let n = b.shots.len() as f32;
     let raw = keep.then(|| dng::write(&Raw { px: v.par_iter().map(|v| (v * 65_535.0).clamp(0.0, 65_535.0) as u16).collect(), black: [0.0; 4], white: 65_535, ..r.about.clone() }));
+    let took = std::time::Instant::now();
     let look = Look { night: matches!(r.kind, Kind::Night | Kind::Stars), zoom: done, ..*look };
     let mut i = finish::picture(&r.about, v, r.noise.map(|v| v / n), &look);
+    log::info!("series: {} shots of {w}x{h} merged in {:.0} ms, finished in {:.0} ms", b.shots.len(), (took - began).as_secs_f32() * 1e3, took.elapsed().as_secs_f32() * 1e3);
     if r.mirror {
         i = lumina::hdr::turned(i, 2);
     }
@@ -202,5 +206,32 @@ mod tests {
         px[40 * w + 41] = 1000;
         mend(&mut px, w, h, &[64.0; 4], 1023.0);
         assert!(px[20 * w + 20] == 900 && px[40 * w + 41] < 80, "{} {}", px[20 * w + 20], px[40 * w + 41]);
+    }
+    /// A drawn scene without any noise, and a driver that gives numbers in units of its own.
+    #[test]
+    fn odd_sensors_give_a_photo_too() {
+        let (w, h) = (1856, 1392);
+        let px: Vec<u16> = (0..w * h).map(|i| {
+            let (x, y) = (i % w / 96, i / w / 96);
+            [900u16, 2400, 3900, 200, 64][(x * 7 + y * 3) % 5] / (1 + (i % 2 == i / w % 2) as u16)
+        }).collect();
+        let about = Raw {
+            w,
+            h,
+            black: [64.0; 4],
+            white: 4000,
+            color: [vec![3.13, -1.62, -0.49, -0.98, 1.92, 0.03, 0.07, -0.23, 1.4], vec![]],
+            forward: [vec![0.436, 0.385, 0.143, 0.222, 0.717, 0.061, 0.014, 0.097, 0.714], vec![]],
+            light: [23, 0],
+            neutral: [1.0; 3],
+            shade: Some((17, 13, vec![1.0; 884])),
+            ..Default::default()
+        };
+        let at = std::time::Instant::now();
+        let r = Raws { about, shots: vec![px; 4], noise: [4.0, 9.95], zoom: 1.0, kind: Kind::Day, mirror: false };
+        let (i, _, raw) = finish(r, &Look { mean: 0.6, ..Look::default() }, false).unwrap();
+        let mean = i.px.iter().map(|v| *v as f64).sum::<f64>() / i.px.len() as f64;
+        println!("{:?}, mean {mean:.0}", at.elapsed());
+        assert!(raw.is_none() && (60.0..220.0).contains(&mean), "{mean}");
     }
 }

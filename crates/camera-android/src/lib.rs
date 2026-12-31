@@ -69,6 +69,9 @@ impl Rig for Rigged {
         // Without a sensor: held upright.
         Tilt::gravity().unwrap_or([0.0, 9.81, 0.0])
     }
+    fn held(&self) -> Option<[f32; 4]> {
+        Tilt::held()
+    }
     fn haptic(&self, h: Haptic) {
         self.phone.haptic(h);
     }
@@ -217,6 +220,8 @@ struct Camera {
     app: App,
     pulse: Pulse,
     tilt: Tilt,
+    /// The gyroscope is in use.
+    follows: bool,
     phone: Arc<Phone>,
     shared: Arc<Shared>,
     link: Rc<RefCell<Link>>,
@@ -256,6 +261,10 @@ impl Host for Camera {
         {
             self.say(t);
         }
+        if self.follows != self.app.turns() {
+            self.follows = !self.follows;
+            self.tilt.follow(self.follows);
+        }
         let on = droid::shell::clock() * 1e3 - (self.shared.last.load(Relaxed) as f64) < 300.0;
         if let Some(t) = self.keeper.watch(on) {
             self.say(t);
@@ -289,6 +298,8 @@ impl Host for Camera {
     }
     fn paused(&mut self) {
         self.tilt.on(false);
+        self.tilt.follow(false);
+        self.follows = false;
         self.keeper.rest();
         self.app.active(false);
     }
@@ -323,7 +334,7 @@ fn android_main(droid: AndroidApp) {
         // After the app has started its helpers, as they take over how eager this one is.
         droid::shell::eager(-10);
         droid::shell::swift(720);
-        Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), phone, shared, link, asked: false, keeper }
+        Camera { app, pulse: Pulse::default(), tilt: Tilt::new(c"app.lumina.camera"), follows: false, phone, shared, link, asked: false, keeper }
     });
     if let Err(e) = r {
         droid::log::error!("{e:#}");

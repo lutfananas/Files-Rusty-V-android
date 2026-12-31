@@ -91,10 +91,15 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 
 | | |
 |---|---|
-| Modes | Time-lapse, slo-mo, video, photo, portrait, panorama; hold the shutter for a film, drag it for a burst |
+| Modes | Time-lapse, slo-mo, video, photo, portrait, panorama, sphere; hold the shutter for a film, drag it for a burst |
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
 | Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the name of the app the driver is told it works for, the maker's number for filming, without steadying), each on a freshly opened camera and measured for less than a second, and the first that really gives 60 is remembered for each size. Why the name: Xiaomi's driver has a list of apps whose frame rate it lets choose the sensor's mode (`misensormodesettings.json`), and its own setting for that, `com.xiaomi.sessionparams.clientName`, is open to every app. On the phone it was made for this gives 60, in 4K and in HD. A recording waits until the session has proven itself. If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
+| HDR+ | Every photo is made of 4 to 12 raw exposures, laid on each other and averaged; brightness as in the preview, shadows and warmth by hand, as a DNG too if wanted. See below |
+| Night | 6 to 15 exposures of up to 1/3 s in the hand, 1 s when the phone stands; stars: 12 of up to 10 s, which the shutter ends early |
+| Zoom of photos | Beyond 1.15x the raw exposures are laid out finer than the sensor, using the shake of the hand |
+| Motion | Long exposure (what moves leaves traces, the rest stays sharp) and action pan (what is followed stays sharp) |
+| Sphere | Dots in the room to aim at; the pictures are set right by what they have in common and saved as a 360° photo that viewers can turn (GPano) |
 | Tools | A row of plain icons above the picture, and a glass sheet with all of them, three in a row; "Edit" chooses what stays in the row, the gear opens the settings. On black the controls are flat, glass is only drawn over the picture |
 | Classic mode | In the sheet and in the settings: the shutter of iOS 6 with eight blades, see below |
 | Preview | Moves at the full rate of the screen, 120 a second, whatever the camera gives |
@@ -119,6 +124,28 @@ performance service. If one refresh in twenty is still missed, the app asks for 
 least clock (`uclampset`; Android refuses this to plain apps), and on MediaTek the graphics chip one as well, given
 back when the app leaves the foreground.
 `adb logcat -s LuminaCamera` tells every ten seconds where the time went.
+
+### Photos from raw exposures
+
+The features people know from Google's camera, written anew in Rust from published papers; nothing is taken from
+that app, neither code nor models.
+
+* `series.rs` decides by light, shake and burnt-out parts of the preview how many exposures, how long and how
+  sensitive. They go to the sensor in one burst, with the camera's own picture making switched off.
+* `plus.rs` aligns and merges them tile by tile in the frequency domain (Hasinoff et al. 2016, *Burst photography
+  for high dynamic range and low-light imaging on mobile cameras*), or lays them out finer than the sensor
+  (Wronski et al. 2019, *Handheld multi-frame super-resolution*).
+* `finish.rs` develops the result: shading, colours of the sensor for the light at hand, exposure fusion
+  (Mertens et al. 2007) carried over by a guided filter, sharpening.
+* `traces.rs` makes long exposures and action pans, `sphere.rs` the 360° photo.
+
+The first exposures go without the preview, so it stands still for a fifth of a second. If the driver refuses raw
+pictures, or for sizes above the sensor's usual one, the camera's own picture is taken as before.
+
+```sh
+cargo run --release -p camera --example plus -- burst_folder out.jpg [zoom=3] [night]   # a burst of hdrplusdata.org
+cargo run --release -p camera --example shots -- photo.jpg out plus sphere              # the whole way with a pretend sensor
+```
 
 In the classic mode (`crates/camera/src/iris.rs`) a touch on the shutter closes eight curved blades over the
 picture: 0.4 seconds to close with a turn of 38 degrees, 1.2 seconds shut, 0.7 seconds to open. The first frame after the touch

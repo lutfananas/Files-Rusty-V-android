@@ -8,10 +8,14 @@ static X: AtomicU32 = AtomicU32::new(0);
 static Y: AtomicU32 = AtomicU32::new(0);
 static Z: AtomicU32 = AtomicU32::new(0);
 static SEEN: AtomicU32 = AtomicU32::new(0);
+/// Which way the phone points, from its gyroscope.
+const POINTING: c_int = 15;
+static HELD: std::sync::Mutex<Option<[f32; 4]>> = std::sync::Mutex::new(None);
 
 pub struct Tilt {
     queue: *mut sys::ASensorEventQueue,
     sensor: *const sys::ASensor,
+    gyro: *const sys::ASensor,
     mgr: *mut sys::ASensorManager,
 }
 
@@ -21,6 +25,11 @@ unsafe extern "C" fn read(_: c_int, _: c_int, data: *mut c_void) -> c_int {
         let q = *(data as *const *mut sys::ASensorEventQueue);
         let mut e: sys::ASensorEvent = std::mem::zeroed();
         while sys::ASensorEventQueue_getEvents(q, &mut e, 1) > 0 {
+            if e.type_ == POINTING {
+                let d = e.__bindgen_anon_1.__bindgen_anon_1.data;
+                *HELD.lock().unwrap() = Some([d[0], d[1], d[2], d[3]]);
+                continue;
+            }
             let v = e.__bindgen_anon_1.__bindgen_anon_1.acceleration.__bindgen_anon_1.__bindgen_anon_1;
             X.store(v.x.to_bits(), Relaxed);
             Y.store(v.y.to_bits(), Relaxed);
@@ -42,7 +51,7 @@ impl Tilt {
             if !sensor.is_null() && !looper.is_null() {
                 *slot = sys::ASensorManager_createEventQueue(mgr, looper, -2, Some(read), slot as *mut _ as *mut c_void);
             }
-            Tilt { queue: *slot, sensor, mgr }
+            Tilt { queue: *slot, sensor, gyro: sys::ASensorManager_getDefaultSensor(mgr, POINTING), mgr }
         }
     }
     pub fn on(&mut self, on: bool) {
@@ -58,6 +67,26 @@ impl Tilt {
                 sys::ASensorEventQueue_disableSensor(self.queue, self.sensor);
             }
         }
+    }
+    /// Follows where the phone points, for as long as that is needed.
+    pub fn follow(&mut self, on: bool) {
+        if self.queue.is_null() || self.gyro.is_null() {
+            return;
+        }
+        // SAFETY: as above.
+        unsafe {
+            if on {
+                sys::ASensorEventQueue_enableSensor(self.queue, self.gyro);
+                sys::ASensorEventQueue_setEventRate(self.queue, self.gyro, 8_000);
+            } else {
+                sys::ASensorEventQueue_disableSensor(self.queue, self.gyro);
+                *HELD.lock().unwrap() = None;
+            }
+        }
+    }
+    /// The turn from the phone to the world as a quaternion (x, y, z, w), while it is followed.
+    pub fn held() -> Option<[f32; 4]> {
+        *HELD.lock().unwrap()
     }
     /// Where gravity pulls, in m/s², once the sensor has spoken.
     pub fn gravity() -> Option<[f32; 3]> {
