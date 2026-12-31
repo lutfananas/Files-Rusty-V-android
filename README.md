@@ -121,8 +121,8 @@ back when the app leaves the foreground.
 `adb logcat -s LuminaCamera` tells every ten seconds where the time went.
 
 In the classic mode (`crates/camera/src/iris.rs`) a touch on the shutter closes eight curved blades over the
-picture: 150 ms to close with a turn of 38 degrees, 1.2 seconds shut, 220 ms to open. The first frame after the touch
-moves already. The picture is taken and the shutter heard in the frame nearest to 150 ms; finishing and saving
+picture: 0.4 seconds to close with a turn of 38 degrees, 1.2 seconds shut, 0.7 seconds to open. The first frame after the touch
+moves already. The picture is taken after 150 ms already, so that it shows what was meant, and the shutter is heard when the blades meet; finishing and saving
 happen on another thread. A blade is painted once, as soon as the mode is on, and from then on only moved and
 turned by the graphics chip. Eight blades that each lie on the one before have no order in which they can be painted at
 once, so every quarter of the view has its own. Holding the shutter to film and sliding it for a burst are off in this mode, as

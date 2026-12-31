@@ -7,9 +7,11 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::Arc;
 
 /// Milliseconds: closing, staying shut long enough to be enjoyed, opening.
-pub const CLOSE: f64 = 150.0;
+pub const CLOSE: f64 = 400.0;
 pub const SHUT: f64 = 1200.0;
-pub const OPEN: f64 = 220.0;
+pub const OPEN: f64 = 700.0;
+/// The picture does not wait for the blades, or it would show a moment that has passed.
+pub const TAKE: f64 = 150.0;
 /// The short dark blink for those who want less motion.
 pub const CALM: f64 = 120.0;
 const TURN: f32 = 38.0;
@@ -76,12 +78,20 @@ struct Skin {
     blade: Arc<Tex>,
     rim: Arc<Tex>,
 }
+/// What has to happen in a frame.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Due {
+    pub take: bool,
+    /// The blades meet: this is when a shutter is heard.
+    pub clap: bool,
+}
 #[derive(Default)]
 pub struct Iris {
     /// When the shutter was pressed, in seconds; NaN until the next frame says what time it is.
     from: Option<f64>,
     calm: bool,
     taken: bool,
+    heard: bool,
     now: Option<Pose>,
     skin: Option<Skin>,
     coming: Option<(u32, Receiver<Skin>)>,
@@ -100,16 +110,16 @@ impl Iris {
         if self.busy() {
             return false;
         }
-        (self.from, self.calm, self.taken) = (Some(f64::NAN), calm, false);
+        (self.from, self.calm, self.taken, self.heard) = (Some(f64::NAN), calm, false, false);
         true
     }
     /// Open at once, whatever was going on. A picture not taken yet is not taken any more.
     pub fn stop(&mut self) {
         (self.from, self.now) = (None, None);
     }
-    /// Once for every displayed frame. True in the one frame in which the picture has to be taken.
-    pub fn step(&mut self, now: f64, dt: f64) -> bool {
-        let Some(from) = &mut self.from else { return false };
+    /// Once for every displayed frame. The picture and the sound are each due in just one of them.
+    pub fn step(&mut self, now: f64, dt: f64) -> Due {
+        let Some(from) = &mut self.from else { return Due::default() };
         // The first frame after the press moves already.
         let tick = dt.clamp(0.0, 1.0 / 60.0);
         if from.is_nan() {
@@ -118,13 +128,15 @@ impl Iris {
         let ms = (now - *from) * 1e3;
         self.now = pose(ms, self.calm);
         // The frame nearest to the moment.
-        let due = if self.calm { CALM / 2.0 } else { CLOSE };
-        let take = !self.taken && ms + tick * 500.0 >= due;
-        self.taken |= take;
+        let (take, clap) = if self.calm { (CALM / 2.0, CALM / 2.0) } else { (TAKE, CLOSE) };
+        let past = |at: f64| ms + tick * 500.0 >= at;
+        let due = Due { take: !self.taken && past(take), clap: !self.heard && past(clap) };
+        self.taken |= due.take;
+        self.heard |= due.clap;
         if self.now.is_none() {
             self.from = None;
         }
-        take
+        due
     }
     /// Paints the blade for a view of this size, away from the drawing thread, before it is needed.
     pub fn ready(&mut self, dev: &Device, view: Rect, scale: f32) {
@@ -265,11 +277,11 @@ mod tests {
     fn it_closes_stays_and_opens_in_time() {
         let p = |ms| pose(ms, false);
         assert_eq!(p(0.0), Some(Pose::default()));
-        for ms in [150.0, 700.0, 1349.9] {
+        for ms in [CLOSE, 700.0, CLOSE + SHUT - 0.1] {
             assert_eq!(p(ms), Some(Pose { shut: 1.0, turn: 38.0, shade: 0.28, dim: 0.0 }));
         }
-        assert!(p(149.0).unwrap().shut < 1.0 && p(1355.0).unwrap().shut < 1.0);
-        assert!(p(1569.0).unwrap().shut < 0.001 && p(1570.0).is_none());
+        assert!(p(CLOSE - 1.0).unwrap().shut < 1.0 && p(CLOSE + SHUT + 5.0).unwrap().shut < 1.0);
+        assert!(p(2299.0).unwrap().shut < 0.001 && p(2300.0).is_none());
         let c = |ms| pose(ms, true);
         assert!((c(60.0).unwrap().dim - 0.85).abs() < 1e-6 && c(0.0).unwrap().dim == 0.0 && c(120.0).is_none());
         assert!(c(60.0).unwrap().shut == 0.0 && c(60.0).unwrap().turn == 0.0);
@@ -280,11 +292,11 @@ mod tests {
             for calm in [false, true] {
                 let (mut i, t0) = (Iris::default(), 77.123);
                 assert!(i.start(calm));
-                let (mut taken, mut n) = (vec![], 0);
+                let (mut taken, mut heard, mut n) = (vec![], vec![], 0);
                 loop {
-                    if i.step(t0 + n as f64 / hz, 1.0 / hz) {
-                        taken.push((n + 1) as f64 / hz * 1e3);
-                    }
+                    let (due, ms) = (i.step(t0 + n as f64 / hz, 1.0 / hz), (n + 1) as f64 / hz * 1e3);
+                    taken.extend(due.take.then_some(ms));
+                    heard.extend(due.clap.then_some(ms));
                     // Something is to be seen in the very first frame.
                     assert!(n > 0 || i.now.unwrap() != Pose::default());
                     n += 1;
@@ -293,9 +305,11 @@ mod tests {
                     }
                     assert!(!i.start(calm), "a second press while it runs");
                 }
-                let (due, end) = if calm { (60.0, 120.0) } else { (150.0, 1570.0) };
-                assert_eq!(taken.len(), 1);
-                assert!((taken[0] - due).abs() <= 500.0 / hz + 0.01, "{hz} {calm}: {taken:?}");
+                let (take, clap, end) = if calm { (60.0, 60.0, 120.0) } else { (150.0, 400.0, 2300.0) };
+                for (got, due) in [(taken, take), (heard, clap)] {
+                    assert_eq!(got.len(), 1);
+                    assert!((got[0] - due).abs() <= 500.0 / hz + 0.01, "{hz} {calm}: {got:?}");
+                }
                 assert!((n as f64 / hz * 1e3 - end).abs() <= 1000.0 / hz + 0.01);
             }
         }
@@ -305,11 +319,11 @@ mod tests {
         let mut i = Iris::default();
         i.start(false);
         for n in 0..8 {
-            assert!(!i.step(n as f64 / 120.0, 1.0 / 120.0));
+            assert_eq!(i.step(n as f64 / 120.0, 1.0 / 120.0), Due::default());
         }
         assert!(i.owes());
         i.stop();
-        assert!(!i.busy() && i.now.is_none() && !i.step(0.3, 1.0 / 120.0));
+        assert!(!i.busy() && i.now.is_none() && i.step(0.3, 1.0 / 120.0) == Due::default());
         assert!(i.start(false));
     }
     #[test]
@@ -400,7 +414,7 @@ mod tests {
         let at = |i: &Image, x: u32, y: u32| { let p = ((y * w + x) * 4) as usize; [i.px[p], i.px[p + 1], i.px[p + 2]] };
         let bare = |i: &Image| (0..w * h).filter(|p| at(i, p % w, p / w) == [255, 0, 255]).count();
         assert_eq!(bare(&shot(0.0)), (w * h) as usize);
-        let shut = shot(160.0);
+        let shut = shot(CLOSE + 10.0);
         assert_eq!(bare(&shut), (w * 100) as usize, "all of the view, none of what is around it");
         for y in 60..460 {
             for x in 0..w {
@@ -408,7 +422,7 @@ mod tests {
                 assert!(c[0].abs_diff(c[1]) < 12 && c[0] < 0x70, "light at {x} {y}: {c:?}");
             }
         }
-        let (a, b) = (bare(&shot(80.0)), bare(&shot(130.0)));
+        let (a, b) = (bare(&shot(CLOSE * 0.53)), bare(&shot(CLOSE * 0.87)));
         assert!(a > b && b > (w * 100) as usize, "{a} {b}");
     }
 }

@@ -534,8 +534,12 @@ impl App {
         self.now = time;
         self.events();
         self.hold();
-        if self.iris.step(time, dt as f64) {
+        let due = self.iris.step(time, dt as f64);
+        if due.take {
             self.take(true);
+        }
+        if due.clap && self.prefs.sound {
+            self.rig.sound(0);
         }
         if self.classic() {
             self.iris.ready(&self.gpu.dev, self.view, scale);
@@ -872,7 +876,7 @@ impl App {
         }
         self.rig.haptic(Haptic::Tap);
         if self.classic() {
-            // The blades start now, the picture is taken once they are shut.
+            // The blades start now, the picture follows on its own.
             self.iris.start(self.calm);
         } else {
             self.take(false);
@@ -890,13 +894,10 @@ impl App {
         }
         self.iris.stop();
     }
-    /// `shut`: behind closed blades, which make their own sound.
-    fn take(&mut self, shut: bool) {
-        if shut {
+    /// `blades`: they make their own sound, and there is no blink.
+    fn take(&mut self, blades: bool) {
+        if blades {
             self.quiet += 1;
-            if self.prefs.sound {
-                self.rig.sound(0);
-            }
         }
         let n = self.night();
         if n > 0 {

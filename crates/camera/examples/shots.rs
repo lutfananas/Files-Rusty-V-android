@@ -416,17 +416,17 @@ fn main() {
             p.world.borrow_mut().heard.clear();
             let from = p.world.borrow().time;
             p.at(Phase::Down, 201.0, 720.0);
-            for i in 1..=200 {
+            for i in 1..=290 {
                 p.t += 1.0 / 120.0;
                 if i == 10 {
                     p.at(Phase::Up, 201.0, 720.0);
                 }
                 // Hammering at it changes nothing while it runs.
-                if [14, 90, 170].contains(&i) && !calm {
+                if [14, 90, 270].contains(&i) && !calm {
                     p.at(Phase::Down, 201.0, 720.0);
                     p.at(Phase::Up, 201.0, 720.0);
                 }
-                let look = [1, 6, 10, 13, 15, 16, 20, 90, 161, 163, 165, 167, 170, 175, 181, 189].contains(&i) && (!calm || [6, 10].contains(&i));
+                let look = [1, 12, 24, 30, 36, 42, 46, 50, 120, 193, 196, 200, 206, 214, 226, 250].contains(&i) && (!calm || i == 12);
                 let k = if look { S } else { 1.0 };
                 p.app.frame((402.0 * k) as u32, (874.0 * k) as u32, k, p.t, 44.0, 24.0, None);
                 if look {
