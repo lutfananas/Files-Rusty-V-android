@@ -34,6 +34,16 @@ pub struct Raw {
     pub taken: String,
 }
 
+impl Raw {
+    /// The colours of the top left square, row by row: 0 red, 1 green, 2 blue.
+    pub fn cfa(&self) -> [usize; 4] {
+        [[0, 1, 1, 2], [1, 0, 2, 1], [1, 2, 0, 1], [2, 1, 1, 0]][self.order.min(3) as usize]
+    }
+    /// Which of the four values of `shade` belongs to a photosite of that square.
+    pub fn plane(&self, i: usize) -> usize {
+        match (self.cfa()[i], i / 2) { (0, _) => 0, (2, _) => 3, (_, 0) => 1, _ => 2 }
+    }
+}
 type Tag = (u16, u16, u32, Vec<u8>);
 const SHORT: u16 = 3;
 const LONG: u16 = 4;

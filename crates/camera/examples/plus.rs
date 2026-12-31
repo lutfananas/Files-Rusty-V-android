@@ -1,0 +1,106 @@
+//! Finishes bursts of the HDR+ dataset (hdrplusdata.org), to set the results beside Google's own.
+//! plus <folder with payload_N*.dng> <output.jpg>
+use camera::dng::Raw;
+use camera::{finish, plus};
+use rawler::decoders::{RawDecodeParams, WellKnownIFD};
+use rawler::rawimage::RawImageData;
+use rawler::rawsource::RawSource;
+use rawler::tags::TiffCommonTag;
+use std::path::Path;
+use std::time::Instant;
+
+fn numbers(d: &[u8], tag: u16) -> Vec<f32> {
+    // Only what these files have: little-endian, one directory.
+    let n16 = |p: usize| u16::from_le_bytes([d[p], d[p + 1]]) as usize;
+    let n32 = |p: usize| u32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]);
+    let at = n32(4) as usize;
+    for e in (0..n16(at)).map(|k| at + 2 + k * 12).filter(|e| n16(*e) == tag as usize) {
+        let (kind, n) = (n16(e + 2), n32(e + 4) as usize);
+        let size = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8][kind];
+        let p = if size * n <= 4 { e + 8 } else { n32(e + 8) as usize };
+        return (0..n).map(|i| p + i * size).map(|p| match kind {
+            3 => n16(p) as f32,
+            4 => n32(p) as f32,
+            5 => n32(p) as f32 / n32(p + 4) as f32,
+            10 => n32(p) as i32 as f32 / n32(p + 4) as i32 as f32,
+            12 => f64::from_le_bytes(d[p..p + 8].try_into().unwrap()) as f32,
+            _ => d[p] as f32,
+        }).collect();
+    }
+    vec![]
+}
+fn read(p: &Path) -> (Raw, [f32; 2]) {
+    let d = std::fs::read(p).unwrap();
+    let src = RawSource::new_from_slice(&d);
+    let dec = rawler::get_decoder(&src).unwrap();
+    let i = dec.raw_image(&src, &RawDecodeParams { image_index: 0 }, false).unwrap();
+    let _ = (WellKnownIFD::Raw, TiffCommonTag::Make);
+    let RawImageData::Integer(px) = i.data else { panic!("floats") };
+    let three = |t| { let v = numbers(&d, t); [v[0], v[1], v[2]] };
+    let n = numbers(&d, 51041);
+    let black = numbers(&d, 50714);
+    let r = Raw {
+        w: i.width,
+        h: i.height,
+        px,
+        order: match &numbers(&d, 33422)[..] { [0.0, ..] => 0, [2.0, ..] => 3, [_, 0.0, ..] => 1, _ => 2 },
+        black: std::array::from_fn(|i| black[i % black.len()]),
+        white: numbers(&d, 50717)[0] as u32,
+        color: [numbers(&d, 50721), numbers(&d, 50722)],
+        calibration: [numbers(&d, 50723), numbers(&d, 50724)],
+        light: [numbers(&d, 50778)[0] as u16, numbers(&d, 50779)[0] as u16],
+        neutral: three(50728),
+        turn: numbers(&d, 274)[0] as u16,
+        ..Default::default()
+    };
+    (r, if n.len() > 1 { [n[0], n[1]] } else { [0.0; 2] })
+}
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    let dir = Path::new(&a[1]);
+    let most = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(20);
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("payload")).collect();
+    files.sort();
+    files.truncate(most);
+    let mut all: Vec<_> = files.iter().map(|f| read(f)).collect();
+    let noise = all[0].1;
+    let shots: Vec<Vec<u16>> = all.iter_mut().map(|r| std::mem::take(&mut r.0.px)).collect();
+    let mut about = all.swap_remove(0).0;
+    let s = std::fs::read(dir.join("lens_shading_map_N000.tiff")).unwrap();
+    about.shade = Some((17, 13, s[8..8 + 17 * 13 * 16].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()));
+    println!("{}x{} order {} black {:?} white {} noise {noise:?} guessed {:?}", about.w, about.h, about.order, about.black, about.white, plus::guess(&shots[0], about.w, about.h, about.black[0], about.white as f32));
+    println!("colours {:.3?}", finish::colours(&about));
+    let t = Instant::now();
+    let b = plus::Burst { w: about.w, h: about.h, shots: shots.iter().map(|s| s.as_slice()).collect(), black: about.black, white: about.white as f32, noise };
+    let zoom: f32 = a.iter().find_map(|a| a.strip_prefix("zoom=")?.parse().ok()).unwrap_or(1.0);
+    let plain = a.iter().any(|a| a == "plain");
+    let (v, base) = if zoom > 1.0 && !plain {
+        let map = about.clone();
+        let r = plus::zoomed(&b, zoom, |x, y, c| finish::shade(&map, x, y, map.plane(c)));
+        about.shade = None;
+        r
+    } else {
+        plus::merge(&b)
+    };
+    let n = shots.len() as f32;
+    println!("{n} merged onto {base} in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
+    let t = Instant::now();
+    let look = finish::Look { night: a.iter().any(|a| a == "night"), zoom: if plain { 1.0 } else { zoom }, ..Default::default() };
+    let i = finish::picture(&about, v, [noise[0] / n, noise[1] / n], &look);
+    println!("finished in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
+    let i = if plain && zoom > 1.0 {
+        // What enlarging alone gives.
+        let (w, h) = ((i.w as f32 / zoom) as u32, (i.h as f32 / zoom) as u32);
+        let c = i.crop((i.w - w) / 2, (i.h - h) / 2, w, h);
+        lumina::gfx::Image { w: i.w, h: i.h, px: (0..i.w as usize * i.h as usize).flat_map(|k| {
+            let (x, y) = (((k % i.w as usize) as f32 + 0.5) / zoom - 0.5, ((k / i.w as usize) as f32 + 0.5) / zoom - 0.5);
+            let (x, y) = (x.clamp(0.0, w as f32 - 1.01), y.clamp(0.0, h as f32 - 1.01));
+            let (a, b, p, q) = (x as usize, y as usize, x.fract(), y.fract());
+            let at = |a: usize, b: usize, k: usize| c.px[(b * w as usize + a) * 4 + k] as f32;
+            std::array::from_fn::<u8, 4, _>(|k| ((at(a, b, k) * (1.0 - p) + at(a + 1, b, k) * p) * (1.0 - q) + (at(a, b + 1, k) * (1.0 - p) + at(a + 1, b + 1, k) * p) * q) as u8)
+        }).collect() }
+    } else {
+        i
+    };
+    std::fs::write(&a[2], lumina::meta::jpeg(&i, 95, None).unwrap()).unwrap();
+}
