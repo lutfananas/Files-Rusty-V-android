@@ -256,7 +256,7 @@ pub(crate) mod tests {
     use super::*;
     pub fn lens(id: &str, front: bool, base: f32, range: (f32, f32)) -> Lens {
         let films = vec![Film { w: 3840, h: 2160, fps: 60 }, Film { w: 1920, h: 1080, fps: 30 }];
-        Lens { id: id.into(), front, mm: 26.0 * base, base, range, flash: true, ev: (-2.0, 2.0), raw: false, focus: true, close: false, films, fast: vec![], photos: vec![(4096, 3072)], steady: true, quick_from: range.0 }
+        Lens { id: id.into(), front, mm: 26.0 * base, base, range, flash: true, ev: (-2.0, 2.0), raw: false, focus: true, close: false, films, fast: vec![], photos: vec![(4096, 3072)], steady: true, quick_from: range.0, sensor: None }
     }
     #[test]
     fn two_lenses_share_the_wheel() {

@@ -1,4 +1,5 @@
 //! What the camera app needs from the phone. Android and the lab each implement it.
+use crate::series::{Raws, Series};
 use lumina::gfx::Tex;
 use lumina::platform::Haptic;
 use serde::{Deserialize, Serialize};
@@ -62,6 +63,15 @@ pub struct Lens {
     pub steady: bool,
     /// Least zoom for films above 30 pictures a second: often only the main lens is that quick.
     pub quick_from: f32,
+    /// What its sensor can be told, when it takes orders and hands out what it saw untouched.
+    pub sensor: Option<Sensor>,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sensor {
+    pub size: (u32, u32),
+    /// Least and most.
+    pub iso: (f32, f32),
+    pub seconds: (f32, f32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -80,7 +90,9 @@ pub struct Want {
     pub film: Film,
     /// Which of the lens's picture sizes.
     pub photo: usize,
+    /// The sensor's own pictures as well: `keep` as files, else only for the making of better ones.
     pub raw: bool,
+    pub keep: bool,
     pub live: bool,
     pub steady: bool,
     pub zoom: f32,
@@ -143,6 +155,10 @@ pub fn on_sensor(u: f32, v: f32, turn: i32, mirror: bool) -> (f32, f32) {
 pub enum Cmd {
     /// Take pictures: how many, one after another as fast as they come.
     Shoot(u32),
+    /// The same with the sensor told what to do; where that does not work, so many pictures.
+    Series(Series, u32),
+    /// No more of a series: what there is has to do.
+    Stop,
     Record(bool),
     Pause(bool),
 }
@@ -162,6 +178,8 @@ pub struct Shot {
     /// As the camera made them, with their data inside.
     pub jpegs: Vec<Vec<u8>>,
     pub raw: Option<Vec<u8>>,
+    /// What a series brought in. Then the only JPEG is there for its data, or if this fails.
+    pub raws: Option<Raws>,
     /// A short film around the moment, and at which microsecond of it that was.
     pub film: Option<(Vec<u8>, i64)>,
     /// Milliseconds since 1970.

@@ -1,0 +1,206 @@
+//! Which exposures a photo is made of, and one picture from them.
+use crate::dng::{self, Raw};
+use crate::finish::{self, Look};
+use crate::plus::{self, Burst};
+use crate::rig::{Light, Sensor};
+use lumina::gfx::Image;
+use rayon::prelude::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Kind {
+    #[default]
+    Day,
+    Night,
+    /// The sky at night, over minutes: only with a phone that stands still.
+    Stars,
+    /// All that moves leaves its trace.
+    Flow,
+    /// What moves is sharp, the world behind it flies by.
+    Pan,
+}
+/// Exposures of the same kind, one right after another.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Series {
+    pub frames: u32,
+    pub iso: f32,
+    pub seconds: f32,
+    pub kind: Kind,
+}
+/// Above this much enlargement the shots are laid out finer than the sensor is.
+const FINER: f32 = 1.15;
+/// Shots that are taken for the sky, at most this long each: longer and the stars become lines.
+const STAR: f32 = 10.0;
+
+impl Series {
+    /// `clipped`: the part of the preview that is white already. `more`: takes its time.
+    pub fn day(l: &Light, s: &Sensor, clipped: f32, more: bool) -> Self {
+        // Kept darker than it will look, the more the sky burns out: light can be added afterwards.
+        let t = ((clipped - 0.002) / 0.05).clamp(0.0, 1.0).sqrt();
+        let want = l.iso.max(1.0) * l.seconds.max(1e-5) * (0.7 * (1.0 - t) + 0.18 * t);
+        let (iso, seconds) = split(want, s, 1.0 / 100.0, 1.0 / 15.0);
+        let dark = (iso / s.iso.0.max(1.0)).log2().clamp(0.0, 4.0);
+        let n = (4.0 + dark) * if more { 1.6 } else { 1.0 };
+        Series { frames: n.round() as u32, iso, seconds, kind: Kind::Day }
+    }
+    /// `drift`: how fast the view moves, in heights a second. `still`: the phone stands on something.
+    /// `mean`: how bright the preview is on the whole, 0..1: in the deepest dark it cannot follow.
+    pub fn night(l: &Light, s: &Sensor, mean: f32, drift: f32, still: bool) -> Self {
+        let dark = (l.iso * l.seconds).max(1.0) * lacks(mean).clamp(1.0, 4.0);
+        let longest = if still { 1.0 } else { (0.0014 / drift.max(1e-4)).clamp(1.0 / 15.0, 1.0 / 3.0) };
+        let (iso, seconds) = split(dark, s, longest, longest);
+        // Six seconds at most in the hand; it does not get better by much after that.
+        let whole = 1.5 + 1.5 * (dark / 60.0).log2().clamp(0.0, 3.0);
+        Series { frames: ((whole / seconds).ceil() as u32).clamp(6, 15), iso, seconds, kind: Kind::Night }
+    }
+    pub fn stars(l: &Light, s: &Sensor, mean: f32) -> Self {
+        // More than this no sky needs, however dark the preview is.
+        let want = ((l.iso * l.seconds).max(1.0) * lacks(mean).clamp(0.5, 60.0)).min(1600.0 * STAR);
+        let (iso, seconds) = split(want, s, STAR, STAR);
+        Series { frames: 12, iso, seconds, kind: Kind::Stars }
+    }
+    /// `pan`: the phone follows something.
+    pub fn motion(l: &Light, s: &Sensor, pan: bool) -> Self {
+        let want = l.iso.max(1.0) * l.seconds.max(1e-5) * 0.8;
+        // As long as the light allows, so that the traces have no gaps.
+        let (iso, seconds) = split(want, s, if pan { 1.0 / 60.0 } else { 1.0 / 20.0 }, 1.0 / 20.0);
+        Series { frames: if pan { 9 } else { 16 }, iso, seconds, kind: if pan { Kind::Pan } else { Kind::Flow } }
+    }
+    /// Seconds from the first to the last.
+    pub fn long(&self) -> f32 {
+        self.frames as f32 * self.seconds.max(0.05)
+    }
+}
+/// How many times more light a preview of that brightness should have had.
+fn lacks(mean: f32) -> f32 {
+    if mean <= 0.0 { 1.0 } else { 0.13 / mean.powf(2.2).max(1e-3) }
+}
+/// The light `want` (ISO × seconds) as ISO and time: up to `easy` seconds only time, then both, and
+/// never longer than `most` unless the sensor cannot get any more sensitive.
+fn split(want: f32, s: &Sensor, easy: f32, most: f32) -> (f32, f32) {
+    let least = s.iso.0.max(1.0);
+    let t = want / least;
+    let t = if t <= easy { t } else { (easy * (t / easy).sqrt()).min(most) }.clamp(s.seconds.0, s.seconds.1);
+    let iso = (want / t).clamp(least, s.iso.1.max(least));
+    (iso, t)
+}
+
+/// What the sensor saw during a series.
+#[derive(Clone, Default)]
+pub struct Raws {
+    /// All about the exposures but their values.
+    pub about: Raw,
+    pub shots: Vec<Vec<u16>>,
+    /// As in [`Burst::noise`]; zeros when the phone does not say.
+    pub noise: [f32; 2],
+    /// How much of the middle is wanted.
+    pub zoom: f32,
+    pub kind: Kind,
+    pub mirror: bool,
+}
+/// Photosites that shine by themselves in long exposures: alone, while light falls on several.
+fn mend(px: &mut [u16], w: usize, h: usize, black: &[f32; 4], white: f32) {
+    let old = px.to_vec();
+    let few = (white - black[0]) * 0.02;
+    px.par_chunks_exact_mut(w).enumerate().skip(2).take(h.saturating_sub(4)).for_each(|(y, row)| {
+        for x in 2..w - 2 {
+            let k = black[(y & 1) * 2 + (x & 1)];
+            let at = |dx: isize, dy: isize| old[(y as isize + dy) as usize * w + (x as isize + dx) as usize] as f32;
+            let v = at(0, 0) - k;
+            if v < few {
+                continue;
+            }
+            let same = [at(-2, 0), at(2, 0), at(0, -2), at(0, 2)].into_iter().fold(0.0, f32::max) - k;
+            let near = [at(-1, 0), at(1, 0), at(0, -1), at(0, 1)].into_iter().fold(0.0, f32::max) - k;
+            if v > same.max(1.0) * 4.0 + few && v > near.max(1.0) * 4.0 + few {
+                row[x] = (same.max(0.0) + k) as u16;
+            }
+        }
+    });
+}
+/// The finished picture, upright; how much of its middle is still to be cut out; and, if asked
+/// for, all exposures as one raw file.
+pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<(Image, f32, Option<Vec<u8>>)> {
+    let (w, h) = (r.about.w, r.about.h);
+    r.shots.retain(|s| s.len() == w * h);
+    if r.shots.is_empty() || w < 64 || h < 64 {
+        return None;
+    }
+    let white = r.about.white as f32;
+    if matches!(r.kind, Kind::Night | Kind::Stars) {
+        let black = r.about.black;
+        r.shots.iter_mut().for_each(|s| mend(s, w, h, &black, white));
+    }
+    if r.noise[0] <= 0.0 {
+        r.noise = plus::guess(&r.shots[0], w, h, r.about.black[0], white);
+    }
+    let b = Burst { w, h, shots: r.shots.iter().map(|s| s.as_slice()).collect(), black: r.about.black, white, noise: r.noise };
+    let zoom = r.zoom.max(1.0);
+    let (v, left, done) = match r.kind {
+        Kind::Flow => (crate::traces::traces(&b, false), zoom, 1.0),
+        Kind::Pan => (crate::traces::traces(&b, true), zoom, 1.0),
+        _ if zoom >= FINER && b.shots.len() > 1 => {
+            let map = r.about.clone();
+            let v = plus::zoomed(&b, zoom, |x, y, c| finish::shade(&map, x, y, map.plane(c))).0;
+            r.about.shade = None;
+            (v, 1.0, zoom)
+        }
+        _ => (plus::merge(&b).0, zoom, 1.0),
+    };
+    let n = b.shots.len() as f32;
+    let raw = keep.then(|| dng::write(&Raw { px: v.par_iter().map(|v| (v * 65_535.0).clamp(0.0, 65_535.0) as u16).collect(), black: [0.0; 4], white: 65_535, ..r.about.clone() }));
+    let look = Look { night: matches!(r.kind, Kind::Night | Kind::Stars), zoom: done, ..*look };
+    let mut i = finish::picture(&r.about, v, r.noise.map(|v| v / n), &look);
+    if r.mirror {
+        i = lumina::hdr::turned(i, 2);
+    }
+    Some((i, left, raw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MAIN: Sensor = Sensor { size: (4096, 3072), iso: (72.0, 6400.0), seconds: (51e-6, 30.0) };
+    fn light(iso: f32, seconds: f32) -> Light {
+        Light { iso, seconds, focused: true }
+    }
+    #[test]
+    fn exposures_fit_the_light() {
+        // Sun: short, at the least noise, and darker when the sky burns out.
+        let a = Series::day(&light(72.0, 1.0 / 2000.0), &MAIN, 0.0, false);
+        assert!(a.iso == 72.0 && a.seconds < 1.0 / 2000.0 && a.frames == 4, "{a:?}");
+        let b = Series::day(&light(72.0, 1.0 / 2000.0), &MAIN, 0.2, false);
+        assert!(b.seconds < a.seconds * 0.4, "{b:?}");
+        // Indoors: more of them, never longer than a hand can hold.
+        let c = Series::day(&light(800.0, 1.0 / 30.0), &MAIN, 0.0, false);
+        assert!(c.iso > 150.0 && c.seconds <= 0.067 && (5..=8).contains(&c.frames), "{c:?}");
+        assert!((c.iso * c.seconds / (800.0 / 30.0 * 0.7) - 1.0).abs() < 0.02);
+        assert!(Series::day(&light(800.0, 1.0 / 30.0), &MAIN, 0.0, true).frames > c.frames);
+    }
+    #[test]
+    fn nights_are_as_long_as_the_hand_allows() {
+        let l = light(6400.0, 1.0 / 15.0);
+        let (shaky, calm, stand) = (Series::night(&l, &MAIN, 0.4, 0.05, false), Series::night(&l, &MAIN, 0.4, 0.002, false), Series::night(&l, &MAIN, 0.4, 0.0, true));
+        assert!(shaky.seconds < 0.07 && (calm.seconds - 1.0 / 3.0).abs() < 0.01 && (stand.seconds - 1.0).abs() < 0.01, "{shaky:?} {calm:?} {stand:?}");
+        assert!(shaky.iso > calm.iso && calm.iso > stand.iso && calm.long() <= 6.1, "{shaky:?} {calm:?}");
+        // The front camera cannot take longer than its sensor does.
+        let front = Sensor { size: (2592, 1944), iso: (50.0, 800.0), seconds: (5e-5, 0.655) };
+        let f = Series::stars(&l, &front, 0.05);
+        assert!(f.seconds <= 0.655 && f.iso <= 800.0);
+        assert!(Series::stars(&l, &MAIN, 0.05).long() == 120.0);
+        // Beneath a street lamp nothing turns white.
+        let lamp = Series::stars(&l, &MAIN, 0.45);
+        assert!(lamp.iso * lamp.seconds < l.iso * l.seconds * 1.1, "{lamp:?}");
+    }
+    #[test]
+    fn stars_stay_and_hot_photosites_go() {
+        let (w, h) = (64, 64);
+        let mut px = vec![70u16; w * h];
+        // A star falls on several photosites, a hot one is alone.
+        for (d, v) in [(0, 900), (1, 700), (w, 600), (w + 1, 500)] {
+            px[20 * w + 20 + d] = v;
+        }
+        px[40 * w + 41] = 1000;
+        mend(&mut px, w, h, &[64.0; 4], 1023.0);
+        assert!(px[20 * w + 20] == 900 && px[40 * w + 41] < 80, "{} {}", px[20 * w + 20], px[40 * w + 41]);
+    }
+}

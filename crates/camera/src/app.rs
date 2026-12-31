@@ -4,10 +4,12 @@ use crate::feed::Feed;
 use crate::flow::{self, Motion, Still};
 use crate::iris::Iris;
 use crate::lens::{self, Zoom};
+use crate::finish;
 use crate::rig::*;
+use crate::series::{Kind, Series};
 use crate::still::{Cut, Pano};
 use crate::work::{Done, Job, Worker};
-use lumina::edit::Recipe;
+use lumina::edit::{Adj, Recipe};
 use lumina::edit::look::{LOOKS, Look};
 use lumina::gfx::*;
 use lumina::platform::Haptic;
@@ -34,6 +36,10 @@ pub enum Tool {
     Depth,
     Settings,
     Classic,
+    Hdr,
+    Shadows,
+    Warmth,
+    Motion,
 }
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +71,8 @@ pub struct Prefs {
     pub film_pins: Vec<Tool>,
     /// The shutter closes over the picture with blades, as it did in iOS 6.
     pub classic: bool,
+    /// Photos made of several raw ones: 0 not, 1 as many as the light asks for, 2 more.
+    pub hdr: u8,
     /// Which arrangement of the screen the pins were chosen for; 0 before there were several.
     #[serde(default)]
     pub layout: u8,
@@ -109,6 +117,7 @@ impl Default for Prefs {
             pins: vec![Tool::Format, Tool::Flash, Tool::Live, Tool::Night],
             film_pins: vec![Tool::Size, Tool::Flash],
             classic: false,
+            hdr: 1,
             layout: LAYOUT,
         }
     }
@@ -137,6 +146,8 @@ pub enum Act {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Slider {
     Exposure,
+    Shadows,
+    Warmth,
     Tone,
     Depth,
     Looks,
@@ -267,6 +278,22 @@ pub struct App {
     pub(crate) level: Option<f32>,
     was_level: bool,
     pub(crate) ev: f32,
+    /// How much the dark parts are lifted and how warm the light looks, -1 to 1.
+    pub(crate) shadows: f32,
+    pub(crate) warm: f32,
+    /// For the next photos: 0 as always, 1 traces of what moves, 2 the phone follows something,
+    /// 3 the sky at night.
+    pub(crate) motion: u8,
+    /// How fast the view moves, in heights a second, and since when it stands still.
+    drift: f32,
+    rest: f64,
+    pull: [f32; 3],
+    /// The part of the view that is white.
+    clipped: f32,
+    /// How bright it is on the whole.
+    mean: f32,
+    /// The series on its way.
+    pub(crate) going: Option<Series>,
     pub(crate) focus: Option<Focus>,
     pub(crate) lock: bool,
     pub(crate) recording: bool,
@@ -383,6 +410,15 @@ impl App {
             level: None,
             was_level: false,
             ev: 0.0,
+            shadows: 0.0,
+            warm: 0.0,
+            motion: 0,
+            drift: 0.0,
+            rest: 0.0,
+            pull: [0.0; 3],
+            clipped: 0.0,
+            mean: 0.0,
+            going: None,
             focus: None,
             lock: false,
             recording: false,
@@ -477,6 +513,10 @@ impl App {
         let Some(l) = self.lens_now() else { return vec![] };
         if self.mode == Mode::SloMo && !l.fast.is_empty() { l.fast.clone() } else { l.films.clone() }
     }
+    /// Whether what the sensor saw is saved as well.
+    fn keeps(&self) -> bool {
+        self.prefs.raw && self.mode == Mode::Photo && self.lens_now().is_some_and(|l| l.raw)
+    }
     fn want(&self) -> Want {
         let film = self.film();
         let shown = self.zoom.now();
@@ -489,7 +529,8 @@ impl App {
             mode: self.mode,
             film: if self.mode == Mode::TimeLapse { Film { fps: 30, ..film } } else { film },
             photo: self.prefs.photo,
-            raw: self.prefs.raw && self.mode == Mode::Photo && self.lens_now().is_some_and(|l| l.raw),
+            raw: self.many() || self.keeps(),
+            keep: self.keeps(),
             live: self.prefs.live && self.mode == Mode::Photo,
             steady: self.prefs.steady,
             zoom,
@@ -509,6 +550,35 @@ impl App {
         let dark = l.iso * l.seconds;
         if self.mode != Mode::Photo || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
     }
+    /// The exposures the next photo is made of, when it is made of raw ones.
+    pub(crate) fn series(&self) -> Option<Series> {
+        let l = self.lens_now()?;
+        let s = l.sensor.filter(|_| self.many())?;
+        // A wider view than the sensor's own comes from another one.
+        if self.zoom.now() < l.base * 0.98 || self.prefs.flash == Flash::On {
+            return None;
+        }
+        let light = self.rig.light();
+        if light.iso <= 0.0 || light.seconds <= 0.0 {
+            return None;
+        }
+        let still = self.now - self.rest > 1.5;
+        Some(match self.motion {
+            1 | 2 => Series::motion(&light, &s, self.motion == 2),
+            3 => Series::stars(&light, &s, self.mean),
+            _ if self.night() > 0 => Series::night(&light, &s, self.mean, self.drift, still),
+            // While the last ones are still being worked on, one plain picture is quicker.
+            _ if self.waiting + self.saving >= 2 => return None,
+            _ => Series::day(&light, &s, self.clipped, self.prefs.hdr > 1),
+        })
+    }
+    /// Whether photos are made of several raw ones here. Larger pictures than the sensor's usual
+    /// ones only come from the camera itself.
+    pub(crate) fn many(&self) -> bool {
+        let Some(l) = self.lens_now() else { return false };
+        let px = |s: &(u32, u32)| s.0 as f32 * s.1 as f32;
+        matches!(self.mode, Mode::Photo | Mode::Portrait) && self.prefs.hdr > 0 && l.sensor.is_some_and(|s| l.photos.get(self.prefs.photo.min(l.photos.len().saturating_sub(1))).is_none_or(|p| px(p) < px(&s.size) * 1.2))
+    }
     pub(crate) fn recipe(&self) -> Recipe {
         let p = &self.prefs;
         let mut r = Recipe::default();
@@ -517,6 +587,10 @@ impl App {
         }
         if self.mode == Mode::Portrait {
             r.blur = p.depth;
+        }
+        if !self.mode.films() {
+            r.adj[Adj::Shadows as usize] = self.shadows * 0.6;
+            r.adj[Adj::Warmth as usize] = self.warm * 0.6;
         }
         r
     }
@@ -626,13 +700,15 @@ impl App {
                     if self.recording {
                         shot.film = None;
                     }
+                    self.going = None;
                     let night = shot.jpegs.len() > 1;
-                    let job = Job::Shot { shot, recipe: self.recipe(), cut: Cut { aspect: self.aspect(), zoom: 1.0 }, night };
+                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, ..Default::default() };
+                    let job = Job::Shot { shot, recipe: self.recipe(), cut: Cut { aspect: self.aspect(), zoom: 1.0 }, night, look, keep: self.keeps() };
                     self.worker.give(job);
                     if matches!(&self.touch, Some(Touch { hand: Hand::Shutter { burst: true, .. }, .. })) {
                         self.burst += 1;
                         self.tick();
-                        self.fire(1);
+                        self.fire(Cmd::Shoot(1));
                     }
                 }
                 Event::Recording => {
@@ -663,6 +739,7 @@ impl App {
                     self.quiet = 0;
                     self.say(t);
                     (self.busy, self.waiting, self.asked, self.recording) = (None, 0, false, false);
+                    self.going = None;
                     self.rolling.to = 0.0;
                     if let Some(m) = self.quick.take() {
                         self.set_mode(m);
@@ -698,18 +775,25 @@ impl App {
         let pano = self.pano.clone();
         let eyes = &self.eyes;
         let mut new = None;
+        let mut drift = self.drift;
         self.rig.frame(&mut |f, tex| {
             let tex = tex.or_else(|| {
                 eyes.show(f);
                 feed.show(dev, f)
             });
             let Some(tex) = tex else { return };
+            if let Some(m) = f.step {
+                // As seen without zoom: hands do not shake more because of it.
+                let v = m.length() / f.zoom.max(0.1) * 30.0;
+                drift += (v - drift) * 0.15;
+            }
             new = Some(Still { tex, zoom: f.zoom, time: f.time as f64 * 1e-9, step: f.step });
             serial = f.serial;
             if let Some(p) = &pano {
                 eyes.sweep(f, p);
             }
         });
+        self.drift = drift;
         if let Some(n) = new {
             if serial != self.serial {
                 // Another session: what was shown so far melts into it.
@@ -731,6 +815,9 @@ impl App {
             (self.cur, self.under) = (Some(shown(a)), b.map(shown));
         }
         if let Some(i) = self.eyes.small() {
+            let white = i.px.chunks_exact(16).filter(|p| p[0].max(p[1]).max(p[2]) > 249).count();
+            self.clipped = white as f32 / (i.px.len() / 16).max(1) as f32;
+            self.mean = i.px.chunks_exact(16).map(|p| p[0] as f32 * 0.21 + p[1] as f32 * 0.72 + p[2] as f32 * 0.07).sum::<f32>() / 255.0 / (i.px.len() / 16).max(1) as f32;
             if self.veil.x < 0.02 || self.veil_tex.is_none() {
                 self.veil_tex = Some(self.gpu.dev.upload_soft(&i.fit_within(40)));
             }
@@ -768,6 +855,14 @@ impl App {
     }
     fn gravity(&mut self) {
         let [x, y, z] = self.rig.gravity();
+        let far = (0..3).map(|i| ([x, y, z][i] - self.pull[i]).abs()).fold(0.0, f32::max);
+        for (o, n) in self.pull.iter_mut().zip([x, y, z]) {
+            *o += (n - *o) * 0.1;
+        }
+        // Even the calmest hand moves more than this.
+        if far > 0.05 || self.drift > 0.004 {
+            self.rest = self.now;
+        }
         let flat = (x * x + y * y).sqrt() < 3.0;
         if flat {
             self.level = None;
@@ -817,16 +912,17 @@ impl App {
         self.mode = m;
         self.prefs.mode = m;
         (self.torch, self.focus, self.lock, self.ev) = (false, None, false, 0.0);
+        (self.shadows, self.warm, self.motion) = (0.0, 0.0, 0);
         self.pano = None;
         self.tool = None;
         self.veil_on();
         self.tick();
     }
-    fn fire(&mut self, n: u32) {
+    fn fire(&mut self, c: Cmd) {
         self.waiting += 1;
         let w = self.want();
         self.rig.want(&w);
-        self.rig.send(Cmd::Shoot(n));
+        self.rig.send(c);
     }
     /// The shutter was pressed and let go.
     pub fn shoot(&mut self) {
@@ -861,6 +957,12 @@ impl App {
             return;
         }
         if self.countdown.take().is_some() {
+            return;
+        }
+        // A long one ends when it is pressed again.
+        if self.busy.is_some() && self.going.is_some_and(|s| s.long() > 3.0) {
+            self.rig.haptic(Haptic::Tap);
+            self.rig.send(Cmd::Stop);
             return;
         }
         if self.prefs.timer > 0 {
@@ -900,10 +1002,14 @@ impl App {
             self.quiet += 1;
         }
         let n = self.night();
-        if n > 0 {
+        let series = self.series();
+        if let Some(s) = series.filter(|s| s.kind != Kind::Day) {
+            self.busy = Some((self.now, s.long() + 0.3));
+        } else if n > 0 {
             self.busy = Some((self.now, n as f32 * self.rig.light().seconds.max(0.066) + 0.5));
         }
-        self.fire(n.max(1));
+        self.going = series;
+        self.fire(series.map_or(Cmd::Shoot(n.max(1)), |s| Cmd::Series(s, n.max(1))));
         self.picture_in();
     }
     /// Things that happen by waiting: long presses, the timer, wheels that close.
@@ -1094,7 +1200,7 @@ impl App {
                     *locked = true;
                 } else if !*film && !*burst && dx < -34.0 && matches!(self.mode, Mode::Photo | Mode::Portrait) {
                     *burst = true;
-                    self.fire(1);
+                    self.fire(Cmd::Shoot(1));
                 }
             }
             Hand::Modes { base, moved } => {
@@ -1225,6 +1331,8 @@ impl App {
         match s {
             Slider::Exposure => self.ev,
             Slider::Depth => self.prefs.depth,
+            Slider::Shadows => self.shadows,
+            Slider::Warmth => self.warm,
             Slider::Looks => self.looks_x,
             Slider::Sheet => self.sheet_y,
             Slider::Tone => 0.0,
@@ -1237,6 +1345,11 @@ impl App {
                 self.set_ev(if v.abs() < 0.06 { 0.0 } else { v });
             }
             Slider::Depth => self.prefs.depth = (from - (x - x0) / 260.0).clamp(0.05, 1.0),
+            Slider::Shadows | Slider::Warmth => {
+                let v = (from - (x - x0) / 140.0).clamp(-1.0, 1.0);
+                let v = if v.abs() < 0.04 { 0.0 } else { v };
+                if s == Slider::Shadows { self.shadows = v } else { self.warm = v }
+            }
             Slider::Looks => self.looks_x = (from + x0 - x).clamp(0.0, self.looks_span),
             Slider::Sheet => {
                 let y = from + y0 - y;
@@ -1331,7 +1444,7 @@ impl App {
             }
             // A photo while filming.
             Act::Still => {
-                self.fire(1);
+                self.fire(Cmd::Shoot(1));
                 self.rig.haptic(Haptic::Tap);
             }
             Act::Pause => {
@@ -1351,7 +1464,6 @@ impl App {
             Tool::Grid => p.grid = !p.grid,
             Tool::Level => p.level = !p.level,
             Tool::Steady => p.steady = !p.steady,
-            Tool::Night => p.night = !p.night,
             Tool::Classic => p.classic = !p.classic,
             // Depth is what the portrait mode is for.
             Tool::Depth if self.mode != Mode::Portrait => {
@@ -1383,6 +1495,22 @@ impl App {
             Tool::Flash => self.prefs.flash = [Flash::Auto, Flash::On, Flash::Off][i.min(2)],
             Tool::Timer => self.prefs.timer = [0, 3, 5, 10][i.min(3)],
             Tool::Aspect => self.prefs.aspect = i as u8,
+            Tool::Night => {
+                self.prefs.night = i == 1;
+                self.motion = if i == 2 { 3 } else { 0 };
+                if i == 2 {
+                    self.say(tr("Put the phone on something that stands still", "Letakkan HP di tripod atau sandaran"));
+                }
+            }
+            Tool::Hdr => self.prefs.hdr = i.min(2) as u8,
+            Tool::Motion => {
+                self.motion = i.min(2) as u8;
+                match i {
+                    1 => self.say(tr("Hold still: what moves leaves traces", "Tahan diam: yang bergerak meninggalkan jejak")),
+                    2 => self.say(tr("Follow what moves", "Ikuti objek yang bergerak")),
+                    _ => {}
+                }
+            }
             Tool::Format => {
                 // The sizes, and after them raw.
                 let n = self.lens_now().map_or(0, |l| l.photos.len());

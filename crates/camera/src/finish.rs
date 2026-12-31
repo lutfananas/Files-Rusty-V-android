@@ -15,6 +15,9 @@ pub struct Look {
     pub night: bool,
     /// Enlarged so many times already; 0 counts as 1.
     pub zoom: f32,
+    /// How bright the preview was on the whole, 0..1 as on the screen, so that the photo is no
+    /// surprise; 0 when nobody looked.
+    pub mean: f32,
 }
 
 type M3 = [[f32; 3]; 3];
@@ -228,7 +231,7 @@ fn needs(y: &Plane, look: &Look) -> (f32, f32) {
 }
 /// Shots with different light are thought up from the one there is, and of each the well-lit
 /// parts are taken: "Exposure Fusion" (Mertens et al., 2007).
-fn fuse(y: &Plane, short: f32, long: f32, night: bool) -> Light {
+fn fuse(y: &Plane, short: f32, long: f32, look: &Look) -> Light {
     let stops = (long / short).max(1.0).log2();
     let n = (stops.ceil() as usize + 1).clamp(1, 5);
     let levels = ((y.w.min(y.h) as f32).log2() as usize).saturating_sub(2).clamp(1, 7);
@@ -272,8 +275,16 @@ fn fuse(y: &Plane, short: f32, long: f32, night: bool) -> Light {
     let black = (v[v.len() / 100] - 0.02).clamp(0.0, 0.09);
     let mean = v.iter().map(|v| tone(*v, black, 1.0)).sum::<f32>() / v.len() as f32;
     // Few scenes should look darker than this as a whole, unless they are.
-    let mid = if night { 0.30 } else { 0.46 };
-    Light { a, b, black, bend: (f32::ln(mid) / mean.clamp(0.02, 0.98).ln()).clamp(0.62, 1.15) }
+    let mid = if look.night { 0.30 } else { 0.46 };
+    let (mid, least, most) = if look.mean > 0.0 {
+        // `bright` was seen on the screen already.
+        let m = mid * 0.25 + look.mean * 0.75;
+        (if look.night { m.clamp(0.28, 0.60) } else { m.clamp(0.22, 0.74) }, 0.42, 1.6)
+    } else {
+        ((mid * (look.bright * 0.45).exp2()).clamp(0.05, 0.9), 0.62 * (-look.bright.max(0.0) * 0.5).exp2(), 1.15 * (-look.bright.min(0.0) * 0.8).exp2())
+    };
+    let mid = mid * (look.shadows * 0.15).exp2();
+    Light { a, b, black, bend: (f32::ln(mid) / mean.clamp(0.02, 0.98).ln()).clamp(least, most) }
 }
 
 /// Rows worked on at a time, and how many more are looked at on each side.
@@ -328,10 +339,11 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
         })
     };
     let (short, long) = needs(&small, look);
-    let light = fuse(&small, short, long, look.night);
+    let light = fuse(&small, short, long, look);
 
     // What was enlarged has its detail in wider waves.
     let ring = (look.zoom.round() as isize).clamp(1, 5);
+    let edge = 1.0 - 0.1 * (ring - 1) as f32;
     let mut px = vec![255u8; w * h * 4];
     px.par_chunks_mut(w * 4 * STRIP).enumerate().for_each(|(k, px)| {
         let rows = px.len() / (w * 4);
@@ -370,7 +382,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> Im
                 let near = (s(-n, 0) + s(n, 0) + s(0, -n) + s(0, n)) * 0.15 + (s(-n, -n) + s(n, -n) + s(-n, n) + s(n, n)) * 0.1;
                 let far = (s(-f, 0) + s(f, 0) + s(0, -f) + s(0, f)) * 0.15 + (s(-f, -f) + s(f, -f) + s(-f, f) + s(f, f)) * 0.1;
                 let core = |d: f32| d * (d.abs() / (d.abs() + 0.006));
-                let sharp = (core(here - near) * 1.5 + core(near - far) * 0.7).clamp(-0.15, 0.15);
+                let sharp = (core(here - near) * 1.5 + core(near - far) * 0.7) * edge.clamp(-0.15, 0.15);
                 let want = decode((here + sharp).clamp(0.0, 1.0));
                 let l = luma(c).max(1e-6);
                 // The same light in less or more colour: towards white where it gets too bright.

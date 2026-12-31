@@ -9,6 +9,7 @@ use camera::feed::Feed;
 use camera::flow::{Motion, Watch};
 use camera::lens::{PLAIN, Way};
 use camera::rig::*;
+use camera::series::{Raws, Series};
 use droid::cams::{self, Cam, Manager, Meta};
 use droid::log;
 use lumina::gfx::{Device as Chip, Tex};
@@ -37,6 +38,7 @@ pub struct Seen {
     aperture: f32,
     focal: f32,
     shade: Vec<f32>,
+    noise: [f32; 2],
 }
 pub enum Msg {
     Want(Want),
@@ -233,6 +235,12 @@ fn seen(m: &Meta, all: bool) -> Seen {
         s.aperture = f(T::ACAMERA_LENS_APERTURE);
         s.focal = f(T::ACAMERA_LENS_FOCAL_LENGTH);
         s.shade = m.f32s(T::ACAMERA_STATISTICS_LENS_SHADING_MAP.0);
+        if let Some(cams::Val::F64(v)) = m.get(T::ACAMERA_SENSOR_NOISE_PROFILE.0)
+            && v.len() >= 2
+        {
+            let n = (v.len() / 2) as f64;
+            s.noise = [0, 1].map(|k| (v.iter().skip(k).step_by(2).sum::<f64>() / n) as f32);
+        }
     } else {
         s.iso *= boost;
     }
@@ -339,7 +347,13 @@ unsafe extern "C" fn on_raw(p: *mut c_void, r: *mut sys::AImageReader) {
         sys::AImage_getPlaneRowStride(own.0, 0, &mut row);
         if sys::AImage_getPlaneData(own.0, 0, &mut d, &mut n).0 == 0 && !d.is_null() && n > 0 {
             let all = std::slice::from_raw_parts(d, n as usize);
-            let px: Vec<u16> = all.chunks(row.max(1) as usize).take(h as usize).flat_map(|l| l.chunks_exact(2).take(w as usize).map(|b| u16::from_le_bytes([b[0], b[1]]))).collect();
+            // Copied line by line: at twenty a second there is no time for more.
+            let mut px = Vec::<u16>::with_capacity(w as usize * h as usize);
+            for l in all.chunks(row.max(1) as usize).take(h as usize).filter(|l| l.len() >= w as usize * 2) {
+                let at = px.len();
+                std::ptr::copy_nonoverlapping(l.as_ptr(), px.as_mut_ptr().add(at).cast(), w as usize * 2);
+                px.set_len(at + w as usize);
+            }
             if px.len() == (w * h) as usize {
                 let _ = c.tx.send(Msg::Raw(c.serial, w as usize, h as usize, px));
             }
@@ -483,6 +497,10 @@ impl Request {
         // SAFETY: as above.
         unsafe { sys::ACaptureRequest_setEntry_i32(self.0, t.0, v.len() as u32, v.as_ptr()) }.0
     }
+    fn i64(&self, t: sys::acamera_metadata_tag, v: i64) {
+        // SAFETY: as above.
+        unsafe { sys::ACaptureRequest_setEntry_i64(self.0, t.0, 1, &v) };
+    }
     fn f32(&self, t: sys::acamera_metadata_tag, v: f32) {
         // SAFETY: as above.
         unsafe { sys::ACaptureRequest_setEntry_float(self.0, t.0, 1, &v) };
@@ -491,10 +509,15 @@ impl Request {
 
 /// A press of the shutter that is still coming in.
 struct Pending {
+    /// Requests, and the pictures that come of each.
     n: usize,
+    each: usize,
     shot: Shot,
-    raw: bool,
-    px: Option<(usize, usize, Vec<u16>)>,
+    /// Raw pictures that belong to it, and those that came.
+    raws: usize,
+    px: Vec<(usize, usize, Vec<u16>)>,
+    series: Option<Series>,
+    zoom: f32,
     seen: Option<Box<Seen>>,
     live: bool,
     /// Moment of the first exposure on the steady clock, microseconds.
@@ -504,6 +527,11 @@ struct Pending {
     mirror: bool,
     lost: usize,
     began: usize,
+}
+impl Pending {
+    fn whole(&self) -> bool {
+        self.shot.jpegs.len() + self.px.len() + self.lost >= self.n * self.each
+    }
 }
 /// Lighting up and measuring before a picture with flash.
 struct Before {
@@ -620,6 +648,8 @@ pub fn cameras(m: &Manager) -> Vec<Known> {
             photos: photos(&c),
             steady: c.vstab.iter().any(|v| *v > 0),
             quick_from,
+            // It has to take orders and to show what it saw.
+            sensor: c.largest(cams::RAW16).filter(|_| c.caps.contains(&1) && c.caps.contains(&3) && c.iso.1 > c.iso.0 && c.shutter.1 > c.shutter.0).map(|s| Sensor { size: (s.0 as u32, s.1 as u32), iso: (c.iso.0 as f32, c.iso.1 as f32), seconds: (c.shutter.0 as f32 * 1e-9, c.shutter.1 as f32 * 1e-9) }),
         };
         log::info!("lens {id}: {} {:.0} mm base {:.2} zoom {:?} level {} caps {:?} films {:?} fast {:?} regular, {:?} fast sessions, photos {:?} raw {}", if front { "front" } else { "back" }, mm, base, range, c.level, c.caps, lens.films, lens.fast, c.fast, lens.photos, lens.raw);
         out.push(Known { lens, cam: c, doors: vec![] });
@@ -718,7 +748,12 @@ impl Engine {
             Msg::Want(w) => self.want = Some(w),
             Msg::Cmd(c) => {
                 let r = match c {
-                    Cmd::Shoot(n) => self.shoot(n),
+                    Cmd::Shoot(n) => self.shoot(n, None),
+                    Cmd::Series(s, n) => self.shoot(n, Some(s)),
+                    Cmd::Stop => {
+                        self.stop();
+                        Ok(())
+                    }
                     Cmd::Record(true) => self.record(),
                     Cmd::Record(false) => {
                         self.finish();
@@ -746,7 +781,7 @@ impl Engine {
                 }
             }
             Msg::Took(s, m) if s == now => {
-                if let Some(p) = self.pending.iter_mut().find(|p| p.raw && p.seen.is_none()) {
+                if let Some(p) = self.pending.iter_mut().find(|p| p.raws > 0 && p.seen.is_none()) {
                     p.seen = Some(m);
                 }
             }
@@ -755,18 +790,18 @@ impl Engine {
                 self.seen = m;
             }
             Msg::Jpeg(s, d) if s == now => {
-                if let Some(p) = self.pending.iter_mut().find(|p| p.shot.jpegs.len() + p.lost < p.n) {
+                if let Some(p) = self.pending.iter_mut().find(|p| !p.whole()) {
                     p.shot.jpegs.push(d);
                 }
             }
             Msg::Raw(s, w, h, px) if s == now => {
-                if let Some(p) = self.pending.iter_mut().find(|p| p.raw && p.px.is_none()) {
-                    p.px = Some((w, h, px));
+                if let Some(p) = self.pending.iter_mut().find(|p| p.px.len() < p.raws) {
+                    p.px.push((w, h, px));
                 }
             }
             Msg::Lost(s) if s == now => {
-                if let Some(p) = self.pending.iter_mut().find(|p| p.shot.jpegs.len() + p.lost < p.n) {
-                    p.lost += 1;
+                if let Some(p) = self.pending.iter_mut().find(|p| !p.whole()) {
+                    p.lost += p.each;
                 }
             }
             Msg::Gone(s, e) if s == now || self.ses.is_none() => {
@@ -1090,7 +1125,7 @@ impl Engine {
         let Some(d) = &self.dev else { bail!("closed") };
         let view = Reader::new(cams::YUV, p.view, 5, c, on_preview)?;
         let jpeg = p.jpeg.map(|s| Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live { 2 } else { 10 }, c, on_jpeg)).transpose()?;
-        let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 2, c, on_raw)).transpose()?;
+        let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 8, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
         let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
         let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().map(|t| t.window.ptr().as_ptr())].into_iter().flatten().collect();
@@ -1290,7 +1325,7 @@ impl Engine {
     }
 
     // ------------------------------------------------------------------ pictures
-    fn shoot(&mut self, n: u32) -> Result<()> {
+    fn shoot(&mut self, n: u32, series: Option<Series>) -> Result<()> {
         let Some(w) = self.want.clone() else { return Ok(()) };
         ensure!(self.ses.as_ref().is_some_and(|s| s.jpeg.is_some()), "{}", tr("No photo while filming at this size", "Tidak bisa memotret saat merekam ukuran ini"));
         let c = &self.cams[w.lens].cam;
@@ -1299,7 +1334,73 @@ impl Engine {
             self.before = Some(Before { n, since: clock::us(), started: false });
             return Ok(());
         }
-        self.fire(&w, n)
+        match series {
+            Some(s) if self.ses.as_ref().is_some_and(|s| s.raw.is_some()) => self.series(&w, s).or_else(|e| {
+                log::warn!("series: {e:#}");
+                self.fire(&w, n)
+            }),
+            _ => self.fire(&w, n),
+        }
+    }
+    /// One exposure after another with the same settings, untouched by the camera's own picture
+    /// making; and at the end a picture of its own, for its data and in case the rest fails.
+    fn series(&mut self, w: &Want, x: Series) -> Result<()> {
+        let (Some(d), Some(s)) = (&self.dev, &self.ses) else { bail!("closed") };
+        let (Some(raw), Some(jpeg)) = (&s.raw, &s.jpeg) else { bail!("no raw") };
+        let c = self.cam(w.lens);
+        let shortest = c.shortest.iter().filter(|t| t.0 == cams::RAW16).map(|t| t.3).max().unwrap_or(50_000_000);
+        let time = ((x.seconds as f64 * 1e9) as i64).clamp(c.shutter.0, c.shutter.1);
+        let mut all = vec![];
+        for _ in 0..x.frames.max(1) {
+            // The screen keeps its last picture: these would only make it flicker.
+            let r = Request::new(d, 1, &[raw.1])?;
+            self.dress(&r, w, s, true);
+            r.u8(T::ACAMERA_CONTROL_AE_MODE, 0);
+            r.u8(T::ACAMERA_FLASH_MODE, 0);
+            r.i32s(T::ACAMERA_SENSOR_SENSITIVITY, &[(x.iso as i32).clamp(c.iso.0, c.iso.1)]);
+            r.i64(T::ACAMERA_SENSOR_EXPOSURE_TIME, time);
+            r.i64(T::ACAMERA_SENSOR_FRAME_DURATION, time.max(shortest));
+            all.push(r);
+        }
+        let last = Request::new(d, 2, &[s.view.1, jpeg.1])?;
+        self.dress(&last, w, s, true);
+        all.push(last);
+        let mut cb = Self::callbacks(s.ctx, true);
+        let mut ps: Vec<_> = all.iter().map(|r| r.0).collect();
+        // SAFETY: requests and callbacks are copied.
+        let e = unsafe { sys::ACameraCaptureSession_capture(s.ptr, &mut cb, ps.len() as c_int, ps.as_mut_ptr(), null_mut()) };
+        ensure!(e.0 == 0, "refused ({})", e.0);
+        log::info!("series {x:?} at zoom {:.2}", w.zoom);
+        let shot = Shot { taken: clock::wall(), ..Default::default() };
+        let zoom = w.zoom / self.cams[w.lens].lens.base;
+        self.pending.push_back(Pending { n: all.len(), each: 1, shot, raws: all.len() - 1, px: vec![], series: Some(x), zoom, seen: None, live: s.plan.live && w.live, at: None, since: clock::us(), turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
+        Ok(())
+    }
+    /// Ends a series early.
+    fn stop(&mut self) {
+        let Some(s) = &self.ses else { return };
+        let now = clock::us();
+        let mut any = false;
+        for p in &mut self.pending {
+            if let Some(x) = p.series
+                && !p.whole()
+            {
+                // Those that will not come any more may not say so.
+                p.since = now - Self::patience(x) + 1_500_000;
+                any = true;
+            }
+        }
+        if any {
+            // SAFETY: the session is open.
+            let e = unsafe { sys::ACameraCaptureSession_abortCaptures(s.ptr) };
+            log::info!("series ended early ({})", e.0);
+            // That took the preview along.
+            self.running.clear();
+        }
+    }
+    /// How long to wait for a series.
+    fn patience(x: Series) -> i64 {
+        9 * SEC + (x.long() * 1.3e6) as i64
     }
     /// Lights up first, waits until the brightness is known, then takes the picture.
     fn flash(&mut self, w: &Want, now: i64) -> Result<()> {
@@ -1323,7 +1424,8 @@ impl Engine {
         let (Some(d), Some(s)) = (&self.dev, &self.ses) else { bail!("closed") };
         let film = s.tape.is_some() && !s.plan.live;
         let mut all = vec![];
-        let raw = s.raw.is_some() && n == 1;
+        // Only for those who asked for the file.
+        let raw = s.raw.is_some() && n == 1 && w.keep;
         for _ in 0..n {
             let mut to: Vec<_> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().filter(|_| raw).map(|r| r.1)].into_iter().flatten().collect();
             // The film goes on while a picture is taken.
@@ -1342,27 +1444,34 @@ impl Engine {
         let e = unsafe { sys::ACameraCaptureSession_capture(s.ptr, &mut cb, ps.len() as c_int, ps.as_mut_ptr(), null_mut()) };
         ensure!(e.0 == 0, "{} ({})", tr("The camera refused the picture", "Kamera menolak pengambilan"), e.0);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
-        self.pending.push_back(Pending { n: n as usize, shot, raw, px: None, seen: None, live: s.plan.live && w.live, at: None, since: clock::us(), turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
+        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, since: clock::us(), turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0 });
         Ok(())
     }
     /// Passes on what is complete.
     fn collect(&mut self, now: i64) {
         const AFTER: i64 = 1_400_000;
         while let Some(p) = self.pending.front() {
-            let all = p.shot.jpegs.len() + p.lost >= p.n && (!p.raw || (p.px.is_some() && p.seen.is_some()));
+            let all = p.whole() && (p.px.is_empty() || p.seen.is_some());
             // The encoder needs a moment for the last pictures.
             let filmed = !p.live || p.at.is_some_and(|a| now > a + AFTER + 200_000);
-            let late = now - p.since > 9 * SEC;
+            let late = now - p.since > p.series.map_or(9 * SEC, Self::patience);
             if !late && !(all && filmed) {
                 return;
             }
             let Some(mut p) = self.pending.pop_front() else { return };
-            if p.shot.jpegs.is_empty() {
+            if p.shot.jpegs.is_empty() && (p.series.is_none() || p.px.is_empty() || p.seen.is_none()) {
                 self.trouble(tr("The camera gave no picture", "Kamera tidak memberi gambar"));
                 continue;
             }
-            if let (Some((w, h, px)), Some(m)) = (p.px.take(), p.seen.take()) {
-                p.shot.raw = Some(self.raw(w, h, px, &m, p.turn, p.shot.taken));
+            if let (Some((w, h, _)), Some(m)) = (p.px.first(), p.seen.take()) {
+                let mut about = self.raw(*w, *h, &m, p.turn, p.shot.taken);
+                if let Some(x) = p.series {
+                    log::info!("series: {} raw of {}, {} lost, noise {:?}, neutral {:?}, shading {:?}", p.px.len(), p.raws, p.lost, m.noise, m.neutral, about.shade.as_ref().map(|s| (s.0, s.1, s.2.len())));
+                    p.shot.raws = Some(Raws { about, shots: p.px.drain(..).map(|p| p.2).collect(), noise: m.noise, zoom: p.zoom, kind: x.kind, mirror: p.mirror });
+                } else {
+                    about.px = p.px.swap_remove(0).2;
+                    p.shot.raw = Some(dng::write(&about));
+                }
             }
             if let (true, Some(at), Some(t)) = (p.live, p.at, self.ses.as_ref().and_then(|s| s.tape.as_ref())) {
                 match t.cut(at, 1_500_000, AFTER, p.turn, &self.phone.file("live.mp4")) {
@@ -1380,7 +1489,8 @@ impl Engine {
             self.event(Event::Shot(p.shot));
         }
     }
-    fn raw(&self, w: usize, h: usize, px: Vec<u16>, m: &Seen, turn: i32, taken: i64) -> Vec<u8> {
+    /// All about a raw picture but its values.
+    fn raw(&self, w: usize, h: usize, m: &Seen, turn: i32, taken: i64) -> Raw {
         let k = &self.cams[self.setup.as_ref().map_or(0, |s| s.lens)];
         let empty = || Raw { w, h, ..Default::default() };
         let mut r = empty();
@@ -1407,12 +1517,11 @@ impl Engine {
         } else {
             r.neutral = [0.5, 1.0, 0.6];
         }
-        r.px = px;
         r.turn = match turn { 90 => 6, 180 => 3, 270 => 8, _ => 1 };
         (r.iso, r.seconds, r.aperture, r.focal) = (m.iso as u16, m.seconds, m.aperture, m.focal);
         (r.make, r.model) = self.phone.model.clone();
         r.taken = clock::text(taken + self.phone.offset * 1000);
-        dng::write(&r)
+        r
     }
 
     // ------------------------------------------------------------------ films

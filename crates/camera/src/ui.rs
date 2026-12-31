@@ -2,6 +2,7 @@
 use crate::app::*;
 use crate::lens::{self, OCTAVE};
 use crate::rig::*;
+use crate::series::Kind;
 use lumina::edit::look::Group;
 use lumina::gfx::*;
 use lumina::ui::{ease, lerp};
@@ -43,6 +44,10 @@ pub(crate) fn tool_icon(t: Tool) -> &'static str {
         Tool::Steady => "hand_draw",
         Tool::Depth => "f_cursive",
         Tool::Settings => "gear",
+        Tool::Hdr => "photo",
+        Tool::Shadows => "circle_lefthalf_fill",
+        Tool::Warmth => "thermometer",
+        Tool::Motion => "wind",
     }
 }
 fn tool_name(t: Tool) -> &'static str {
@@ -62,6 +67,10 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Depth => tr("DEPTH", "KEDALAMAN"),
         Tool::Settings => tr("SETTINGS", "PENGATURAN"),
         Tool::Classic => tr("CLASSIC", "KLASIK"),
+        Tool::Hdr => "HDR+",
+        Tool::Shadows => tr("SHADOWS", "BAYANGAN"),
+        Tool::Warmth => tr("WARMTH", "KEHANGATAN"),
+        Tool::Motion => tr("MOTION", "GERAK"),
     }
 }
 /// Capitals with a little more air between them.
@@ -87,12 +96,15 @@ fn turned(s: &Shown) -> [[f32; 3]; 3] {
 
 impl App {
     fn tools(&self) -> Vec<Tool> {
-        match self.mode {
-            Mode::Photo => vec![Tool::Flash, Tool::Depth, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Aspect, Tool::Night, Tool::Grid, Tool::Level, Tool::Format, Tool::Classic],
-            Mode::Portrait => vec![Tool::Flash, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Styles, Tool::Grid, Tool::Level],
+        // Only for cameras that show what their sensor saw.
+        let own = |t: &Tool| !matches!(t, Tool::Hdr | Tool::Motion) || self.lens_now().is_some_and(|l| l.sensor.is_some());
+        let v = match self.mode {
+            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Motion, Tool::Depth, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
+            Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Grid, Tool::Level],
             Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
             _ => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Grid],
-        }
+        };
+        v.into_iter().filter(own).collect()
     }
     /// "12" for 12 megapixels.
     fn pixels(&self, i: usize) -> String {
@@ -116,6 +128,10 @@ impl App {
             Tool::Steady => p.steady,
             Tool::Depth => self.mode == Mode::Portrait,
             Tool::Classic => p.classic,
+            Tool::Hdr => p.hdr > 1,
+            Tool::Shadows => self.shadows != 0.0,
+            Tool::Warmth => self.warm != 0.0,
+            Tool::Motion => matches!(self.motion, 1 | 2),
             _ => false,
         }
     }
@@ -221,6 +237,25 @@ impl App {
             Tool::Size => {
                 let f = self.film();
                 self.two(f.name(), &f.fps.to_string(), x, y, c);
+            }
+            Tool::Hdr => {
+                self.word("HDR+", x, y, size * 0.42, 700, c);
+                if self.prefs.hdr == 0 {
+                    self.slash(x, y, size, c);
+                }
+            }
+            Tool::Shadows if self.shadows != 0.0 => self.word(&format!("{:+.0}", self.shadows * 100.0), x, y, size * 0.56, 600, c),
+            Tool::Warmth if self.warm != 0.0 => self.word(&format!("{:+.0}", self.warm * 100.0), x, y, size * 0.56, 600, c),
+            Tool::Night if self.motion == 3 => self.sign("sparkles", x, y, size * 1.05, c),
+            Tool::Motion => {
+                // Lines of what went by, and the thing itself.
+                for (dy, a, b) in [(-0.26, -0.42, 0.10), (0.0, -0.50, 0.0), (0.26, -0.34, 0.10)] {
+                    self.cv.line((x + size * a, y + size * dy), (x + size * b, y + size * dy), thin * 1.1, c);
+                }
+                self.cv.ring(x + size * 0.22, y, size * 0.24, thin * 1.1, 1.0, c);
+                if !self.lit(t) {
+                    self.slash(x, y, size, c);
+                }
             }
             Tool::Night => {
                 self.sign("moon_dots", x, y, size * 1.1, c);
@@ -662,7 +697,12 @@ impl App {
         let known = self.tools();
         let mut row: Vec<Tool> = if films { &self.prefs.film_pins } else { &self.prefs.pins }.iter().copied().filter(|t| known.contains(t)).collect();
         // At night it says for how long to hold still.
-        let night = self.night();
+        let night = if self.motion == 0 { self.night() } else { 0 };
+        if self.motion > 0 {
+            let t = if self.motion == 3 { Tool::Night } else { Tool::Motion };
+            row.retain(|r| *r != t);
+            row.push(t);
+        }
         if night > 0 && !row.contains(&Tool::Night) {
             row.push(Tool::Night);
         }
@@ -677,7 +717,7 @@ impl App {
             let (tw, act) = (wide(t), Act::Tool(t));
             let cx = x + tw / 2.0;
             if t == Tool::Night && night > 0 {
-                let s = (night as f32 * self.rig.light().seconds).max(1.0).round();
+                let s = self.series().map_or(night as f32 * self.rig.light().seconds, |s| s.long()).max(1.0).round();
                 self.cv.rrect(rect(x, y - 13.0, tw, 26.0), 13.0, YELLOW);
                 self.cv.icon("moon_dots", x + 15.0, y, 16.0, K);
                 self.cv.label(&format!("{s:.0}s"), x + 34.0, y, 13.0, 650, K, Align::Center);
@@ -859,7 +899,7 @@ impl App {
             None => {}
         }
         // Four rows fill what a tall screen has below the row of icons.
-        let step_y = ((low.1 - 140.0 - 177.0) / 3.0).min(132.0);
+        let step_y = ((low.1 - 140.0 - 177.0) / (rows - 1.0).max(3.0)).min(132.0);
         let full = 177.0 + (rows - 1.0) * step_y;
         let k = self.tool_in.x.clamp(0.0, 1.0);
         let tall = lerp(full, self.page, k) * (0.55 + 0.45 * t);
@@ -984,6 +1024,23 @@ impl App {
                 let v = self.prefs.depth;
                 self.ruler(Slider::Depth, r, v * 26.0, 10.0, (1, 26), &format!("ƒ{:.1}", stop(v)));
             }
+            Tool::Shadows => {
+                let v = self.shadows;
+                self.ruler(Slider::Shadows, r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
+            }
+            Tool::Warmth => {
+                let v = self.warm;
+                self.ruler(Slider::Warmth, r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
+            }
+            Tool::Hdr => self.choices(t, r, &s(&[tr("Off", "Mati"), tr("On", "Nyala"), tr("Enhanced", "Ditingkatkan")]), self.prefs.hdr as usize, 3),
+            Tool::Night => {
+                let mut all = vec![tr("Off", "Mati"), tr("Auto", "Otomatis")];
+                if self.lens_now().is_some_and(|l| l.sensor.is_some()) {
+                    all.push(tr("Stars", "Bintang"));
+                }
+                self.choices(t, r, &s(&all), if self.motion == 3 { 2 } else { self.prefs.night as usize }, 3);
+            }
+            Tool::Motion => self.choices(t, r, &s(&[tr("Off", "Mati"), tr("Long Exposure", "Pajanan Lama"), tr("Action Pan", "Kejar Gerak")]), if self.motion < 3 { self.motion as usize } else { 0 }, 3),
             Tool::Styles => self.styles(r),
             _ => {}
         }
@@ -1054,8 +1111,19 @@ impl App {
             self.cv.label(&format!("{n}"), v.cx(), v.cy(), 170.0, 300, W, Align::Center);
             self.cv.restore();
         }
-        if self.busy.is_some() {
-            self.cv.label(tr("Hold still", "Tahan diam"), v.cx(), v.y + 80.0, 17.0, 600, W, Align::Center);
+        if let Some((from, long)) = self.busy {
+            let what = match self.going.map(|s| s.kind) {
+                Some(Kind::Pan) => tr("Follow it", "Ikuti objeknya"),
+                Some(Kind::Stars) => tr("Do not touch the phone", "Jangan sentuh HP"),
+                _ => tr("Hold still", "Tahan diam"),
+            };
+            self.cv.label(what, v.cx(), v.y + 80.0, 17.0, 600, W, Align::Center);
+            let left = (long - (self.now - from) as f32).ceil().max(0.0) as u32;
+            if long > 3.0 && left > 0 {
+                let t = if left >= 60 { format!("{}:{:02}", left / 60, left % 60) } else { left.to_string() };
+                self.cv.label(&t, v.cx(), v.y + 118.0, 38.0, 300, W, Align::Center);
+                self.cv.label(tr("Press the shutter to end it now", "Tekan rana untuk mengakhiri"), v.cx(), v.y + 150.0, 13.0, 500, W.a(0.75), Align::Center);
+            }
         }
         if self.lenses.is_empty() {
             self.cv.icon("camera", v.cx(), v.cy() - 30.0, 46.0, W.a(0.6));

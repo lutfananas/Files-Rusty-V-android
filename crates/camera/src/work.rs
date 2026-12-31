@@ -1,14 +1,16 @@
 //! Finishing and saving pictures while the camera goes on.
+use crate::finish::Look;
 use crate::rig::{Shot, Store};
+use crate::series;
 use crate::still::{self, Cut, Pano};
 use anyhow::{Context, Result};
-use lumina::edit::Recipe;
+use lumina::edit::{Adj, Recipe};
 use lumina::gfx::{Device, Image};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 pub enum Job {
-    Shot { shot: Shot, recipe: Recipe, cut: Cut, night: bool },
+    Shot { shot: Shot, recipe: Recipe, cut: Cut, night: bool, look: Look, keep: bool },
     Pano(Arc<Mutex<Pano>>, Recipe),
 }
 pub enum Done {
@@ -77,10 +79,24 @@ pub fn last(store: &dyn Store) -> Option<(Image, String)> {
 }
 fn make(dev: &Device, store: &dyn Store, j: Job) -> Result<(Image, String)> {
     match j {
-        Job::Shot { shot, recipe, cut, night } => {
-            let first = shot.jpegs.first().context("no picture arrived")?;
+        Job::Shot { mut shot, recipe, cut, night, look, keep } => {
             let name = name(shot.taken + store.offset() * 1000);
             let small = |i: &Image| i.fit_within(256);
+            if let Some((img, zoom, raw)) = shot.raws.take().and_then(|r| series::finish(r, &look, keep)) {
+                if let Some(r) = raw {
+                    store.save(&r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
+                }
+                // Light and warmth went into the raw picture already.
+                let mut recipe = recipe;
+                (recipe.adj[Adj::Shadows as usize], recipe.adj[Adj::Warmth as usize]) = (0.0, 0.0);
+                let img = still::develop(dev, still::cut(img, Cut { zoom: cut.zoom * zoom, ..cut }), &recipe)?;
+                let exif = shot.jpegs.first().and_then(|j| lumina::meta::exif_for_copy(j));
+                let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
+                let data = lumina::hdr::file(&img, exif.as_deref(), None, film)?;
+                let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
+                return Ok((small(&img), uri));
+            }
+            let first = shot.jpegs.first().context("no picture arrived")?;
             if let Some(r) = &shot.raw {
                 store.save(r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
             }

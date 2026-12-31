@@ -35,6 +35,8 @@ struct World {
     dark: u32,
     n: u32,
     events: Vec<Event>,
+    /// A series on its way, and when its last shot is over.
+    late: Option<(i64, Shot)>,
     light: Light,
     gravity: [f32; 3],
     store: Arc<Files>,
@@ -86,7 +88,59 @@ impl Rig for Fake {
                 let i = see(&s, s.want.as_ref().unwrap().zoom, 0.75, 1024);
                 let j = lumina::meta::jpeg(&i, 92, None).unwrap();
                 let film = s.want.as_ref().unwrap().live.then(|| (b"\0\0\0\x18ftypisom0000".to_vec(), 1));
-                s.events.push(Event::Shot(Shot { jpegs: vec![j; n as usize], raw: None, film, taken: 1_798_650_902_123 }));
+                s.events.push(Event::Shot(Shot { jpegs: vec![j; n as usize], film, taken: 1_798_650_902_123, ..Default::default() }));
+            }
+            // As a sensor would have seen it: in its own colours, noisy, held by a hand.
+            Cmd::Series(x, _) => {
+                println!("  series {x:?} long {:.1}", x.long());
+                let t = s.time;
+                s.heard.push(('p', t));
+                s.events.push(Event::Exposed);
+                let w = s.want.clone().unwrap();
+                let l = &s.lenses[w.lens];
+                let (base, turn) = (l.base, if l.front { 6 } else { 8 });
+                let i = lumina::hdr::turned(see(&s, base, 0.75, 1536), turn);
+                let (iw, ih) = (i.w as usize, i.h as usize);
+                let neutral = [0.5f32, 1.0, 0.6];
+                let light = 0.8 * x.iso * x.seconds / (s.light.iso * s.light.seconds);
+                let line: Vec<f32> = (0..256).map(|v| (v as f32 / 255.0).powf(2.2) * light).collect();
+                let noise = [x.iso * 3e-6, x.iso * x.iso * 1.5e-11 + 4e-7];
+                let shots = (0..x.frames as usize).map(|n| {
+                    use rayon::prelude::*;
+                    // The hand, and something in the right third that runs by.
+                    let hand = ([0i32, 1, 3, 2, -1, -2, 0, 2, 4, 3, 1, 0, -2, -1, 1, 2][n % 16], [0i32, -1, 0, 2, 3, 1, -1, -2, 0, 1, 2, 3, 1, 0, -1, 0][n % 16]);
+                    (0..iw * ih).into_par_iter().map(|p| {
+                        let (x, y) = ((p % iw) as i32, (p / iw) as i32);
+                        let c = [0, 1, 1, 2][(y as usize & 1) * 2 + (x as usize & 1)];
+                        let (u, v) = ((x + hand.0).clamp(0, iw as i32 - 1) as usize, (y + hand.1).clamp(0, ih as i32 - 1) as usize);
+                        let lit = line[i.px[(v * iw + u) * 4 + c] as usize] * neutral[c];
+                        // Twelve evenly spread numbers make a good bell.
+                        let mut h = (p as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (n as u64 + 7).wrapping_mul(0xD1B5_4A32_D192_ED03);
+                        let mut g = -6.0f32;
+                        for _ in 0..12 {
+                            h ^= h << 13;
+                            h ^= h >> 7;
+                            h ^= h << 17;
+                            g += (h >> 40) as f32 / 16_777_216.0;
+                        }
+                        (64.0 + 959.0 * (lit + g * (noise[0] * lit + noise[1]).sqrt())).round().clamp(0.0, 1023.0) as u16
+                    }).collect()
+                }).collect();
+                let xyz = [[3.2406f32, -1.5372, -0.4986], [-0.9689, 1.8758, 0.0415], [0.0557, -0.2040, 1.0570]];
+                let color = xyz.iter().zip(neutral).flat_map(|(r, n)| r.map(|v| v * n)).collect();
+                let about = camera::dng::Raw { w: iw, h: ih, black: [64.0; 4], white: 1023, color: [color, vec![]], light: [21, 21], neutral, turn: if turn == 6 { 8 } else { 6 }, iso: x.iso as u16, seconds: x.seconds, aperture: 1.5, focal: 5.5, make: "Lab".into(), model: "Lab".into(), taken: "2026:12:31 10:00:00".into(), ..Default::default() };
+                let raws = camera::series::Raws { about, shots, noise, zoom: w.zoom / base, kind: x.kind, mirror: w.mirror };
+                let j = lumina::meta::jpeg(&see(&s, w.zoom, 0.75, 1024), 92, None).unwrap();
+                let taken = 1_798_650_902_123 + s.time / 1_000_000;
+                s.late = Some((t + (x.long() * 1e9) as i64, Shot { jpegs: vec![j], raws: Some(raws), taken, ..Default::default() }));
+            }
+            Cmd::Stop => {
+                if let Some((_, mut l)) = s.late.take() {
+                    let r = l.raws.as_mut().unwrap();
+                    r.shots.truncate(r.shots.len() / 2);
+                    println!("  stopped, {} shots", r.shots.len());
+                    s.events.push(Event::Shot(l));
+                }
             }
             Cmd::Record(true) => s.events.push(Event::Recording),
             Cmd::Record(false) => s.events.push(Event::Filmed(None)),
@@ -94,7 +148,13 @@ impl Rig for Fake {
         }
     }
     fn events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.0.borrow_mut().events)
+        let mut s = self.0.borrow_mut();
+        if s.late.as_ref().is_some_and(|l| l.0 <= s.time)
+            && let Some((_, l)) = s.late.take()
+        {
+            s.events.push(Event::Shot(l));
+        }
+        std::mem::take(&mut s.events)
     }
     fn frame(&mut self, show: &mut dyn FnMut(&Frame, Option<std::sync::Arc<lumina::gfx::Tex>>)) -> bool {
         let mut s = self.0.borrow_mut();
@@ -215,6 +275,7 @@ fn lens(id: &str, front: bool, base: f32, range: (f32, f32)) -> Lens {
         photos: vec![(4096, 3072), (8192, 6144)],
         steady: true,
         quick_from: base,
+        sensor: Some(Sensor { size: (4096, 3072), iso: (72.0, 6400.0), seconds: (51e-6, 30.0) }),
     }
 }
 fn main() {
@@ -231,6 +292,7 @@ fn main() {
         dark: 0,
         n: 0,
         events: vec![],
+        late: None,
         light: Light { iso: 200.0, seconds: 0.01, focused: true },
         gravity: [0.0, 9.8, 0.0],
         store: store.clone(),
@@ -498,6 +560,90 @@ fn main() {
         p.shot("portrait");
         p.app.set_mode(Mode::Photo);
         p.run(1.0);
+    }
+    // Photos made of raw series, each as a person would take it; and what the screen says meanwhile.
+    if go("plus") {
+        let lit = |p: &Phone, iso, seconds| p.world.borrow_mut().light = Light { iso, seconds, focused: true };
+        let take = |p: &mut Phone, name: &str, secs: f64| {
+            let had: Vec<String> = store.0.lock().unwrap().keys().cloned().collect();
+            p.tap(201.0, 720.0);
+            if name != "stars" {
+                p.shot(&format!("plus-{name}-ui"));
+            }
+            p.run(secs);
+            for _ in 0..200 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                p.run(0.02);
+                let all = store.0.lock().unwrap();
+                let new: Vec<_> = all.iter().filter(|(n, _)| !had.contains(n)).collect();
+                if new.iter().any(|(n, _)| n.ends_with(".jpg")) {
+                    for (n, d) in new {
+                        std::fs::write(format!("{}/plus-{name}.{}", p.out, n.rsplit('.').next().unwrap()), d).unwrap();
+                    }
+                    return;
+                }
+            }
+            panic!("{name}: nothing was saved");
+        };
+        lit(&p, 100.0, 0.002);
+        p.run(0.5);
+        p.app.prefs.raw = true;
+        take(&mut p, "day", 0.3);
+        p.app.prefs.raw = false;
+        lit(&p, 800.0, 0.033);
+        p.run(0.5);
+        take(&mut p, "room", 0.3);
+        // The 5 of the lens buttons: far more than the sensor has of its own.
+        p.tap(260.0, 626.0);
+        p.run(1.5);
+        take(&mut p, "five", 0.3);
+        p.tap(181.0, 626.0);
+        p.run(1.5);
+        p.app.act_for_tests(Act::Tool(Tool::Night));
+        p.run(0.8);
+        p.shot("plus-page-night");
+        p.app.back();
+        p.run(0.4);
+        p.app.back();
+        p.run(0.6);
+        lit(&p, 6400.0, 0.066);
+        p.run(0.5);
+        p.shot("plus-night-before");
+        take(&mut p, "night", 6.0);
+        p.app.act_for_tests(Act::Choice(Tool::Night, 2));
+        p.run(4.0);
+        // Ended early, with the shutter.
+        p.tap(201.0, 720.0);
+        p.run(0.5);
+        p.shot("plus-stars-ui");
+        take(&mut p, "stars", 0.5);
+        p.app.act_for_tests(Act::Choice(Tool::Night, 1));
+        lit(&p, 100.0, 0.01);
+        for (i, n) in [(1, "flow"), (2, "pan")] {
+            p.run(0.8);
+            p.app.act_for_tests(Act::Choice(Tool::Motion, i));
+            p.run(0.5);
+            take(&mut p, n, 1.0);
+        }
+        p.app.act_for_tests(Act::Choice(Tool::Motion, 0));
+        p.app.act_for_tests(Act::Panel);
+        p.run(1.0);
+        p.shot("plus-panel");
+        for (t, n) in [(Tool::Hdr, "hdr"), (Tool::Shadows, "shadows"), (Tool::Warmth, "warmth"), (Tool::Motion, "motion")] {
+            p.app.act_for_tests(Act::Tool(t));
+            p.run(0.8);
+            if matches!(t, Tool::Shadows | Tool::Warmth) {
+                p.drag((201.0, 610.0), (120.0, 610.0), 0.3);
+                p.at(Phase::Up, 120.0, 610.0);
+                p.run(0.6);
+            }
+            p.shot(&format!("plus-page-{n}"));
+        }
+        p.app.back();
+        p.run(0.4);
+        p.app.back();
+        p.run(0.6);
+        take(&mut p, "lifted", 0.3);
     }
     if go("save") {
         // Plain, square with a style, night, live.

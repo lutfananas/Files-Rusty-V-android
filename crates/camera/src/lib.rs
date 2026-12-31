@@ -9,6 +9,8 @@ pub mod hold;
 pub mod iris;
 pub mod lens;
 pub mod plus;
+pub mod series;
+pub mod traces;
 pub mod rig;
 pub mod still;
 mod ui;
