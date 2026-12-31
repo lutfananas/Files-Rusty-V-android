@@ -240,6 +240,11 @@ impl Tile {
 const DOUBT: f32 = 8.0;
 /// How strongly waves that are mere noise are held down in the end.
 const CALM: f32 = 1.0;
+/// By day less of that: what is taken for noise in the shade is its texture as often as not, and
+/// the last step knows better which.
+const GRAINY: f32 = 0.3;
+/// And how much of it after [`zoomed`].
+const CLEAR: f32 = 1.0;
 
 /// The burst as one exposure, 0..1 and above black, and which of the shots it looks like.
 pub fn merge(b: &Burst) -> (Vec<f32>, usize) {
@@ -248,7 +253,10 @@ pub fn merge(b: &Burst) -> (Vec<f32>, usize) {
     let base = (0..greys.len().min(3)).max_by(|i, j| greys[*i].sharp().total_cmp(&greys[*j].sharp())).unwrap_or(0);
     let others: Vec<(&[u16], Moves)> = (0..b.shots.len()).filter(|i| *i != base).map(|i| (b.shots[i], align(&greys[base], &greys[i]))).collect();
     drop(greys);
-    (lay(b, base, &others, CALM), base)
+    (lay(b, base, &others, calmness(b)), base)
+}
+fn calmness(b: &Burst) -> f32 {
+    GRAINY + (CALM - GRAINY) * ((b.noise[0].max(1e-6) / 5e-4).log2() / 3.0).clamp(0.0, 1.0)
 }
 fn lay(b: &Burst, base: usize, others: &[(&[u16], Moves)], calm: f32) -> Vec<f32> {
     let (w, h) = (b.w, b.h);
@@ -464,6 +472,11 @@ fn finer(a: &Soft, b: &Soft, m: &Moves) -> Vec<[f32; 2]> {
         std::array::from_fn(|c| { near.sort_by(|a, b| a[c].total_cmp(&b[c])); near[k][c] })
     }).collect()
 }
+/// How much light [`zoomed`] puts together at every place, in shots: of `n` only those count that
+/// have a sample close by.
+pub fn worth(n: f32) -> f32 {
+    1.0 + (n - 1.0) * 0.4
+}
 /// The middle of the picture, `zoom` times enlarged, as if a finer sensor had seen it: hands are
 /// never still, so every shot has samples in other places. After "Handheld Multi-Frame
 /// Super-Resolution" (Wronski et al., 2019). The outcome has the pattern of a sensor again, in the
@@ -522,59 +535,89 @@ pub fn zoomed(b: &Burst, zoom: f32, lit: impl Fn(f32, f32, usize) -> f32 + Sync)
     let k_one = 1.0 / (2.0 * 1.0f32.powi(2));
     // The same curve a billion times over: from a table.
     const FINE: f32 = 128.0;
-    let table: Vec<f32> = (0..=(6.5 * FINE) as usize + 1).map(|i| (-(i as f32) / FINE * k_all).exp()).collect();
+    let curve = |k: f32| -> Vec<f32> { (0..=(6.5 * FINE) as usize + 1).map(|i| (-(i as f32) / FINE * k).exp()).collect() };
+    let (table, alone) = (curve(k_all), curve(k_one));
+    let place = |o: usize, from: f32| from + (o as f32 + 0.5) / z - 0.5;
+    // Movement hardly changes over this many values.
+    const STEP: usize = 8;
     let mut out = vec![0.0f32; w * h];
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(oy, line)| {
-        for (ox, o) in line.iter_mut().enumerate() {
-            let (cx, cy) = (ox & 1, oy & 1);
-            // The place on the sensor, with photosites at whole numbers.
-            let (px, py) = (x0 + (ox as f32 + 0.5) / z - 0.5, y0 + (oy as f32 + 0.5) / z - 0.5);
-            let (sx, sy) = ((px - 0.5) / 2.0, (py - 0.5) / 2.0);
-            let (mut sum, mut n) = (0.0f32, 0.0f32);
-            let (mut one, mut m) = (0.0f32, 0.0f32);
-            for s in &shots {
-                let own = s.flow.is_empty();
-                let (mut qx, mut qy, mut r) = (px, py, 1.0);
-                if !own {
-                    r = s.sure[(sy.round().max(0.0) as usize).min(a.h - 1) * a.w + (sx.round().max(0.0) as usize).min(a.w - 1)];
+    out.par_chunks_exact_mut(w).enumerate().for_each_init(|| vec![[0.0f32; 2]; w], |sums, (oy, line)| {
+        sums.fill([0.0; 2]);
+        let cy = oy & 1;
+        let py = place(oy, y0);
+        let sy = (py - 0.5) / 2.0;
+        let near = (sy.round().max(0.0) as usize).min(a.h - 1) * a.w;
+        for s in shots.iter().filter(|s| !s.flow.is_empty()) {
+            let sure = &s.sure[near..][..a.w];
+            let at = |o: usize| between(&s.flow, cols, rows, (place(o, x0) - 0.5) / 2.0, sy);
+            let mut d = at(0);
+            for (k, sums) in sums.chunks_mut(STEP).enumerate() {
+                let next = at((k + 1) * STEP);
+                let by = [(next[0] - d[0]) / STEP as f32, (next[1] - d[1]) / STEP as f32];
+                for (i, sum) in sums.iter_mut().enumerate() {
+                    let ox = k * STEP + i;
+                    let px = place(ox, x0);
+                    let r = sure[(((px - 0.5) / 2.0 + 0.5).max(0.0) as usize).min(a.w - 1)];
                     if r <= 0.0 {
                         continue;
                     }
-                    let d = between(&s.flow, cols, rows, sx, sy);
-                    (qx, qy) = (px + d[0] * 2.0, py + d[1] * 2.0);
-                }
-                // The nearest photosites of this colour.
-                let (ix, iy) = (((qx - cx as f32) / 2.0).round() as i32 * 2 + cx as i32, ((qy - cy as f32) / 2.0).round() as i32 * 2 + cy as i32);
-                for j in [-2, 0, 2] {
-                    let y = iy + j;
-                    if y < 0 || y >= h as i32 {
+                    let (qx, qy) = (px + (d[0] + by[0] * i as f32) * 2.0, py + (d[1] + by[1] * i as f32) * 2.0);
+                    // The four photosites of this colour around the place; all others are too far
+                    // away to count.
+                    let (cx, cy) = ((ox & 1) as f32, cy as f32);
+                    let (fx, fy) = (((qx - cx) / 2.0).floor(), ((qy - cy) / 2.0).floor());
+                    let (ix, iy) = (fx as i32 * 2 + (ox & 1) as i32, fy as i32 * 2 + (oy & 1) as i32);
+                    if ix < 0 || iy < 0 || ix + 2 >= w as i32 || iy + 2 >= h as i32 {
                         continue;
                     }
-                    let ey = (y as f32 - qy).powi(2);
-                    for i in [-2, 0, 2] {
-                        let x = ix + i;
-                        if x < 0 || x >= w as i32 {
-                            continue;
-                        }
-                        let e = (x as f32 - qx).powi(2) + ey;
-                        if e > 6.5 {
-                            continue;
-                        }
-                        let v = s.px[y as usize * w + x as usize] as f32;
-                        let g = table[(e * FINE + 0.5) as usize] * r;
-                        (sum, n) = (sum + v * g, n + g);
-                        if own {
-                            let g = (-e * k_one).exp();
-                            (one, m) = (one + v * g, m + g);
-                        }
+                    let (ex, ey) = (qx - (fx * 2.0 + cx), qy - (fy * 2.0 + cy));
+                    let e = |d: f32| table[(d * d * FINE + 0.5) as usize];
+                    let (wx, wy) = ([e(ex), e(2.0 - ex)], [e(ey) * r, e(2.0 - ey) * r]);
+                    let i = iy as usize * w + ix as usize;
+                    let (u, v) = (&s.px[i..i + 3], &s.px[i + 2 * w..i + 2 * w + 3]);
+                    sum[0] += (u[0] as f32 * wx[0] + u[2] as f32 * wx[1]) * wy[0] + (v[0] as f32 * wx[0] + v[2] as f32 * wx[1]) * wy[1];
+                    sum[1] += (wx[0] + wx[1]) * (wy[0] + wy[1]);
+                }
+                d = next;
+            }
+        }
+        for (ox, o) in line.iter_mut().enumerate() {
+            let cx = ox & 1;
+            let px = place(ox, x0);
+            let [mut sum, mut n] = sums[ox];
+            let (mut one, mut m) = (0.0f32, 0.0f32);
+            let (ix, iy) = (((px - cx as f32) / 2.0).round() as i32 * 2 + cx as i32, ((py - cy as f32) / 2.0).round() as i32 * 2 + cy as i32);
+            for y in [iy - 2, iy, iy + 2].into_iter().filter(|y| (0..h as i32).contains(y)) {
+                for x in [ix - 2, ix, ix + 2].into_iter().filter(|x| (0..w as i32).contains(x)) {
+                    let e = (x as f32 - px).powi(2) + (y as f32 - py).powi(2);
+                    if e > 6.5 {
+                        continue;
                     }
+                    let v = b.shots[base][y as usize * w + x as usize] as f32;
+                    let g = table[(e * FINE + 0.5) as usize];
+                    (sum, n) = (sum + v * g, n + g);
+                    let g = alone[(e * FINE + 0.5) as usize];
+                    (one, m) = (one + v * g, m + g);
                 }
             }
             // Where the others say little, the first shot alone has to do.
             const LITTLE: f32 = 0.05;
             let v = (sum + one / m.max(1e-6) * LITTLE) / (n + LITTLE);
             let c = cy * 2 + cx;
-            *o = ((v - b.black[c]) * span[c] * lit((px + 0.5) / w as f32, (py + 0.5) / h as f32, c)).min(1.0);
+            *o = (v - b.black[c]) * span[c];
+        }
+    });
+    // What noise is left goes the way it does in `merge`: wave by wave.
+    const UNDER: f32 = 4096.0;
+    let one: Vec<u16> = out.par_iter().map(|v| (v * (65_535.0 - UNDER) + UNDER + 0.5) as u16).collect();
+    drop(out);
+    let n = worth(b.shots.len() as f32);
+    let one = Burst { w, h, shots: vec![&one], black: [UNDER; 4], white: 65_535.0, noise: b.noise.map(|v| v / n) };
+    let mut out = lay(&one, 0, &[], calmness(b) * CLEAR);
+    out.par_chunks_exact_mut(w).enumerate().for_each(|(oy, line)| {
+        for (ox, o) in line.iter_mut().enumerate() {
+            let c = (oy & 1) * 2 + (ox & 1);
+            *o = (*o * lit((place(ox, x0) + 0.5) / w as f32, (place(oy, y0) + 0.5) / h as f32, c)).min(1.0);
         }
     });
     (out, base)

@@ -1139,7 +1139,7 @@ impl App {
                 let (v, text) = (*self.value(t), self.set_to(t));
                 self.ruler(Slider::Of(t), r, v, STEP, (0, self.steps(t)), text.as_deref().unwrap_or(tr("Auto", "Otomatis")));
             }
-            Tool::Hdr => self.choices(t, r, &s(&[tr("Off", "Mati"), tr("On", "Nyala"), tr("Enhanced", "Ditingkatkan")]), self.prefs.hdr as usize, 3),
+            Tool::Hdr => self.choices(t, r, &s(&[tr("Off", "Mati"), tr("On", "Nyala"), tr("Maximum", "Maksimal")]), self.prefs.hdr as usize, 3),
             Tool::Night => {
                 let mut all = vec![tr("Off", "Mati"), tr("Auto", "Otomatis")];
                 if self.lens_now().is_some_and(|l| l.sensor.is_some()) {
@@ -1251,7 +1251,10 @@ impl App {
 
     // ------------------------------------------------------------------ settings
     /// Heading or row: name, what it is set to, and whether that is a switch.
-    fn rows(&self) -> Vec<(String, Option<String>, Option<bool>)> {
+    fn rows(&self) -> Vec<Row> {
+        if self.shelf {
+            return self.shelf_list().into_iter().map(|r| r.0).collect();
+        }
         let p = &self.prefs;
         let head = |t: &str| (t.to_owned(), None, None);
         let val = |t: &str, v: String| (t.to_owned(), Some(v), None);
@@ -1276,6 +1279,7 @@ impl App {
             sw(tr("Video Stabilization", "Stabilisasi Video"), p.steady),
             sw(tr("Night Mode by Itself", "Mode Malam Otomatis"), p.night),
             sw("Ultra HDR", p.ultra),
+            val(tr("GCam Config", "Config GCam"), if p.config.is_empty() { tr("Import", "Impor").into() } else { p.config.clone() }),
             head(tr("COMPOSITION", "KOMPOSISI")),
             sw(tr("Grid", "Kisi"), p.grid),
             sw(tr("Level", "Penanda Datar"), p.level),
@@ -1288,6 +1292,12 @@ impl App {
         ]
     }
     pub(crate) fn row(&mut self, i: usize) {
+        if self.shelf {
+            return self.shelf_row(i);
+        }
+        if i == 7 {
+            return self.act(Act::Shelf(true));
+        }
         let l = self.lens_now().cloned();
         let next = |all: &[Film], now: Film| all.get((all.iter().position(|f| *f == now).unwrap_or(0) + 1) % all.len().max(1)).copied().unwrap_or(now);
         let p = &mut self.prefs;
@@ -1298,13 +1308,13 @@ impl App {
             4 => p.steady = !p.steady,
             5 => p.night = !p.night,
             6 => p.ultra = !p.ultra,
-            8 => p.grid = !p.grid,
-            9 => p.level = !p.level,
-            10 => p.mirror = !p.mirror,
-            12 => p.classic = !p.classic,
-            13 => p.codes = !p.codes,
-            14 => p.sound = !p.sound,
-            15 => p.keep = !p.keep,
+            9 => p.grid = !p.grid,
+            10 => p.level = !p.level,
+            11 => p.mirror = !p.mirror,
+            13 => p.classic = !p.classic,
+            14 => p.codes = !p.codes,
+            15 => p.sound = !p.sound,
+            16 => p.keep = !p.keep,
             _ => {}
         }
     }
@@ -1335,13 +1345,18 @@ impl App {
             for k in 0..n {
                 let (name, val, on) = &rows[i + k];
                 let cy = card.y + 52.0 * (k as f32 + 0.5);
+                // Lists of configs can be long.
+                if cy < -30.0 || cy > h + 30.0 {
+                    continue;
+                }
                 let act = Act::Row(i + k);
+                let (left, right) = if self.shelf { (0.58, 0.28) } else { (0.62, 0.5) };
                 if k > 0 {
                     self.cv.fill(rect(card.x + 18.0, card.y + 52.0 * k as f32, card.w - 36.0, 0.6), W.a(0.13));
                 }
-                self.cv.label_max(name, card.x + 18.0, cy, 16.5, 450, W, Align::Left, card.w * 0.62);
+                self.cv.label_max(name, card.x + 18.0, cy, 16.5, 450, W, Align::Left, card.w * left);
                 if let Some(v) = val {
-                    self.cv.label_max(v, card.right() - 38.0, cy, 15.5, 450, W.a(0.55), Align::Right, card.w * 0.5);
+                    self.cv.label_max(v, card.right() - 38.0, cy, 15.5, 450, W.a(0.55), Align::Right, card.w * right);
                     self.cv.icon("chevron_right", card.right() - 22.0, cy, 13.0, W.a(0.35));
                 }
                 if let Some(on) = on {
@@ -1360,7 +1375,14 @@ impl App {
         self.cv.restore();
         self.sheet_span = (y + self.sheet_y + bottom + 20.0 - h).max(0.0);
         self.cv.rrect(rect(w / 2.0 - 18.0, s.y + 7.0, 36.0, 5.0), 2.5, W.a(0.3));
-        self.cv.label(tr("Camera Settings", "Pengaturan Kamera"), w / 2.0, s.y + 36.0, 17.0, 650, W, Align::Center);
+        let title = if self.shelf { tr("GCam Config", "Config GCam") } else { tr("Camera Settings", "Pengaturan Kamera") };
+        if self.shelf {
+            let (x, cy) = (38.0, s.y + 36.0);
+            self.cv.rrect(rect(x - 16.0, cy - 16.0, 32.0, 32.0), 16.0, W.a(0.14));
+            self.cv.icon("chevron_left", x, cy, 14.0, W.a(0.8));
+            self.hits.push((rect(x - 24.0, cy - 24.0, 48.0, 48.0), Zone::Act(Act::Shelf(false))));
+        }
+        self.cv.label(title, w / 2.0, s.y + 36.0, 17.0, 650, W, Align::Center);
         let (x, cy) = (w - 38.0, s.y + 36.0);
         self.cv.rrect(rect(x - 16.0, cy - 16.0, 32.0, 32.0), 16.0, W.a(0.14));
         self.cv.icon("xmark", x, cy, 14.0, W.a(0.8));

@@ -95,7 +95,8 @@ cargo run --release -p camera --example shots -- photo.jpg out smooth   # a pret
 | Zoom | Lens buttons that open into a wheel to turn; one logical camera from ultrawide to telephoto, so nothing reopens on the way |
 | Video | Up to 4K at 60, HEVC, with pause. On MediaTek phones that offer 60 only through a switch of the maker (`hfpsMode`), the driver may accept it and still give 30. So several ways are tried in turn (the main lens as a camera of its own, the name of the app the driver is told it works for, the maker's number for filming, without steadying), each on a freshly opened camera and measured for less than a second, and the first that really gives 60 is remembered for each size. Why the name: Xiaomi's driver has a list of apps whose frame rate it lets choose the sensor's mode (`misensormodesettings.json`), and its own setting for that, `com.xiaomi.sessionparams.clientName`, is open to every app. On the phone it was made for this gives 60, in 4K and in HD. A recording waits until the session has proven itself. If none does, the app films at 30 and says so |
 | Photo | JPEG, DNG, Live Photos, night (several exposures merged), styles, timer, level, grid, codes |
-| HDR+ | Every photo is made of 4 to 12 raw exposures, laid on each other and averaged; brightness as in the preview, shadows and warmth by hand, as a DNG too if wanted. See below |
+| HDR+ | Every photo is made of 4 to 13 raw exposures. "Maximum", the usual setting, lays them out finer than the sensor is, "On" averages them, which is quicker; brightness as in the preview, shadows and warmth by hand, as a DNG too if wanted. See below |
+| GCam configs | `.agc` and `.xml` files of GCam ports are found on the phone and applied, see below |
 | Night | 6 to 15 exposures of up to 1/3 s in the hand, 1 s when the phone stands; stars: 12 of up to 10 s, which the shutter ends early |
 | Zoom of photos | Beyond 1.15x the raw exposures are laid out finer than the sensor, using the shake of the hand |
 | Motion | Long exposure (what moves leaves traces, the rest stays sharp) and action pan (what is followed stays sharp) |
@@ -140,17 +141,27 @@ that app, neither code nor models.
   for high dynamic range and low-light imaging on mobile cameras*), or lays them out finer than the sensor
   (Wronski et al. 2019, *Handheld multi-frame super-resolution*).
 * `finish.rs` develops the result: shading, colours of the sensor for the light at hand, exposure fusion
-  (Mertens et al. 2007) carried over by a guided filter, sharpening.
+  (Mertens et al. 2007) carried over by a guided filter. Detail is made stronger on four scales, each measured
+  against the noise there (à-trous wavelets), and set so that the bursts of the HDR+ dataset have as much of it as
+  Google's own results. Photos are saved as JPEG with quality 97 and full colour resolution.
 * `traces.rs` makes long exposures and action pans, `sphere.rs` the 360° photo.
 * `both.rs` finds how the second photo of Add Me lies on the first (squares that look alike, then the plane-to-plane
   map most of them agree on), looks for what differs, and takes from the second whatever stands out of its
   background there.
 
+`config.rs` reads configs of GCam ports, which are Android settings files: a value for every lens in every profile.
+Settings with a counterpart here are translated: sharpness, noise, chroma noise, contrast curve, black point,
+shadows, lights, HDR ratio, saturation, number of exposures and JPEG quality. The two engines differ, so this comes
+near and is not the same. Most other entries patch Google's library and mean nothing without it; the list shows how
+many are in use. Corrections for one sensor (channel gains, hues, colour matrix) are off until asked for, as they
+give a cast on another. Files their makers locked are refused. Finding them takes Android's "All files access",
+as the answer of a file picker only reaches apps with Java code. A config can add exposures but not take any away.
+
 The first exposures go without the preview, so it stands still for a fifth of a second. If the driver refuses raw
 pictures, or for sizes above the sensor's usual one, the camera's own picture is taken as before.
 
 ```sh
-cargo run --release -p camera --example plus -- burst_folder out.jpg [zoom=3] [night]   # a burst of hdrplusdata.org
+cargo run --release -p camera --example plus -- burst_folder out.jpg [zoom=3] [night] [config=x.agc]   # a burst of hdrplusdata.org
 cargo run --release -p camera --example shots -- photo.jpg out plus sphere              # the whole way with a pretend sensor
 ```
 

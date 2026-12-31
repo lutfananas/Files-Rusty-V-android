@@ -23,6 +23,9 @@ impl Store for Files {
     }
     fn keep(&self, _: &str, _: &[u8]) {}
     fn wake(&self) {}
+    fn shelf(&self) -> Option<std::path::PathBuf> {
+        std::env::var_os("SHELF").map(Into::into)
+    }
 }
 struct World {
     img: Image,
@@ -733,6 +736,65 @@ fn main() {
             }
         }
         p.app.set_mode(Mode::Photo);
+        p.run(1.0);
+    }
+    // A GCam config is found, taken, changes a photo and is switched off again.
+    if go("config") && std::env::var_os("SHELF").is_some() {
+        p.world.borrow_mut().light = Light { iso: 400.0, seconds: 0.02, focused: true };
+        let take = |p: &mut Phone, name: &str| {
+            let had = store.0.lock().unwrap().len();
+            p.tap(201.0, 720.0);
+            while store.0.lock().unwrap().keys().filter(|n| n.ends_with(".jpg")).count() == 0 || store.0.lock().unwrap().len() == had {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                p.run(0.05);
+            }
+            let mut all = store.0.lock().unwrap();
+            let n = all.keys().find(|n| n.starts_with("IMG")).unwrap().clone();
+            std::fs::write(format!("{}/config-{name}.jpg", p.out), all.remove(&n).unwrap()).unwrap();
+        };
+        take(&mut p, "without");
+        p.app.act_for_tests(Act::Settings(true));
+        p.run(0.8);
+        p.shot("config-0");
+        p.app.act_for_tests(Act::Row(7));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        p.run(0.5);
+        p.shot("config-1");
+        // The locked one says so, and nothing changes.
+        for i in 1..5 {
+            p.app.act_for_tests(Act::Row(i));
+            p.run(0.3);
+            if p.app.prefs.config.is_empty() {
+                p.shot("config-locked");
+            } else {
+                break;
+            }
+        }
+        while p.app.prefs.config != "SLR_AGC8.8_V5.1_POCOF5.agc" {
+            // The first file comes after what is in use.
+            for i in (6..11).rev() {
+                p.app.act_for_tests(Act::Row(i));
+                if p.app.prefs.config.starts_with("SLR") {
+                    break;
+                }
+            }
+        }
+        p.run(2.5);
+        p.shot("config-2");
+        p.app.act_for_tests(Act::Row(2));
+        p.run(0.3);
+        println!("  profile {:?}", p.app.prefs.profile);
+        p.app.back();
+        p.app.back();
+        p.run(1.0);
+        p.shot("config-3");
+        take(&mut p, "with");
+        p.app.act_for_tests(Act::Settings(true));
+        p.app.act_for_tests(Act::Row(7));
+        p.app.act_for_tests(Act::Row(4));
+        assert!(p.app.prefs.config.is_empty());
+        p.app.back();
+        p.app.back();
         p.run(1.0);
     }
     if go("save") {

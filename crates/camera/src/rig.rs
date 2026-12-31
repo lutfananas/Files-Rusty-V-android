@@ -252,6 +252,8 @@ pub trait Rig {
     /// Opens a picture in the gallery; without one, the gallery itself.
     fn open(&self, uri: Option<&str>);
     fn link(&self, text: &str);
+    /// Asks the owner to let the app look at their files, for configs.
+    fn ask_shelf(&self) {}
     /// 0 for unknown; else the room left, in bytes.
     fn room(&self) -> u64 {
         0
@@ -264,6 +266,10 @@ pub trait Store: Send + Sync {
     fn load(&self, name: &str) -> Option<Vec<u8>>;
     fn keep(&self, name: &str, data: &[u8]);
     fn wake(&self);
+    /// The folder with the owner's own files, if the app may look into it.
+    fn shelf(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// Local time minus UTC, in seconds.
     fn offset(&self) -> i64 {
         0

@@ -65,6 +65,11 @@ impl Series {
         let (iso, seconds) = split(want, s, if pan { 1.0 / 60.0 } else { 1.0 / 20.0 }, 1.0 / 20.0);
         Series { frames: if pan { 9 } else { 16 }, iso, seconds, kind: if pan { Kind::Pan } else { Kind::Flow } }
     }
+    /// With at least as many shots as a config asks for by day and by night.
+    pub fn of(self, frames: [u32; 2]) -> Self {
+        let n = match self.kind { Kind::Day => frames[0], Kind::Night => frames[1], _ => 0 };
+        Series { frames: self.frames.max(n), ..self }
+    }
     /// Seconds from the first to the last.
     pub fn long(&self) -> f32 {
         self.frames as f32 * self.seconds.max(0.05)
@@ -157,18 +162,27 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
     }
     let b = Burst { w, h, shots: r.shots.iter().map(|s| s.as_slice()).collect(), black: r.about.black, white, noise: r.noise };
     let zoom = r.zoom.max(1.0);
+    let mut fine = false;
     let (v, left, done) = match r.kind {
         Kind::Flow => (crate::traces::traces(&b, false), zoom, 1.0),
         Kind::Pan => (crate::traces::traces(&b, true), zoom, 1.0),
         _ if zoom >= FINER && b.shots.len() > 1 => {
+            fine = true;
             let map = r.about.clone();
             let v = plus::zoomed(&b, zoom, |x, y, c| finish::shade(&map, x, y, map.plane(c))).0;
             r.about.shade = None;
             (v, 1.0, zoom)
         }
+        // Several shots fill the gaps between the photosites of one, which shows without any
+        // enlargement too: most of all at night, where it also keeps what merging by waves blurs.
+        Kind::Day | Kind::Night if b.shots.len() > 2 && (look.finest || r.kind == Kind::Night) => {
+            fine = true;
+            (plus::zoomed(&b, 1.0, |_, _, _| 1.0).0, zoom, 1.0)
+        }
         _ => (plus::merge(&b).0, zoom, 1.0),
     };
     let n = b.shots.len() as f32;
+    let n = if fine { plus::worth(n) } else { n };
     let raw = keep.then(|| dng::write(&Raw { px: v.par_iter().map(|v| (v * 65_535.0).clamp(0.0, 65_535.0) as u16).collect(), black: [0.0; 4], white: 65_535, ..r.about.clone() }));
     let took = std::time::Instant::now();
     let look = Look { night: matches!(r.kind, Kind::Night | Kind::Stars), zoom: done, ..*look };
@@ -200,6 +214,8 @@ mod tests {
         assert!(c.iso > 150.0 && c.seconds <= 0.067 && (5..=8).contains(&c.frames), "{c:?}");
         assert!((c.iso * c.seconds / (800.0 / 30.0 * 0.7) - 1.0).abs() < 0.02);
         assert!(Series::day(&light(800.0, 1.0 / 30.0), &MAIN, 0.0, true).frames > c.frames);
+        // A config adds shots, by day only those for the day, and never takes any away.
+        assert_eq!((c.of([15, 9]).frames, c.of([3, 15]).frames, c.of([0, 0])), (15, c.frames, c));
     }
     #[test]
     fn nights_are_as_long_as_the_hand_allows() {

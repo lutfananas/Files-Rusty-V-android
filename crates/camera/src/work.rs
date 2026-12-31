@@ -5,7 +5,7 @@ use crate::series;
 use crate::sphere::Sphere;
 use crate::still::{self, Cut, Pano};
 use anyhow::{Context, Result};
-use lumina::edit::{Adj, Recipe};
+use lumina::edit::Recipe;
 use lumina::gfx::{Device, Image};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -123,16 +123,14 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
                 }
                 // These went into the raw picture already.
                 let mut recipe = recipe;
-                for a in [Adj::Shadows, Adj::Warmth, Adj::Contrast, Adj::Sharpness, Adj::Noise] {
-                    recipe.adj[a as usize] = 0.0;
-                }
+                recipe.adj = Recipe::default().adj;
                 let cut = Cut { zoom: cut.zoom * zoom, ..cut };
                 let img = still::develop(dev, still::cut(img, cut), &recipe)?;
                 let map = map.filter(|_| alone).map(|m| lumina::hdr::Map { img: still::cut(m.img, cut), ..m });
                 let img = both(img);
                 let exif = shot.jpegs.first().and_then(|j| lumina::meta::exif_for_copy(j));
                 let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
-                let data = lumina::hdr::file(&img, exif.as_deref(), map.as_ref(), film)?;
+                let data = lumina::hdr::file(&img, exif.as_deref(), map.as_ref(), film, look.tune.quality)?;
                 let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
                 return Ok((small(&img), uri));
             }
@@ -165,7 +163,7 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
             img = still::cut(img, cut);
             img = both(still::develop(dev, img, &recipe)?);
             let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
-            let data = lumina::hdr::file(&img, exif.as_deref(), None, film)?;
+            let data = lumina::hdr::file(&img, exif.as_deref(), None, film, look.tune.quality)?;
             let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
             Ok((small(&img), uri))
         }

@@ -335,10 +335,10 @@ pub fn attach(jpeg: &[u8], film: &[u8], us: i64) -> Result<Vec<u8>> {
 
 /// One file with everything: the picture, its camera data, its light beyond white and the
 /// video that makes it a Live Photo (and at which microsecond of it the picture was taken).
-pub fn file(img: &Image, exif: Option<&[u8]>, map: Option<&Map>, film: Option<(&[u8], i64)>) -> Result<Vec<u8>> {
+pub fn file(img: &Image, exif: Option<&[u8]>, map: Option<&Map>, film: Option<(&[u8], i64)>, quality: u8) -> Result<Vec<u8>> {
     use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
     if map.is_none() && film.is_none() {
-        return crate::meta::jpeg(img, 95, exif);
+        return crate::meta::jpeg(img, quality, exif);
     }
     ensure!(img.w <= 65_535 && img.h <= 65_535, "too large for JPEG");
     let map = map.map(map_jpeg).transpose()?;
@@ -355,7 +355,7 @@ pub fn file(img: &Image, exif: Option<&[u8]>, map: Option<&Map>, film: Option<(&
     }
     let note = xmp(&format!("<rdf:Description rdf:about=\"\" xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\"{about}><Container:Directory><rdf:Seq>{items}</rdf:Seq></Container:Directory></rdf:Description>"));
     let mut out = Vec::with_capacity(img.px.len() / 6);
-    let mut e = Encoder::new(&mut out, 95);
+    let mut e = Encoder::new(&mut out, quality);
     e.set_sampling_factor(SamplingFactor::F_1_1);
     if let Some(x) = exif {
         e.add_app_segment(1, x)?;
@@ -401,7 +401,7 @@ mod tests {
         let img = picture(64, 48, |x, _| (x * 4) as u8);
         let map = Map { img: picture(32, 24, |x, _| if x < 16 { 0 } else { 255 }), stops: 2.5 };
         let film = b"\0\0\0\x18ftypisom and the rest".to_vec();
-        let d = file(&img, None, Some(&map), Some((&film, 700_000))).unwrap();
+        let d = file(&img, None, Some(&map), Some((&film, 700_000)), 95).unwrap();
         // The motion is found from the end, as other apps do.
         let back = crate::meta::motion(&d).unwrap() as usize;
         assert_eq!(&d[d.len() - back..], &film[..]);
@@ -440,7 +440,7 @@ mod tests {
         assert!(from_xmp(b"<x:xmpmeta><a b='1'/></x:xmpmeta>").is_none());
         // Damaged files give nothing, and never a crash.
         let img = picture(16, 16, |_, _| 9);
-        let d = file(&img, None, Some(&Map { img: img.clone(), stops: 1.0 }), None).unwrap();
+        let d = file(&img, None, Some(&Map { img: img.clone(), stops: 1.0 }), None, 95).unwrap();
         for n in (0..d.len()).step_by(7) {
             let _ = Gain::read(&d[..n]);
             let mut b = d.clone();

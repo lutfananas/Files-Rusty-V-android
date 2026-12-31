@@ -373,7 +373,7 @@ impl App {
                     _ => None,
                 };
                 let lost = meta::motion(&head).is_some() && film.is_none();
-                let data = crate::hdr::file(&out, exif.as_deref(), map.as_ref(), film.as_deref().map(|f| (f, meta::moment(&head))))?;
+                let data = crate::hdr::file(&out, exif.as_deref(), map.as_ref(), film.as_deref().map(|f| (f, meta::moment(&head))), 95)?;
                 let stem = src.name.rsplit_once('.').map_or(src.name.as_str(), |s| s.0).trim_end_matches("_edit");
                 let id = plat.save_jpeg(&data, &format!("{stem}_edit.jpg"), src.taken)?;
                 Ok((id, Edit { original: src.id, recipe }, lost))

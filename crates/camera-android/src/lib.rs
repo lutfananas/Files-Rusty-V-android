@@ -90,6 +90,9 @@ impl Rig for Rigged {
     fn link(&self, text: &str) {
         self.phone.link(text);
     }
+    fn ask_shelf(&self) {
+        self.phone.ask_shelf();
+    }
 }
 
 /// How smoothly the screen is drawn, for the log.

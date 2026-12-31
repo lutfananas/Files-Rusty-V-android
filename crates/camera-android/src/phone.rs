@@ -63,6 +63,25 @@ impl Phone {
             Ok(())
         });
     }
+    /// Android's page where the owner lets the app look at all files: configs are no media, and the
+    /// answer of a file picker would only reach an app with Java code.
+    pub fn ask_shelf(&self) {
+        self.env.on_main("files", |e, act| {
+            let p = obj(e, act, "getPackageName", "()Ljava/lang/String;", &[])?;
+            let name = text(e, &p).context("no name")?;
+            let u = parse(e, &format!("package:{name}"))?;
+            let a = str(e, "android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+            let i = new(e, "android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[(&a).into(), (&u).into()])?;
+            if call(e, act, "startActivity", "(Landroid/content/Intent;)V", &[(&i).into()]).is_err() {
+                // Some systems only have the page for all apps.
+                clear(e);
+                let a = str(e, "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION")?;
+                let i = new(e, "android/content/Intent", "(Ljava/lang/String;)V", &[(&a).into()])?;
+                call(e, act, "startActivity", "(Landroid/content/Intent;)V", &[(&i).into()])?;
+            }
+            Ok(())
+        });
+    }
     /// The screen stays on, and volume keys belong to the camera.
     pub fn stay_awake(&self) {
         self.env.on_main("screen", |e, act| {
@@ -212,6 +231,10 @@ impl Store for Phone {
     }
     fn wake(&self) {
         self.env.wake();
+    }
+    fn shelf(&self) -> Option<PathBuf> {
+        let ok = self.env.jvm.with(|e, _| Ok(e.call_static_method("android/os/Environment", "isExternalStorageManager", "()Z", &[])?.z()?)).unwrap_or(false);
+        ok.then(|| "/sdcard".into())
     }
     fn offset(&self) -> i64 {
         self.offset

@@ -2,6 +2,7 @@
 mod app;
 pub mod eyes;
 pub mod both;
+pub mod config;
 pub mod dng;
 pub mod feed;
 pub mod finish;

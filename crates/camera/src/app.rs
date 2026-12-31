@@ -1,4 +1,5 @@
 //! State of the camera app: settings, touches, and what happens when the shutter is pressed.
+use crate::config::{self, Bad, Config, Found, Kind as Which, Tune};
 use crate::eyes::{Eyes, Keep};
 use crate::feed::Feed;
 use crate::flow::{self, Motion, Still};
@@ -91,18 +92,30 @@ pub struct Prefs {
     pub sharp: f32,
     pub smooth: f32,
     pub contrast: f32,
+    /// Name of the config in use, if any, and the profile chosen in it instead of its own.
+    pub config: String,
+    pub profile: Option<u32>,
+    /// Also its corrections for the colours of the sensor it was made for.
+    pub sensor: bool,
     /// Which arrangement of the screen the pins were chosen for; 0 before there were several.
     #[serde(default)]
     pub layout: u8,
 }
-const LAYOUT: u8 = 1;
+const LAYOUT: u8 = 2;
 impl Prefs {
     /// Settings kept by an earlier version, brought up to this one.
     fn read(d: &[u8]) -> Option<Self> {
         let mut p: Prefs = serde_json::from_slice(d).ok()?;
         if p.layout < LAYOUT {
             let new = Prefs::default();
-            (p.pins, p.film_pins, p.layout) = (new.pins, new.film_pins, new.layout);
+            if p.layout < 1 {
+                (p.pins, p.film_pins) = (new.pins, new.film_pins);
+            }
+            // Since the most is no longer slow it is the usual; off stays off.
+            if p.hdr == 1 {
+                p.hdr = new.hdr;
+            }
+            p.layout = new.layout;
         }
         Some(p)
     }
@@ -135,15 +148,36 @@ impl Default for Prefs {
             pins: vec![Tool::Format, Tool::Flash, Tool::Live, Tool::Night],
             film_pins: vec![Tool::Size, Tool::Flash],
             classic: false,
-            hdr: 1,
+            hdr: 2,
             ultra: true,
             sharp: 0.0,
             smooth: 0.0,
             contrast: 0.0,
+            config: String::new(),
+            profile: None,
+            sensor: false,
             layout: LAYOUT,
         }
     }
 }
+
+fn tunes(c: Option<&Config>, profile: Option<u32>, sensor: bool) -> [Tune; 3] {
+    [Which::Main, Which::Wide, Which::Front].map(|k| c.map_or(Tune::default(), |c| c.tune(k, profile, sensor).0))
+}
+/// Where the config in use is kept.
+const CONFIG: &str = "config";
+/// What a row of the list of configs does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Pick {
+    No,
+    Profile,
+    Sensor,
+    Off,
+    Ask,
+    File(usize),
+}
+/// A row of the sheet: its name, a value, a switch; with neither of these it is a heading.
+pub(crate) type Row = (String, Option<String>, Option<bool>);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Act {
@@ -160,6 +194,8 @@ pub enum Act {
     Code,
     Settings(bool),
     Row(usize),
+    /// The list of configs in place of the settings.
+    Shelf(bool),
     Still,
     Pause,
     Unlock,
@@ -296,6 +332,13 @@ pub struct App {
     pub(crate) editing: bool,
     pub(crate) sheet: Spring,
     pub(crate) sheet_y: f32,
+    /// The sheet shows configs instead of settings.
+    pub(crate) shelf: bool,
+    pub(crate) found: Option<Vec<Found>>,
+    finding: Option<std::sync::mpsc::Receiver<Vec<Found>>>,
+    config: Option<Config>,
+    /// What it asks of the main lens, the wide one and the front.
+    tunes: [Tune; 3],
     pub(crate) sheet_span: f32,
     pub(crate) looks_x: f32,
     pub(crate) looks_span: f32,
@@ -395,6 +438,8 @@ impl App {
         let store = rig.store();
         let prefs: Prefs = store.load("prefs").and_then(|d| Prefs::read(&d)).unwrap_or_default();
         let mode = if prefs.keep { prefs.mode } else { Mode::Photo };
+        let config = (!prefs.config.is_empty()).then(|| store.load(CONFIG).and_then(|d| Config::read(&d).ok())).flatten();
+        let tunes = tunes(config.as_ref(), prefs.profile, prefs.sensor);
         let s = Spring::new;
         let last = crate::work::last(&*store);
         let dev = gpu.dev.clone();
@@ -443,6 +488,11 @@ impl App {
             editing: false,
             sheet: s(0.0, 0.45, 1.0),
             sheet_y: 0.0,
+            shelf: false,
+            found: None,
+            finding: None,
+            tunes,
+            config,
             sheet_span: 0.0,
             looks_x: 0.0,
             looks_span: 0.0,
@@ -537,6 +587,8 @@ impl App {
             self.calm = self.rig.calm();
             self.veil.snap(1.0);
             self.veil_since = self.now;
+            // The owner may come back from giving access.
+            self.look_for_configs();
         } else {
             self.iris.stop();
             (self.press.to, self.pressed, self.quiet) = (0.0, None, 0);
@@ -639,9 +691,9 @@ impl App {
             3 => Series::stars(&light, &s, self.mean),
             _ if self.night() > 0 => Series::night(&light, &s, self.mean, self.drift, still),
             // While the last ones are still being worked on, one plain picture is quicker.
-            _ if self.waiting + self.saving >= 2 => return None,
+            _ if self.waiting + self.saving >= 3 => return None,
             _ => Series::day(&light, &s, self.clipped, self.prefs.hdr > 1),
-        })
+        }.of(self.tune().frames))
     }
     /// How many steps the ruler of a setting by hand has, after "automatic".
     pub(crate) fn steps(&self, t: Tool) -> i32 {
@@ -715,11 +767,117 @@ impl App {
             r.blur = p.depth;
         }
         if !self.mode.films() {
-            r.adj[Adj::Shadows as usize] = self.shadows * 0.6;
-            r.adj[Adj::Warmth as usize] = self.warm * 0.6;
-            r.adj[Adj::Contrast as usize] = p.contrast * 0.5;
+            // The preview hints at what a config does; the photo itself does it from the raw light.
+            let t = self.tune();
+            let mut set = |a: Adj, v: f32| r.adj[a as usize] = v.clamp(-1.0, 1.0);
+            set(Adj::Shadows, (self.shadows + t.shadows) * 0.6);
+            set(Adj::Warmth, (self.warm + t.warm) * 0.6);
+            set(Adj::Contrast, (p.contrast + t.contrast) * 0.5 + (t.steep - 1.0) * 0.5 + (t.deep - 1.0) * 0.15);
+            set(Adj::Brightness, t.bright * 0.3 + t.add - (t.gamma - 1.0) * 0.4);
+            set(Adj::Saturation, t.strong - 1.0);
         }
         r
+    }
+    /// What the config asks of the lens in use.
+    pub(crate) fn tune(&self) -> Tune {
+        self.tunes[if self.front { 2 } else { self.lens_now().is_some_and(|l| l.base < 0.95) as usize }]
+    }
+    fn retune(&mut self) {
+        self.tunes = tunes(self.config.as_ref(), self.prefs.profile, self.prefs.sensor);
+    }
+    /// The list of configs, and what each row does.
+    pub(crate) fn shelf_list(&self) -> Vec<(Row, Pick)> {
+        let head = |t: &str| ((t.to_owned(), None, None), Pick::No);
+        let val = |t: &str, v: String, p: Pick| ((t.to_owned(), Some(v), None), p);
+        let mut out = vec![];
+        if let Some(c) = &self.config {
+            let p = self.prefs.profile;
+            let all = c.settings(Which::Main, p);
+            let used = c.tune(Which::Main, p, self.prefs.sensor).1.min(all);
+            out.push(head(tr("IN USE", "SEDANG DIPAKAI")));
+            out.push(val(&self.prefs.config, format!("{used} {} {all}", tr("of", "dari")), Pick::No));
+            if c.profiles().len() > 1 {
+                out.push(val(tr("Profile", "Profil"), p.map_or_else(|| format!("{} ({})", tr("Automatic", "Otomatis"), c.profile(Which::Main)), |p| p.to_string()), Pick::Profile));
+            }
+            out.push(((tr("Colours of Its Sensor", "Koreksi Warna Sensornya").into(), None, Some(self.prefs.sensor)), Pick::Sensor));
+            out.push(val(tr("Turn Off", "Matikan"), String::new(), Pick::Off));
+            out.push(head(tr("Settings in use; the rest patches Google's library", "Setelan yang dipakai; sisanya menambal pustaka Google")));
+        }
+        out.push(head(tr("ON THIS PHONE", "DI HP INI")));
+        match (&self.found, self.store.shelf()) {
+            (_, None) => out.push(val(tr("Allow Access to Files", "Izinkan Akses Berkas"), String::new(), Pick::Ask)),
+            (None, _) => out.push(head(tr("Searching…", "Mencari…"))),
+            (Some(f), _) if f.is_empty() => out.push(head(tr("No .agc or .xml found, for example in Download", "Tidak ada .agc atau .xml, misalnya di Download"))),
+            (Some(f), _) => out.extend(f.iter().enumerate().map(|(i, f)| val(&f.name, f.folder.clone(), Pick::File(i)))),
+        }
+        out
+    }
+    /// Searches the phone for configs, aside; again whenever the owner comes back to the list.
+    fn look_for_configs(&mut self) {
+        self.finding = None;
+        let Some(root) = self.store.shelf().filter(|_| self.shelf) else { return };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = self.store.clone();
+        std::thread::spawn(move || {
+            if tx.send(config::find(&root)).is_ok() {
+                store.wake();
+            }
+        });
+        self.finding = Some(rx);
+    }
+    /// From now on photos follow this file; it is copied, so that it may go.
+    fn take_config(&mut self, f: &Found) {
+        let d = std::fs::metadata(&f.path).and_then(|m| if m.len() > 8 << 20 { Err(std::io::ErrorKind::FileTooLarge.into()) } else { std::fs::read(&f.path) });
+        let c = match d.as_deref().map(Config::read) {
+            Ok(Ok(c)) => c,
+            Ok(Err(Bad::Empty)) => return self.say(tr("There is no setting in this file", "Tidak ada setelan di berkas ini")),
+            Ok(Err(Bad::Unreadable)) => return self.say(tr("Not a config, or locked by its maker", "Bukan config, atau dikunci pembuatnya")),
+            Err(e) => {
+                log::warn!("config: {e}");
+                return self.say(tr("The file cannot be read", "Berkas tidak bisa dibaca"));
+            }
+        };
+        self.store.keep(CONFIG, d.as_deref().unwrap_or_default());
+        self.prefs.config = f.name.clone();
+        self.prefs.profile = None;
+        let (t, n) = c.tune(Which::Main, None, self.prefs.sensor);
+        log::info!("config: {n} of {} settings: {t:?}", c.settings(Which::Main, None));
+        self.config = Some(c);
+        self.retune();
+        self.sheet_y = 0.0;
+        self.rig.haptic(Haptic::Success);
+        self.say(tr("Config is on", "Config aktif"));
+    }
+    pub(crate) fn shelf_row(&mut self, i: usize) {
+        match self.shelf_list().into_iter().nth(i).map(|r| r.1) {
+            Some(Pick::Profile) => {
+                let Some(c) = &self.config else { return };
+                let all = c.profiles();
+                // Its own first, then every other, and back.
+                self.prefs.profile = match self.prefs.profile {
+                    None => all.first().copied(),
+                    Some(p) => all.iter().find(|n| **n > p).copied(),
+                };
+                self.retune();
+            }
+            Some(Pick::Sensor) => {
+                self.prefs.sensor = !self.prefs.sensor;
+                self.retune();
+            }
+            Some(Pick::Off) => {
+                self.config = None;
+                (self.prefs.config, self.prefs.profile) = (String::new(), None);
+                self.retune();
+                self.say(tr("Config is off", "Config nonaktif"));
+            }
+            Some(Pick::Ask) => self.rig.ask_shelf(),
+            Some(Pick::File(i)) => {
+                if let Some(f) = self.found.as_ref().and_then(|f| f.get(i)).cloned() {
+                    self.take_config(&f);
+                }
+            }
+            _ => {}
+        }
     }
     pub(crate) fn say(&mut self, t: impl Into<String>) {
         self.toast = Some((t.into(), self.now));
@@ -829,10 +987,10 @@ impl App {
                     }
                     self.going = None;
                     let night = shot.jpegs.len() > 1;
-                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, sharp: self.prefs.sharp, smooth: self.prefs.smooth, contrast: self.prefs.contrast, ultra: self.prefs.ultra, ..Default::default() };
+                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, sharp: self.prefs.sharp, smooth: self.prefs.smooth, contrast: self.prefs.contrast, ultra: self.prefs.ultra, finest: self.prefs.hdr > 1, tune: self.tune(), ..Default::default() };
                     let mut recipe = self.recipe();
-                    recipe.adj[Adj::Sharpness as usize] = self.prefs.sharp * 0.6;
-                    recipe.adj[Adj::Noise as usize] = self.prefs.smooth.max(0.0) * 0.6;
+                    recipe.adj[Adj::Sharpness as usize] = (self.prefs.sharp + look.tune.sharp).clamp(-1.0, 1.0) * 0.6;
+                    recipe.adj[Adj::Noise as usize] = (self.prefs.smooth + look.tune.smooth).clamp(0.0, 1.0) * 0.6;
                     let with = match &self.add {
                         Add::First => With::First,
                         Add::Second(i, _) => With::Second(i.clone()),
@@ -881,6 +1039,9 @@ impl App {
                     }
                 }
             }
+        }
+        if let Some(f) = self.finding.as_ref().and_then(|r| r.try_recv().ok()) {
+            (self.found, self.finding) = (Some(f), None);
         }
         for d in self.worker.done() {
             self.saving = self.saving.saturating_sub(1);
@@ -1661,7 +1822,12 @@ impl App {
                     self.rig.link(&k.text);
                 }
             }
+            Act::Shelf(on) => {
+                (self.shelf, self.sheet_y) = (on, 0.0);
+                self.look_for_configs();
+            }
             Act::Settings(on) => {
+                self.shelf = false;
                 self.sheet.to = on as u8 as f32;
                 self.sheet_y = 0.0;
                 self.open_panel(false);
@@ -1776,7 +1942,9 @@ impl App {
     }
     /// The back gesture closes what is open. False when there is nothing left to close.
     pub fn back(&mut self) -> bool {
-        if self.sheet.to > 0.0 {
+        if self.sheet.to > 0.0 && self.shelf {
+            self.act(Act::Shelf(false));
+        } else if self.sheet.to > 0.0 {
             self.act(Act::Settings(false));
         } else if self.tool.is_some() {
             self.act(Act::PanelBack);
@@ -1817,6 +1985,9 @@ mod tests {
         let old = br#"{"flash":"Off","pins":["Flash","Live"],"grid":true}"#;
         let p = Prefs::read(old).unwrap();
         assert_eq!((p.pins.clone(), p.layout, p.classic, p.grid, p.flash), (Prefs::default().pins, LAYOUT, false, true, Flash::Off));
+        // The best photos are the usual now, but who had it off keeps it off, and may choose less.
+        let hdr = |j: &str| Prefs::read(j.as_bytes()).unwrap().hdr;
+        assert_eq!([hdr(r#"{"hdr":1,"layout":1}"#), hdr(r#"{"hdr":0,"layout":1}"#), hdr(r#"{"hdr":1,"layout":2}"#), hdr("{}")], [2, 0, 1, 2]);
         // What the owner chooses from then on stays.
         let mine = Prefs { pins: vec![Tool::Grid], classic: true, ..p };
         assert_eq!(Prefs::read(&serde_json::to_vec(&mine).unwrap()), Some(mine));

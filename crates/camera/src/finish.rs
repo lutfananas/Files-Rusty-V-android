@@ -24,6 +24,25 @@ pub struct Look {
     pub contrast: f32,
     /// Also tell how the lights shine on a screen that goes beyond white.
     pub ultra: bool,
+    /// Takes its time for the finest detail.
+    pub finest: bool,
+    /// What an imported config asks for.
+    pub tune: crate::config::Tune,
+}
+
+impl Look {
+    /// The taste of the owner and of the config as one.
+    fn tuned(&self) -> Look {
+        let t = &self.tune;
+        Look {
+            sharp: (self.sharp + t.sharp).clamp(-1.0, 1.0),
+            smooth: (self.smooth + t.smooth).clamp(-1.0, 1.0),
+            contrast: (self.contrast + t.contrast).clamp(-1.0, 1.0),
+            shadows: self.shadows + t.shadows,
+            warm: self.warm + t.warm,
+            ..*self
+        }
+    }
 }
 
 type M3 = [[f32; 3]; 3];
@@ -232,7 +251,8 @@ fn needs(y: &Plane, look: &Look) -> (f32, f32) {
     // bright already.
     let goal = if look.night { 0.075 + 0.05 * (mean / 0.02).min(1.0) } else { 0.15 + 0.10 * (mean / 0.05).min(1.0) };
     let long = (goal / mean).clamp(1.0, if look.night { 40.0 } else { 14.0 }).max(0.5 / at(0.98).max(0.02)).min(if look.night { 40.0 } else { 16.0 });
-    let short = (0.55 / at(0.99)).clamp(0.6, long);
+    let short = (0.55 / at(0.99)).clamp(0.6, long) * look.tune.lights.exp2();
+    let long = long.min(short * look.tune.ratio).max(short);
     ((short * look.bright.exp2()).max(0.2), (long * (look.bright + look.shadows).exp2()).max(0.2))
 }
 /// Shots with different light are thought up from the one there is, and of each the well-lit
@@ -278,7 +298,7 @@ fn fuse(y: &Plane, short: f32, long: f32, look: &Look) -> Light {
     // The darkest spots become nearly black: that is what takes the haze away.
     let mut v: Vec<f32> = all.v.iter().copied().step_by(3).collect();
     v.sort_by(f32::total_cmp);
-    let black = (v[v.len() / 100] - 0.02).clamp(0.0, 0.09);
+    let black = ((v[v.len() / 100] - 0.005).clamp(0.0, 0.11) * look.tune.deep).min(0.16);
     let mean = v.iter().map(|v| tone(*v, black, 1.0, 0.5)).sum::<f32>() / v.len() as f32;
     // Few scenes should look darker than this as a whole, unless they are.
     let mid = if look.night { 0.30 } else { 0.46 };
@@ -289,7 +309,7 @@ fn fuse(y: &Plane, short: f32, long: f32, look: &Look) -> Light {
     } else {
         ((mid * (look.bright * 0.45).exp2()).clamp(0.05, 0.9), 0.62 * (-look.bright.max(0.0) * 0.5).exp2(), 1.15 * (-look.bright.min(0.0) * 0.8).exp2())
     };
-    let mid = mid * (look.shadows * 0.15).exp2();
+    let mid = (mid * (look.shadows * 0.15 + look.tune.bright * 0.45).exp2()).clamp(0.05, 0.9);
     Light { a, b, black, bend: (f32::ln(mid) / mean.clamp(0.02, 0.98).ln()).clamp(least, most) }
 }
 
@@ -321,23 +341,138 @@ fn lights(y: &Plane, l: &Light, turn: u8) -> Option<lumina::hdr::Map> {
     Some(lumina::hdr::Map { img: lumina::hdr::turned(Image { w: y.w as u32, h: y.h as u32, px }, turn), stops: SHINE })
 }
 
+/// How many times as strong detail becomes, from waves of two pixels to waves of sixteen; set so
+/// that the pictures of the HDR+ dataset have as much of it on every scale as Google's own.
+const STRONG: [f32; 4] = [3.1, 2.1, 1.35, 1.08];
+/// Part of the noise of a single pixel that is found in each of those: neighbours share some of it,
+/// as two of three colours were made up from them.
+const SPREAD: [f32; 4] = [0.68, 0.34, 0.16, 0.08];
+/// How far above the noise detail begins: lower and nights get rough, higher and they lose what
+/// can still be seen.
+const DOUBT: f32 = 0.7;
+/// Detail made stronger and noise made weaker, on every scale by itself.
+struct Fine {
+    gain: [f32; 4],
+    /// How far above the noise something has to be to count as detail, squared.
+    doubt: f32,
+}
+impl Fine {
+    fn new(look: &Look) -> Self {
+        // What was enlarged has its detail in wider waves, and none in the finest.
+        let up = look.zoom.max(1.0).log2();
+        let sharp = (look.sharp * 1.6).exp2();
+        let at = |k: f32| if k < -1.0 { 1.0 } else if k < 0.0 { 1.0 + (STRONG[0] - 1.0) * (1.0 + k) } else {
+            let (i, t) = ((k as usize).min(3), k.fract());
+            let next = STRONG.get(i + 1).copied().unwrap_or(1.0);
+            STRONG[i] + (next - STRONG[i]) * t
+        };
+        Fine { gain: std::array::from_fn(|k| 1.0 + (at(k as f32 - up) - 1.0) * sharp), doubt: DOUBT * (look.smooth * 3.0).exp2() }
+    }
+    /// `s`: rows of brightness, `w` wide; `grain`: how noisy each block of four by four is.
+    /// Also tells how sure it is, 0..1, that there is something to be seen at all.
+    fn of(&self, s: &[f32], w: usize, grain: &[f32], nw: usize) -> (Vec<f32>, Vec<f32>) {
+        let h = s.len() / w;
+        let mut sure = vec![0.0f32; s.len()];
+        let mut out = vec![0.0f32; s.len()];
+        let mut now = s.to_vec();
+        let (mut half, mut next) = (vec![0.0f32; s.len()], vec![0.0f32; s.len()]);
+        for k in 0..4 {
+            let d = 1usize << k;
+            wide(&now, &mut half, &mut next, w, h, d);
+            let least = (SPREAD[k] * SPREAD[k]) * self.doubt;
+            now.iter_mut().zip(&next).for_each(|(a, b)| *a -= b);
+            // How much goes on around a place, on this scale: of nine places, so that a single one
+            // cannot pass for detail.
+            for (o, s) in half.chunks_exact_mut(w).zip(now.chunks_exact(w)) {
+                let sq = |x: usize| s[x] * s[x];
+                for (x, o) in o.iter_mut().enumerate() {
+                    *o = sq(x.saturating_sub(d)) + sq(x) + sq((x + d).min(w - 1));
+                }
+            }
+            for y in 0..h {
+                let line = |y: usize| &half[y * w..][..w];
+                let (up, here, down) = (line(y.saturating_sub(d)), line(y), line((y + d).min(h - 1)));
+                let noise = &grain[(y / 4) * nw..][..nw];
+                let (row, sure, band) = (&mut out[y * w..][..w], &mut sure[y * w..][..w], &now[y * w..][..w]);
+                for x in 0..w {
+                    let all = up[x] + here[x] + down[x];
+                    let n = noise[x / 4] * noise[x / 4] * least;
+                    // One that stands alone is a speck, unless it is far too strong for that: a star.
+                    let own = band[x] * band[x];
+                    let e = if own > n * 80.0 { all / 9.0 } else { (all / 9.0).min((all - own) * (1.2 / 8.0)) };
+                    let real = ((e - n) / (e + n * 0.5 + 1e-9)).max(0.0);
+                    // A little of it stays: skies without any grain look painted.
+                    row[x] += band[x] * (real * self.gain[k] * (0.25 + 0.75 * real) + (1.0 - real) * 0.12);
+                    if k < 2 {
+                        sure[x] += real * 0.5;
+                    }
+                }
+            }
+            std::mem::swap(&mut now, &mut next);
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                // Never far beyond what is around, or edges get a glow.
+                let (mut lo, mut hi) = (s[i], s[i]);
+                for r in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    for v in &s[r * w + x.saturating_sub(1)..=r * w + (x + 1).min(w - 1)] {
+                        (lo, hi) = (lo.min(*v), hi.max(*v));
+                    }
+                }
+                let room = ((hi - lo) * 0.7).min(0.09);
+                out[i] = (out[i] + now[i]).clamp(lo - room, hi + room);
+            }
+        }
+        (out, sure)
+    }
+}
+/// `s` without its waves of up to `4 * d`: `half` is only a place to work in.
+fn wide(s: &[f32], half: &mut [f32], out: &mut [f32], w: usize, h: usize, d: usize) {
+    const K: [f32; 3] = [6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0];
+    for (o, s) in half.chunks_exact_mut(w).zip(s.chunks_exact(w)) {
+        let sum = |x: usize, l: usize, ll: usize, r: usize, rr: usize| s[x] * K[0] + (s[l] + s[r]) * K[1] + (s[ll] + s[rr]) * K[2];
+        let e = (2 * d).min(w / 2);
+        for x in (0..e).chain(w - e..w) {
+            o[x] = sum(x, x.saturating_sub(d), x.saturating_sub(2 * d), (x + d).min(w - 1), (x + 2 * d).min(w - 1));
+        }
+        let n = w - 2 * e;
+        if n > 0 && e == 2 * d {
+            let (a, b, c, f, g) = (&s[..n], &s[d..][..n], &s[2 * d..][..n], &s[3 * d..][..n], &s[4 * d..][..n]);
+            for (i, o) in o[e..][..n].iter_mut().enumerate() {
+                *o = c[i] * K[0] + (b[i] + f[i]) * K[1] + (a[i] + g[i]) * K[2];
+            }
+        }
+    }
+    for (y, o) in out.chunks_exact_mut(w).enumerate() {
+        let row = |y: usize| &half[y.min(h - 1) * w..][..w];
+        let (a, b, c, f, g) = (row(y.saturating_sub(2 * d)), row(y.saturating_sub(d)), row(y), row(y + d), row(y + 2 * d));
+        for (i, o) in o.iter_mut().enumerate() {
+            *o = c[i] * K[0] + (b[i] + f[i]) * K[1] + (a[i] + g[i]) * K[2];
+        }
+    }
+}
+
 /// Rows worked on at a time, and how many more are looked at on each side.
-const STRIP: usize = 64;
-const EDGE: usize = 12;
+const STRIP: usize = 128;
+const EDGE: usize = 32;
 
 /// `v`: the sensor's values above black, 0..1, row by row. `noise`: what is left of it, as in
 /// [`crate::plus::Burst::noise`].
 pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (Image, Option<lumina::hdr::Map>) {
     let (w, h) = (about.w & !1, about.h & !1);
     let full = about.w;
+    let look = &look.tuned();
+    let tune = &look.tune;
     // Which colour each photosite of a square has.
     let cfa = about.cfa();
     let warm = look.warm.clamp(-1.0, 1.0);
     let mut wb = about.neutral.map(|n| 1.0 / n.max(0.05));
     (wb[0], wb[2]) = (wb[0] * (warm * 0.35).exp2(), wb[2] * (-warm * 0.35).exp2());
+    wb.iter_mut().zip(tune.gain).for_each(|(w, g)| *w *= g);
     let least = wb[0].min(wb[1]).min(wb[2]);
     let wb = wb.map(|v| v / least);
-    let m = colours(about);
+    let m = tune.matrix.unwrap_or_else(|| colours(about));
 
     // Evenly lit and balanced. Where the sensor was full, all colours end at 1: white.
     v.par_chunks_exact_mut(full).enumerate().for_each(|(y, row)| {
@@ -357,8 +492,9 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
             *v = (*v * (a + (b - a) * (t - i as f32))).min(1.0);
         }
     });
-    calm(&mut v, full, w, h, &cfa, wb, noise.map(|n| n * (look.smooth * 3.0).exp2()));
+    calm(&mut v, full, w, h, &cfa, wb, noise.map(|n| n * (look.smooth * 3.0).exp2() * tune.specks));
 
+    let green = cfa.iter().position(|k| *k == 1).unwrap_or(1);
     let small = {
         let (sw, sh) = (w / SMALL, h / SMALL);
         Plane::of(sw, sh, |x, y| {
@@ -375,57 +511,83 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
     let (short, long) = needs(&small, look);
     let light = fuse(&small, short, long, look);
     let map = look.ultra.then(|| lights(&small, &light, about.turn as u8)).flatten();
-    // The smallest differences are noise rather than detail.
-    let (fine, strong) = (0.006 * (look.smooth * 2.0).exp2(), (look.sharp * 1.6).exp2());
     let bend = look.contrast.clamp(-1.0, 1.0) * 0.5 + 0.5;
+    let fine = Fine::new(look);
+    let (curved, coloured) = (tune.curved(), tune.colours());
+    // The noise of every colour, balanced as it is now.
+    let loud: [[f32; 2]; 3] = std::array::from_fn(|c| [noise[0] * wb[c], noise[1] * wb[c] * wb[c]]);
+    // How much every place was brightened against the dark corners of the lens, noise and all.
+    let lit = Plane::of(17, 13, |x, y| shade(about, x as f32 / 16.0, y as f32 / 12.0, about.plane(green)));
 
-    // What was enlarged has its detail in wider waves.
-    let ring = (look.zoom.round() as isize).clamp(1, 5);
-    let edge = 1.0 - 0.1 * (ring - 1) as f32;
     let mut px = vec![255u8; w * h * 4];
     px.par_chunks_mut(w * 4 * STRIP).enumerate().for_each(|(k, px)| {
         let rows = px.len() / (w * 4);
         let y0 = k * STRIP;
         let (top, end) = (y0.saturating_sub(EDGE) & !1, (y0 + rows + EDGE).min(h));
-        let mut rgb = demosaic(&v, full, w, h, top, end, &cfa);
+        let mut rgb = demosaic(&v, full, w, h, top, end, &cfa, &loud);
         // To the colours of screens, with the light of its surroundings.
         let mut shine = vec![0.0f32; rgb.len()];
+        // Goes on below black: there is noise on both sides of it, and it has to cancel out.
+        let below = tone(light.black + 0.02, light.black, light.bend, bend) / 0.02;
+        let shown = |l: f32| {
+            let e = if l < 0.0 { l * 12.92 } else { encode(l) };
+            if e < light.black + 0.02 { (e - light.black) * below } else { tone(e, light.black, light.bend, bend) }
+        };
+        // How far noise throws the brightness around, as it will be seen: for blocks of four.
+        let (nw, nh) = (w.div_ceil(4), (end - top).div_ceil(4));
+        let mut grain = vec![0.0f32; nw * nh];
+        // The brightness before anything was done to it, and how much brighter it became.
+        let mut plain = vec![[0.0f32; 2]; rgb.len()];
         for (i, c) in rgb.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w + top);
-            let mut o = by(&m, *c);
-            let l = luma(o).max(0.0);
-            // Colours no screen has lose strength, not their hue.
-            let low = o[0].min(o[1]).min(o[2]);
-            if low < 0.0 {
-                let t = l / (l - low).max(1e-6);
-                o.iter_mut().for_each(|v| *v = (l + (*v - l) * t).max(0.0));
-            }
+            let o = by(&m, *c);
+            let l = luma(o);
             let (sx, sy) = ((x as f32 + 0.5) / SMALL as f32 - 0.5, (y as f32 + 0.5) / SMALL as f32 - 0.5);
-            let g = (light.a.smooth(sx, sy) * (l + DARK).ln() + light.b.smooth(sx, sy)).exp().clamp(0.05, 64.0);
-            *c = o.map(|v| v * g);
-            shine[i] = tone(encode(luma(*c)), light.black, light.bend, bend);
+            let s = lit.smooth(x as f32 / w as f32 * 16.0, y as f32 / h as f32 * 12.0);
+            // What only noise makes brighter or darker is lit like its surroundings.
+            let around = small.smooth(sx, sy);
+            let var = (noise[0] * around * s + noise[1] * s * s).max(1e-12);
+            let off = l - around;
+            let seen = (around + off * (off * off / (off * off + var * 4.0))).max(0.0);
+            let g = (light.a.smooth(sx, sy) * (seen + DARK).ln() + light.b.smooth(sx, sy)).exp().clamp(0.05, 64.0);
+            *c = o;
+            plain[i] = [l, g];
+            shine[i] = shown(l * g);
+            if x % 4 == 1 && (y - top) % 4 == 1 {
+                let l = around.max(0.0);
+                grain[(y - top) / 4 * nw + x / 4] = (shown((l + var.sqrt()) * g) - shown(l * g)).abs();
+            }
         }
+        let (better, sure) = fine.of(&shine, w, &grain, nw);
         for y in 0..rows {
             let r = y0 - top + y;
             for x in 0..w {
                 let i = r * w + x;
-                let c = rgb[i];
-                let s = |dx: isize, dy: isize| {
-                    let (x, y) = ((x as isize + dx).clamp(0, w as isize - 1) as usize, (r as isize + dy).clamp(0, (end - top) as isize - 1) as usize);
-                    shine[y * w + x]
+                let want = better[i].clamp(0.0, 1.0);
+                let want = decode(if curved { tune.curve(want) } else { want });
+                let [l, g] = plain[i];
+                // Where all is noise, colour and brightness are those of a few pixels together.
+                let few = |f: &dyn Fn(usize) -> f32| {
+                    let (u, d) = (r.saturating_sub(2), (r + 2).min(end - top - 1));
+                    let (a, b) = (x.saturating_sub(2), (x + 2).min(w - 1));
+                    f(i) * 0.2 + (f(r * w + a) + f(r * w + b) + f(u * w + x) + f(d * w + x) + f(u * w + a) + f(u * w + b) + f(d * w + a) + f(d * w + b)) * 0.1
                 };
-                let here = shine[i];
-                let (n, f) = (ring, ring * 2);
-                // Two rings around it say what is fine detail here.
-                let near = (s(-n, 0) + s(n, 0) + s(0, -n) + s(0, n)) * 0.15 + (s(-n, -n) + s(n, -n) + s(-n, n) + s(n, n)) * 0.1;
-                let far = (s(-f, 0) + s(f, 0) + s(0, -f) + s(0, f)) * 0.15 + (s(-f, -f) + s(f, -f) + s(-f, f) + s(f, f)) * 0.1;
-                let core = |d: f32| d * (d.abs() / (d.abs() + fine));
-                let sharp = (core(here - near) * 1.5 + core(near - far) * 0.7) * edge.clamp(-0.15, 0.15) * strong;
-                let want = decode((here + sharp).clamp(0.0, 1.0));
-                let l = luma(c).max(1e-6);
+                let t = sure[i];
+                let own = if t < 0.98 { let l0 = few(&|i| plain[i][0]); l0 + (l - l0) * t } else { l };
+                let c: V3 = std::array::from_fn(|k| {
+                    let d = rgb[i][k] - l;
+                    if t < 0.98 { let d0 = few(&|i| rgb[i][k] - plain[i][0]); d0 + (d - d0) * t } else { d }
+                });
+                let c = if coloured { tune.colour(c) } else { c };
                 // The same light in less or more colour: towards white where it gets too bright.
-                let k = want / l;
-                let mut o = c.map(|v| want + (v * k - want) * 1.30);
+                let k = (want / own.max(1e-6)).min(g * 4.0);
+                let mut strong = 1.30;
+                // Colours no screen has lose strength, not their hue.
+                let low = c[0].min(c[1]).min(c[2]) * k;
+                if want + low * strong < 0.0 {
+                    strong = (want / -low).min(strong);
+                }
+                let mut o = c.map(|v| want + v * k * strong);
                 let most = o[0].max(o[1]).max(o[2]);
                 if most > 1.0 {
                     let t = (1.0 - want) / (most - want).max(1e-6);
@@ -488,8 +650,10 @@ fn calm(v: &mut [f32], full: usize, w: usize, h: usize, cfa: &[usize; 4], wb: V3
     }
 }
 /// The two missing colours of every photosite in rows `top..end`: green along the calmer way,
-/// the others by how they differ from green.
-fn demosaic(v: &[f32], full: usize, w: usize, h: usize, top: usize, end: usize, cfa: &[usize; 4]) -> Vec<V3> {
+/// the others by how they differ from green. `loud`: the noise of each colour; what it explains
+/// must not get from one colour into another.
+#[allow(clippy::too_many_arguments)]
+fn demosaic(v: &[f32], full: usize, w: usize, h: usize, top: usize, end: usize, cfa: &[usize; 4], loud: &[[f32; 2]; 3]) -> Vec<V3> {
     let at = |x: isize, y: isize| {
         // Mirrored at the borders, which keeps the pattern.
         let m = |i: isize, n: usize| { let n = n as isize; (if i < 0 { -i } else if i >= n { 2 * n - 2 - i } else { i }) as usize };
@@ -513,9 +677,12 @@ fn demosaic(v: &[f32], full: usize, w: usize, h: usize, top: usize, end: usize, 
             let (ll, rr, uu, dd) = (at(xi - 2, y), at(xi + 2, y), at(xi, y - 2), at(xi, y + 2));
             let gh = (l - r).abs() + (2.0 * c - ll - rr).abs() + 0.5 * ((at(xi - 3, y) - l).abs() + (at(xi + 3, y) - r).abs());
             let gv = (u - d).abs() + (2.0 * c - uu - dd).abs() + 0.5 * ((at(xi, y - 3) - u).abs() + (at(xi, y + 3) - d).abs());
-            let hor = (l + r) * 0.5 + (2.0 * c - ll - rr) * 0.25;
-            let ver = (u + d) * 0.5 + (2.0 * c - uu - dd) * 0.25;
-            let (a, b) = (1.0 / (gh * gh + 1e-7), 1.0 / (gv * gv + 1e-7));
+            let n = loud[cfa[own * 2 + (x & 1)]];
+            let var = n[0] * ((ll + rr + uu + dd) * 0.25).max(0.0) + n[1];
+            let more = |d: f32| d * (d * d / (d * d + var * 1.5 + 1e-12));
+            let hor = (l + r) * 0.5 + more((2.0 * c - ll - rr) * 0.25);
+            let ver = (u + d) * 0.5 + more((2.0 * c - uu - dd) * 0.25);
+            let (a, b) = (1.0 / (gh * gh + var * 6.0 + 1e-7), 1.0 / (gv * gv + var * 6.0 + 1e-7));
             let g = (hor * a + ver * b) / (a + b);
             // Never far beyond its neighbours.
             let (lo, hi) = (l.min(r).min(u).min(d), l.max(r).max(u).max(d));

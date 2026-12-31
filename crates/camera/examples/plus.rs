@@ -1,5 +1,7 @@
 //! Finishes bursts of the HDR+ dataset (hdrplusdata.org), to set the results beside Google's own.
-//! plus <folder with payload_N*.dng> <output.jpg>
+//! plus <folder with payload_N*.dng> <output.jpg> [how many] [zoom=2] [night] [dim=20]
+//! `dim` takes that much of the light away and adds the noise a phone has at ISO 4800; `clean`
+//! leaves the noise out, to compare with.
 use camera::dng::Raw;
 use camera::{finish, plus};
 use rawler::decoders::{RawDecodeParams, WellKnownIFD};
@@ -55,6 +57,17 @@ fn read(p: &Path) -> (Raw, [f32; 2]) {
     };
     (r, if n.len() > 1 { [n[0], n[1]] } else { [0.0; 2] })
 }
+const DARK: [f32; 2] = [5.3e-3, 4e-7];
+fn darken(px: &mut [u16], about: &Raw, dim: f32, noise: [f32; 2], seed: u32) {
+    let mut s = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut even = move || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; (s as f32 / u32::MAX as f32).clamp(1e-7, 1.0) };
+    let (b, span) = (about.black[0], about.white as f32 - about.black[0]);
+    for p in px {
+        let v = ((*p as f32 - b) / span / dim).max(0.0);
+        let n = (-2.0 * even().ln()).sqrt() * (even() * std::f32::consts::TAU).cos();
+        *p = (b + (v + n * (noise[0] * v + noise[1]).sqrt()) * span).round().clamp(0.0, about.white as f32) as u16;
+    }
+}
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
@@ -63,9 +76,15 @@ fn main() {
     files.sort();
     files.truncate(most);
     let mut all: Vec<_> = files.iter().map(|f| read(f)).collect();
-    let noise = all[0].1;
-    let shots: Vec<Vec<u16>> = all.iter_mut().map(|r| std::mem::take(&mut r.0.px)).collect();
+    let mut noise = all[0].1;
+    let mut shots: Vec<Vec<u16>> = all.iter_mut().map(|r| std::mem::take(&mut r.0.px)).collect();
     let mut about = all.swap_remove(0).0;
+    if let Some(dim) = a.iter().find_map(|a| a.strip_prefix("dim=")?.parse::<f32>().ok()) {
+        noise = if a.iter().any(|a| a == "clean") { [1e-6, 1e-9] } else { DARK };
+        // More of them than there are: the same view with other noise.
+        shots = (0..most).map(|i| shots[i % shots.len()].clone()).collect();
+        shots.iter_mut().enumerate().for_each(|(i, s)| darken(s, &about, dim, noise, i as u32 + 1));
+    }
     let s = std::fs::read(dir.join("lens_shading_map_N000.tiff")).unwrap();
     about.shade = Some((17, 13, s[8..8 + 17 * 13 * 16].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()));
     println!("{}x{} order {} black {:?} white {} noise {noise:?} guessed {:?}", about.w, about.h, about.order, about.black, about.white, plus::guess(&shots[0], about.w, about.h, about.black[0], about.white as f32));
@@ -82,10 +101,18 @@ fn main() {
     } else {
         plus::merge(&b)
     };
-    let n = shots.len() as f32;
-    println!("{n} merged onto {base} in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
+    let all = shots.len() as f32;
+    let n = if zoom > 1.0 && !plain { plus::worth(all) } else { all };
+    println!("{all} merged onto {base} in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
     let t = Instant::now();
-    let look = finish::Look { night: a.iter().any(|a| a == "night"), zoom: if plain { 1.0 } else { zoom }, ultra: true, ..Default::default() };
+    let tune = a.iter().find_map(|a| a.strip_prefix("config=")).map(|f| {
+        let c = camera::config::Config::read(&std::fs::read(f).unwrap()).unwrap();
+        let p = a.iter().find_map(|a| a.strip_prefix("profile=")?.parse().ok());
+        let (t, n) = c.tune(camera::config::Kind::Main, p, a.iter().any(|a| a == "sensor"));
+        println!("{n} of {} settings, profiles {:?}: {t:?}", c.settings(camera::config::Kind::Main, p), c.profiles());
+        t
+    }).unwrap_or_default();
+    let look = finish::Look { tune, night: a.iter().any(|a| a == "night"), zoom: if plain { 1.0 } else { zoom }, ultra: true, ..Default::default() };
     let (i, map) = finish::picture(&about, v, [noise[0] / n, noise[1] / n], &look);
     println!("finished in {:.0} ms", t.elapsed().as_secs_f32() * 1e3);
     let i = if plain && zoom > 1.0 {
@@ -106,5 +133,5 @@ fn main() {
         println!("light beyond white: {}x{}", m.img.w, m.img.h);
         std::fs::write(format!("{}.map.jpg", a[2]), lumina::meta::jpeg(&m.img, 95, None).unwrap()).unwrap();
     }
-    std::fs::write(&a[2], lumina::hdr::file(&i, None, map.as_ref().filter(|_| !plain), None).unwrap()).unwrap();
+    std::fs::write(&a[2], lumina::hdr::file(&i, None, map.as_ref().filter(|_| !plain), None, 97).unwrap()).unwrap();
 }
