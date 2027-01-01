@@ -72,6 +72,9 @@ fn darken(px: &mut [u16], about: &Raw, dim: f32, noise: [f32; 2], seed: u32) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
+    // The colours the app has unless told otherwise: warm=0.10 vivid=0.21.
+    let set = |n: &str| a.iter().find_map(|a| a.strip_prefix(n)?.strip_prefix('=')?.parse().ok()).unwrap_or(0.0f32);
+    let (warm, vivid) = (set("warm"), set("vivid"));
     if a[1].ends_with(".jpg") {
         // A finished picture as if a sensor had seen it: only to look at light and colours.
         let i = lumina::meta::unjpeg(&std::fs::read(dir).unwrap()).unwrap();
@@ -80,7 +83,7 @@ fn main() {
         let v = (0..w * h).map(|k| { let (x, y) = (k % w, k / w); dec(i.px[(y * i.w as usize + x) * 4 + [0, 1, 1, 2][(y & 1) * 2 + (x & 1)]]) }).collect();
         let about = Raw { w, h, white: 1, neutral: [1.0; 3], ..Default::default() };
         let mean = a.iter().find_map(|a| a.strip_prefix("phone=")?.parse().ok()).unwrap_or(0.0);
-        let (i, _) = finish::picture(&about, v, [2e-4, 1e-7], &finish::Look { mean, ..Default::default() });
+        let (i, _) = finish::picture(&about, v, [2e-4, 1e-7], &finish::Look { mean, warm, vivid, ..Default::default() });
         std::fs::write(&a[2], lumina::meta::jpeg(&i, 95, None).unwrap()).unwrap();
         return;
     }
@@ -113,7 +116,7 @@ fn main() {
         // All the way a photo goes on the phone, with a preview as bright as that.
         let r = camera::series::Raws { about, shots, noise, zoom: 1.0, kind: Default::default(), mirror: false };
         let t = Instant::now();
-        let d = camera::series::finish(r, &finish::Look { mean, finest: true, ultra: true, ..Default::default() }, false).unwrap();
+        let d = camera::series::finish(r, &finish::Look { mean, warm, vivid, finest: true, ultra: true, ..Default::default() }, false).unwrap();
         println!("{:.0} ms", t.elapsed().as_secs_f32() * 1e3);
         std::fs::write(&a[2], lumina::meta::jpeg(&d.img, 95, None).unwrap()).unwrap();
         return;

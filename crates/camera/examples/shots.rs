@@ -648,7 +648,7 @@ fn main() {
         p.app.act_for_tests(Act::Panel);
         p.run(1.0);
         p.shot("plus-panel");
-        for (t, n) in [(Tool::Hdr, "hdr"), (Tool::Shadows, "shadows"), (Tool::Warmth, "warmth"), (Tool::Motion, "motion"), (Tool::Iso, "iso"), (Tool::Shutter, "shutter"), (Tool::Focus, "focus"), (Tool::Sharp, "sharp"), (Tool::Smooth, "smooth"), (Tool::Contrast, "contrast")] {
+        for (t, n) in [(Tool::Hdr, "hdr"), (Tool::Shadows, "shadows"), (Tool::Warmth, "warmth"), (Tool::Vivid, "vivid"), (Tool::Motion, "motion"), (Tool::Iso, "iso"), (Tool::Shutter, "shutter"), (Tool::Focus, "focus"), (Tool::Sharp, "sharp"), (Tool::Smooth, "smooth"), (Tool::Contrast, "contrast")] {
             p.app.act_for_tests(Act::Tool(t));
             p.run(0.8);
             if !matches!(t, Tool::Hdr | Tool::Motion) {

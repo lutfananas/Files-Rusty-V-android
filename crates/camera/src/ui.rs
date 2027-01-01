@@ -47,6 +47,7 @@ pub(crate) fn tool_icon(t: Tool) -> &'static str {
         Tool::Hdr => "photo",
         Tool::Shadows => "circle_lefthalf_fill",
         Tool::Warmth => "thermometer",
+        Tool::Vivid => "drop_fill",
         Tool::Motion => "wind",
         Tool::Iso => "sun_max",
         Tool::Shutter => "timer",
@@ -78,6 +79,7 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Hdr => "HDR+",
         Tool::Shadows => tr("SHADOWS", "BAYANGAN"),
         Tool::Warmth => tr("WARMTH", "KEHANGATAN"),
+        Tool::Vivid => tr("SATURATION", "SATURASI"),
         Tool::Motion => tr("MOTION", "GERAK"),
         Tool::Iso => "ISO",
         Tool::Shutter => tr("SHUTTER", "RANA"),
@@ -119,8 +121,8 @@ impl App {
         // Only for cameras that show what their sensor saw.
         let own = |t: &Tool| !matches!(t, Tool::Hdr | Tool::Motion | Tool::Iso | Tool::Shutter | Tool::Focus | Tool::Sharp | Tool::Smooth) || self.lens_now().is_some_and(|l| l.sensor.is_some());
         let v = match self.mode {
-            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Motion, Tool::AddMe, Tool::Depth, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
-            Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Styles, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Grid, Tool::Level],
+            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Vivid, Tool::Styles, Tool::Motion, Tool::AddMe, Tool::Depth, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
+            Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Vivid, Tool::Styles, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Grid, Tool::Level],
             Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
             Mode::Sphere => vec![Tool::Exposure, Tool::Level],
             Mode::Video => vec![Tool::Flash, Tool::Size, Tool::Exposure, Tool::Steady, Tool::Glide, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Grid],
@@ -152,7 +154,8 @@ impl App {
             Tool::Classic => p.classic,
             Tool::Hdr => p.hdr > 1,
             Tool::Shadows => self.shadows != 0.0,
-            Tool::Warmth => self.warm != 0.0,
+            Tool::Warmth => p.warm != 0.0,
+            Tool::Vivid => p.vivid != 0.0,
             Tool::Motion => matches!(self.motion, 1 | 2),
             Tool::Iso => self.pro[0] >= 0.5,
             Tool::Shutter => self.pro[1] >= 0.5,
@@ -285,7 +288,7 @@ impl App {
                     self.slash(x, y, size, c);
                 }
             }
-            Tool::Shadows | Tool::Warmth | Tool::Sharp | Tool::Smooth | Tool::Contrast if self.lit(t) => {
+            Tool::Shadows | Tool::Warmth | Tool::Vivid | Tool::Sharp | Tool::Smooth | Tool::Contrast if self.lit(t) => {
                 let v = *self.value(t);
                 self.word(&format!("{:+.0}", v * 100.0), x, y, size * 0.56, 600, c);
             }
@@ -1132,7 +1135,7 @@ impl App {
                 let v = self.prefs.depth;
                 self.ruler(Slider::Depth, r, v * 26.0, 10.0, (1, 26), &format!("ƒ{:.1}", stop(v)));
             }
-            Tool::Shadows | Tool::Warmth | Tool::Sharp | Tool::Smooth | Tool::Contrast => {
+            Tool::Shadows | Tool::Warmth | Tool::Vivid | Tool::Sharp | Tool::Smooth | Tool::Contrast => {
                 let v = *self.value(t);
                 self.ruler(Slider::Of(t), r, v * 14.0, 10.0, (-14, 14), &format!("{:+.0}", v * 100.0));
             }

@@ -11,6 +11,8 @@ pub struct Look {
     pub shadows: f32,
     /// Warmer above, cooler below.
     pub warm: f32,
+    /// Stronger colours above, weaker below, by the measure of the photo editor; so is `warm`.
+    pub vivid: f32,
     /// A night stays a night, but may be lifted much further.
     pub night: bool,
     /// Enlarged so many times already; 0 counts as 1.
@@ -597,9 +599,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
     let tune = &look.tune;
     // Which colour each photosite of a square has.
     let cfa = about.cfa();
-    let warm = look.warm.clamp(-1.0, 1.0);
     let mut wb = about.neutral.map(|n| 1.0 / n.max(0.05));
-    (wb[0], wb[2]) = (wb[0] * (warm * 0.35).exp2(), wb[2] * (-warm * 0.35).exp2());
     wb.iter_mut().zip(tune.gain).for_each(|(w, g)| *w *= g);
     let least = wb[0].min(wb[1]).min(wb[2]);
     let wb = wb.map(|v| v / least);
@@ -643,6 +643,11 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
     }).collect();
     // Where the sensor was full it stays white.
     let tint = if look.night { [1.0; 3] } else { cast(&tiny) };
+    // Warmth is a matter of taste and comes last, or it would be taken for a cast.
+    let warm = look.warm.clamp(-1.0, 1.0);
+    let taste = [0.34, 0.03, -0.52].map(|k| (warm * k).exp2());
+    let even = luma(taste);
+    let tint: V3 = std::array::from_fn(|k| tint[k] * taste[k] / even);
     let untint = |c: V3, full: f32| -> V3 { let t = step(full, 0.80, 0.99); std::array::from_fn(|k| c[k] * (tint[k] + (1.0 - tint[k]) * t)) };
     tiny.par_iter_mut().for_each(|c| *c = untint(*c, luma(*c)));
     let small = Plane { w: sw, h: sh, v: tiny.iter().map(|c| luma(*c).max(0.0)).collect() };
@@ -654,6 +659,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
     // What is lifted a lot needs deeper shade next to it.
     let bend = look.contrast.clamp(-1.0, 1.0) * 0.5 + 0.5 + if look.night { 0.0 } else { (1.0 - light.bend).clamp(0.0, 0.5) * 1.35 };
     let fine = Fine::new(look, noise[0]);
+    let vivid = 1.0 + look.vivid.clamp(-1.0, 1.0) * if look.vivid > 0.0 { 0.85 } else { 1.0 };
     let (curved, coloured) = (tune.curved(), tune.colours());
     // The noise of every colour, balanced as it is now.
     let loud: [[f32; 2]; 3] = std::array::from_fn(|c| [noise[0] * wb[c], noise[1] * wb[c] * wb[c]]);
@@ -742,7 +748,7 @@ pub fn picture(about: &Raw, mut v: Vec<f32>, noise: [f32; 2], look: &Look) -> (I
                 // And what is strong already needs no help: faces by lamplight, meadows in the sun.
                 let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
                 let much = ((hi - lo) / (hi + now).max(1e-6)).clamp(0.0, 1.0);
-                let mut strong = (1.42 - 0.34 * much) * (0.45 + 0.55 * step(better[i], 0.04, 0.22));
+                let mut strong = vivid * (1.42 - 0.34 * much) * (0.45 + 0.55 * step(better[i], 0.04, 0.22));
                 // Colours no screen has lose strength, not their hue.
                 let low = c[0].min(c[1]).min(c[2]) * k;
                 if want + low * strong < 0.0 {
@@ -928,6 +934,23 @@ mod tests {
                 assert!(v.windows(2).all(|p| p[1] >= p[0] - 1e-5) && (v[500] - 1.0).abs() < 1e-4, "{bend} {deep}");
             }
         }
+    }
+    #[test]
+    fn taste_makes_colours_warmer_and_stronger() {
+        let about = Raw { w: 256, h: 256, white: 1, neutral: [1.0; 3], ..Default::default() };
+        let cfa = about.cfa();
+        // A grey wall next to a red one, lit so that neither end of the range is near.
+        let of = |x: usize, c: usize| if x < 128 { 0.25 } else { [0.32, 0.20, 0.18][c] };
+        let v: Vec<f32> = (0..256 * 256).map(|i| of(i % 256, cfa[(i / 256 % 2) * 2 + i % 2])).collect();
+        let at = |warm: f32, vivid: f32, x: usize| {
+            let (i, _) = picture(&about, v.clone(), [1e-6, 1e-8], &Look { mean: 0.45, warm, vivid, ..Default::default() });
+            let p = &i.px[(128 * i.w as usize + x) * 4..][..3];
+            [p[0] as i32, p[1] as i32, p[2] as i32]
+        };
+        let (grey, warm, cool) = (at(0.0, 0.0, 64), at(0.10, 0.21, 64), at(-0.10, 0.0, 64));
+        assert!((grey[0] - grey[2]).abs() < 5 && warm[0] - warm[2] > grey[0] - grey[2] + 4 && cool[0] < cool[2], "{grey:?} {warm:?} {cool:?}");
+        let (plain, strong) = (at(0.0, 0.0, 192), at(0.0, 0.21, 192));
+        assert!(strong[0] - strong[1] > plain[0] - plain[1] + 3, "{plain:?} {strong:?}");
     }
     #[test]
     fn strays_go_and_stars_and_edges_stay() {

@@ -50,6 +50,7 @@ pub enum Tool {
     Sharp,
     Smooth,
     Contrast,
+    Vivid,
     /// A slow, calm sweep over a place, at half the speed.
     Glide,
     /// Two photos by two people become one of all.
@@ -92,6 +93,9 @@ pub struct Prefs {
     pub sharp: f32,
     pub smooth: f32,
     pub contrast: f32,
+    /// How much stronger and warmer the colours of photos are than they were; films stay as they are.
+    pub vivid: f32,
+    pub warm: f32,
     /// Name of the config in use, if any, and the profile chosen in it instead of its own.
     pub config: String,
     pub profile: Option<u32>,
@@ -153,6 +157,8 @@ impl Default for Prefs {
             sharp: 0.0,
             smooth: 0.0,
             contrast: 0.0,
+            vivid: 0.21,
+            warm: 0.10,
             config: String::new(),
             profile: None,
             sensor: false,
@@ -363,9 +369,8 @@ pub struct App {
     pub(crate) level: Option<f32>,
     was_level: bool,
     pub(crate) ev: f32,
-    /// How much the dark parts are lifted and how warm the light looks, -1 to 1.
+    /// How much the dark parts are lifted, -1 to 1.
     pub(crate) shadows: f32,
-    pub(crate) warm: f32,
     /// ISO, time and distance set by hand, in steps of the ruler; 0 is automatic.
     pub(crate) pro: [f32; 3],
     /// The light (ISO × seconds) and the brightness on screen when the camera last chose itself.
@@ -513,7 +518,6 @@ impl App {
             was_level: false,
             ev: 0.0,
             shadows: 0.0,
-            warm: 0.0,
             pro: [0.0; 3],
             metered: (0.0, 0.0),
             glide: false,
@@ -771,10 +775,12 @@ impl App {
             let t = self.tune();
             let mut set = |a: Adj, v: f32| r.adj[a as usize] = v.clamp(-1.0, 1.0);
             set(Adj::Shadows, (self.shadows + t.shadows) * 0.6);
-            set(Adj::Warmth, (self.warm + t.warm) * 0.6);
+            // A sphere is put together without them.
+            let taste = (self.mode != Mode::Sphere) as u8 as f32;
+            set(Adj::Warmth, p.warm * taste + t.warm);
             set(Adj::Contrast, (p.contrast + t.contrast) * 0.5 + (t.steep - 1.0) * 0.5 + (t.deep - 1.0) * 0.15);
             set(Adj::Brightness, t.bright * 0.3 + t.add - (t.gamma - 1.0) * 0.4);
-            set(Adj::Saturation, t.strong - 1.0);
+            set(Adj::Saturation, t.strong - 1.0 + p.vivid * taste);
         }
         r
     }
@@ -993,7 +999,7 @@ impl App {
                     }
                     self.going = None;
                     let night = shot.jpegs.len() > 1;
-                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.warm, mean: self.mean, sharp: self.prefs.sharp, smooth: self.prefs.smooth, contrast: self.prefs.contrast, ultra: self.prefs.ultra, finest: self.prefs.hdr > 1, tune: self.tune(), ..Default::default() };
+                    let look = finish::Look { bright: self.ev, shadows: self.shadows, warm: self.prefs.warm, vivid: self.prefs.vivid, mean: self.mean, sharp: self.prefs.sharp, smooth: self.prefs.smooth, contrast: self.prefs.contrast, ultra: self.prefs.ultra, finest: self.prefs.hdr > 1, tune: self.tune(), ..Default::default() };
                     let mut recipe = self.recipe();
                     recipe.adj[Adj::Sharpness as usize] = (self.prefs.sharp + look.tune.sharp).clamp(-1.0, 1.0) * 0.6;
                     recipe.adj[Adj::Noise as usize] = (self.prefs.smooth + look.tune.smooth).clamp(0.0, 1.0) * 0.6;
@@ -1234,7 +1240,7 @@ impl App {
         self.mode = m;
         self.prefs.mode = m;
         (self.torch, self.focus, self.lock, self.ev) = (false, None, false, 0.0);
-        (self.shadows, self.warm, self.motion, self.pro, self.glide, self.add) = (0.0, 0.0, 0, [0.0; 3], false, Add::Off);
+        (self.shadows, self.motion, self.pro, self.glide, self.add) = (0.0, 0, [0.0; 3], false, Add::Off);
         (self.pano, self.sphere, self.due) = (None, None, None);
         if m == Mode::Sphere {
             // The whole of the main lens.
@@ -1709,7 +1715,8 @@ impl App {
     /// The value behind a tool with a ruler.
     pub(crate) fn value(&mut self, t: Tool) -> &mut f32 {
         match t {
-            Tool::Warmth => &mut self.warm,
+            Tool::Warmth => &mut self.prefs.warm,
+            Tool::Vivid => &mut self.prefs.vivid,
             Tool::Iso => &mut self.pro[0],
             Tool::Shutter => &mut self.pro[1],
             Tool::Focus => &mut self.pro[2],
@@ -1994,8 +2001,10 @@ mod tests {
         // The best photos are the usual now, but who had it off keeps it off, and may choose less.
         let hdr = |j: &str| Prefs::read(j.as_bytes()).unwrap().hdr;
         assert_eq!([hdr(r#"{"hdr":1,"layout":1}"#), hdr(r#"{"hdr":0,"layout":1}"#), hdr(r#"{"hdr":1,"layout":2}"#), hdr("{}")], [2, 0, 1, 2]);
+        // Colours as the owner likes them, also where nothing was chosen before.
+        assert_eq!((p.vivid, p.warm), (0.21, 0.10));
         // What the owner chooses from then on stays.
-        let mine = Prefs { pins: vec![Tool::Grid], classic: true, ..p };
+        let mine = Prefs { pins: vec![Tool::Grid], classic: true, vivid: 0.0, warm: -0.3, ..p };
         assert_eq!(Prefs::read(&serde_json::to_vec(&mine).unwrap()), Some(mine));
     }
 }
