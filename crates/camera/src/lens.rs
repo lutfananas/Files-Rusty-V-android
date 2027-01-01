@@ -289,20 +289,17 @@ const AS_XIAOMI: Asked = (Some(XIAOMI_WHOLE), Some(XIAOMI_APP), XIAOMI_WHOLE);
 const BY_HAND: Asked = (Some(XIAOMI_HAND), Some(XIAOMI_APP), XIAOMI_HAND);
 const KIND_ONLY: Asked = (None, None, XIAOMI_WHOLE);
 const USUAL: Asked = (None, None, 0);
-/// Previews, uncompressed, as a guest. Xiaomi's app always has two previews.
-const WHOLE: [(Asked, Show, bool, bool); 12] = [
-    (AS_XIAOMI, Show::Both, false, true),
-    (AS_XIAOMI, Show::Both, true, true),
-    (AS_XIAOMI, Show::Both, false, false),
-    (AS_XIAOMI, Show::Both, true, false),
-    (KIND_ONLY, Show::Both, false, true),
+/// Previews, uncompressed, as a guest. Xiaomi's app always has two previews. As a guest under its
+/// own name comes first: as Xiaomi's app the picture may go to a camera only that app can open.
+const WHOLE: [(Asked, Show, bool, bool); 8] = [
     (KIND_ONLY, Show::Both, true, true),
-    (BY_HAND, Show::Both, false, true),
+    (AS_XIAOMI, Show::Both, true, true),
+    (KIND_ONLY, Show::Both, false, true),
+    (AS_XIAOMI, Show::Both, false, true),
     (BY_HAND, Show::Both, true, true),
-    (AS_XIAOMI, Show::Plain, false, true),
-    (AS_XIAOMI, Show::Plain, true, true),
+    (AS_XIAOMI, Show::Both, true, false),
+    (USUAL, Show::Both, true, false),
     (USUAL, Show::Both, false, false),
-    (USUAL, Show::Plain, true, false),
 ];
 /// The ways to every photosite through this door, as [`ways`].
 pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
@@ -311,6 +308,19 @@ pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)
         v[..=i].rotate_right(1);
     }
     v
+}
+/// Xiaomi's driver goes by the place of an output to see what it is for: only the second is the
+/// photo, another one for the processor is for reading QR codes, or, in the second place, makes a
+/// photo of each picture of the preview. The NDK puts them in the order of their addresses, which
+/// is a matter of luck. Given the addresses of several of each kind, finds one of each so that they
+/// rise in the order of the kinds.
+pub fn rising(kinds: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let mut last = 0;
+    kinds.iter().map(|k| {
+        let (i, a) = k.iter().enumerate().filter(|a| *a.1 > last).min_by_key(|a| a.1)?;
+        last = *a;
+        Some(i)
+    }).collect()
 }
 /// Questions to a driver that refused all of [`wholes`]: what is it that it does not like? Their
 /// answers only go to the log. The last part says whether there is a picture, of the usual size.
@@ -464,7 +474,7 @@ pub(crate) mod tests {
     #[test]
     fn every_photosite_is_asked_for_in_turns() {
         let all = wholes(1, (true, true), "");
-        assert_eq!(all.len(), 12);
+        assert_eq!(all.len(), 8);
         // What only the driver may call them: one of them stops the camera for every app.
         let kinds: Vec<i32> = all.iter().map(|w| w.1.kind).chain(doubts(1, (true, true)).iter().map(|d| d.2.kind)).collect();
         assert!(kinds.iter().all(|k| *k == 0 || (0x9000..0x9010).contains(k)), "{kinds:x?}");
@@ -474,11 +484,20 @@ pub(crate) mod tests {
         // What worked before comes first, and nothing is lost.
         let best = format!("{:?}", all[4]);
         let again = wholes(1, (true, true), &best);
-        assert_eq!((again[0], again.len()), (all[4], 12));
+        assert_eq!((again[0], again.len()), (all[4], 8));
         assert_eq!(again[1], all[0]);
         // Without the maker's settings only the plain ways are left.
         assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
         assert!(doubts(1, (false, false)).iter().all(|d| d.1.name.is_none() && d.1.usage.is_none()));
+    }
+    #[test]
+    fn outputs_are_picked_in_rising_order() {
+        assert_eq!(rising(&[vec![30], vec![20], vec![10]]), None);
+        assert_eq!(rising(&[vec![30, 5], vec![20, 40], vec![10, 25]]), Some(vec![1, 0, 1]));
+        // The lowest that will do, so that there is room for those to come.
+        assert_eq!(rising(&[vec![9, 3, 6], vec![8, 4], vec![5]]), Some(vec![1, 1, 0]));
+        assert_eq!(rising(&[vec![7], vec![7]]), None);
+        assert_eq!(rising(&[vec![7]]), Some(vec![0]));
     }
     #[test]
     fn only_the_right_message_gets_another_kind() {

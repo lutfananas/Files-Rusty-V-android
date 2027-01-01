@@ -161,9 +161,11 @@ that app, neither code nor models.
 * **50 MP** (Photo, main lens, 1×): every photosite by itself instead of four joined. Xiaomi drivers list the size apart
   from Android's, and want their own kind of session (0x9004, "SuperHD" in the phone's `mivivendorstreamconfig.json`; the
   0x80F3 next to it is only for the driver itself), for which the NDK has no word: `session.rs` writes it into the message to
-  the camera service. Up to 12 ways are tried, each with a test picture, and the one that worked is kept: with a second preview
-  in the maker's own layout, as its camera app has it, or with the picture uncompressed (`still::packed` makes the JPEG). A
-  driver that crashes over one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to
+  the camera service. That driver goes by the place of an output to see what it is for: preview for the screen, photo, pictures
+  for the processor. The NDK sorts them by address, so `lined` makes buffers until the addresses rise in that order; in any
+  other, the photo never comes, or each picture of the preview is taken for one. Up to 8 ways are tried, each with a test
+  picture, and the one that worked is kept: as another app or under Xiaomi's name, with the picture uncompressed
+  (`still::packed` makes the JPEG) or as a JPEG. A driver that crashes over one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to
   write into the log what the driver does not like. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
   It is for good light: in the dark the merged 12 MP are cleaner.
 
