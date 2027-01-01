@@ -17,6 +17,7 @@ pub mod rig;
 pub mod sphere;
 pub mod still;
 mod ui;
+pub mod whole;
 mod work;
 pub use app::{Act, App, Prefs, Tool};
 pub use eyes::read;

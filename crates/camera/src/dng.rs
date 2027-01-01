@@ -86,6 +86,23 @@ fn directory(mut tags: Vec<Tag>, at: usize) -> Vec<u8> {
     out
 }
 
+/// How it was taken.
+fn exposure(r: &Raw) -> Vec<Tag> {
+    vec![
+        (33434, 5, 1, if r.seconds >= 0.5 { ratio(&[r.seconds], 1000.0) } else { [1u32.to_le_bytes(), ((1.0 / r.seconds.max(1e-6)).round() as u32).to_le_bytes()].concat() }),
+        (33437, 5, 1, ratio(&[r.aperture], 100.0)),
+        (34855, SHORT, 1, l16(&[r.iso])),
+        text(36867, &r.taken),
+        (37386, 5, 1, ratio(&[r.focal], 1000.0)),
+    ]
+}
+/// The same for a JPEG file made from it, upright: what goes into its first segment.
+pub fn notes(r: &Raw) -> Vec<u8> {
+    let head = |at: u32| directory(vec![text(271, &r.make), text(272, &r.model), (274, SHORT, 1, l16(&[1])), text(305, "Lumina Camera"), text(306, &r.taken), (34665, LONG, 1, l32(&[at]))], 8);
+    let at = 8 + head(0).len();
+    [b"Exif\0\0II*\0\x08\0\0\0".to_vec(), head(at as u32), directory(exposure(r), at)].concat()
+}
+
 pub fn write(r: &Raw) -> Vec<u8> {
     let start = 8;
     let bytes = r.px.len() * 2;
@@ -150,15 +167,8 @@ pub fn write(r: &Raw) -> Vec<u8> {
         }
         tags.push((51009, 7, o.len() as u32, o));
     }
-    let exif: Vec<Tag> = vec![
-        (33434, 5, 1, if r.seconds >= 0.5 { ratio(&[r.seconds], 1000.0) } else { [1u32.to_le_bytes(), ((1.0 / r.seconds.max(1e-6)).round() as u32).to_le_bytes()].concat() }),
-        (33437, 5, 1, ratio(&[r.aperture], 100.0)),
-        (34855, SHORT, 1, l16(&[r.iso])),
-        text(36867, &r.taken),
-        (37386, 5, 1, ratio(&[r.focal], 1000.0)),
-    ];
     let exif_at = start + bytes;
-    let exif = directory(exif, exif_at);
+    let exif = directory(exposure(r), exif_at);
     let main_at = exif_at + exif.len();
     tags.push((34665, LONG, 1, l32(&[exif_at as u32])));
     let mut out = Vec::with_capacity(main_at + 40_000);
@@ -195,5 +205,15 @@ pub(crate) mod tests {
         let c = &i.px[(i.h / 2 * i.w + i.w / 2) as usize * 4..][..3];
         let (a, b) = (c.iter().min().unwrap(), c.iter().max().unwrap());
         assert!(b - a < 8 && *a > 40, "{c:?}");
+    }
+    #[test]
+    fn a_finished_file_says_how_it_was_taken() {
+        let r = Raw { iso: 100, seconds: 1.0 / 250.0, make: "Lumina".into(), model: "Test".into(), taken: "2026:12:30 17:15:02".into(), ..grey(64, 64, 6) };
+        let i = lumina::gfx::Image { w: 64, h: 64, px: vec![90; 64 * 64 * 4] };
+        let d = lumina::meta::jpeg(&i, 90, Some(&notes(&r))).unwrap();
+        assert_eq!(lumina::meta::orientation(&d), 1);
+        let back = lumina::meta::exif_for_copy(&d).expect("readable");
+        let has = |s: &[u8]| back.windows(s.len()).any(|w| w == s);
+        assert!(has(b"2026:12:30 17:15:02") && has(b"Test\0") && has(&[250, 0, 0, 0]));
     }
 }

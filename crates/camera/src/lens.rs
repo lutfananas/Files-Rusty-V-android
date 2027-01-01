@@ -260,14 +260,31 @@ pub enum Show {
     /// next to it. So do the makers' apps, with one of the two for finding faces and scenes.
     Both,
 }
+/// In which form the picture arrives.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Comes {
+    /// Packed by the camera.
+    Jpeg,
+    /// As the camera's own chip finished it, without compression. Becomes a JPEG here.
+    Loose,
+    /// As the sensor saw it, and everything else is done here; next to one of the first kind, which
+    /// is thrown away.
+    RawToo,
+    /// The same without the other one.
+    Raw,
+}
+impl Comes {
+    pub fn raw(self) -> bool {
+        matches!(self, Comes::RawToo | Comes::Raw)
+    }
+}
 /// What is asked for on top of a [`Way`] to get every photosite of a sensor.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Whole {
     /// The maker's own kind of session; 0 is the usual one.
     pub kind: i32,
     pub show: Show,
-    /// The picture comes without compression, and becomes a JPEG here.
-    pub loose: bool,
+    pub comes: Comes,
     /// Says that this is not the maker's app, so that the picture comes through the session itself.
     pub guest: bool,
 }
@@ -276,12 +293,15 @@ pub struct Whole {
 pub const COMPUTE: u64 = 1 << 20;
 /// Xiaomi's kinds of session as an app has to ask for them, "VendorOpMode" in the phone's
 /// mivivendorstreamconfig.json: "SuperHD", with which its camera app takes 50 megapixels, the same
-/// with settings by hand, and "Single" for one lens at the usual size. Those next to them in that
-/// file, 0x80f3 and 0x8005, are only for the driver itself: asked for with the first, it passes
-/// everything on to the chip's own driver, which has no such size; the second makes it crash.
+/// with settings by hand, "ManualHdRaw", which has raw pictures of that size and nothing else, and
+/// "Single" for one lens at the usual size. Asked for with 0x80f3 or 0x900a, the driver passes
+/// everything on to the chip's own one; that has no finished pictures of this size, but may have raw
+/// ones. 0x8005 is only for the driver itself and makes it crash.
 const XIAOMI_WHOLE: i32 = 0x9004;
 const XIAOMI_HAND: i32 = 0x9007;
 const XIAOMI_ONE: i32 = 0x9005;
+const XIAOMI_RAW: i32 = 0x900e;
+const XIAOMI_PAST: [i32; 2] = [0x80f3, 0x900a];
 const XIAOMI_APP: &str = "com.android.camera\0";
 /// Its number, the app's name, kind of session: the likeliest first.
 type Asked = (Option<i32>, Option<&'static str>, i32);
@@ -289,21 +309,29 @@ const AS_XIAOMI: Asked = (Some(XIAOMI_WHOLE), Some(XIAOMI_APP), XIAOMI_WHOLE);
 const BY_HAND: Asked = (Some(XIAOMI_HAND), Some(XIAOMI_APP), XIAOMI_HAND);
 const KIND_ONLY: Asked = (None, None, XIAOMI_WHOLE);
 const USUAL: Asked = (None, None, 0);
-/// Previews, uncompressed, as a guest. Xiaomi's app always has two previews. As a guest under its
-/// own name comes first: as Xiaomi's app the picture may go to a camera only that app can open.
-const WHOLE: [(Asked, Show, bool, bool); 8] = [
-    (KIND_ONLY, Show::Both, true, true),
-    (AS_XIAOMI, Show::Both, true, true),
-    (KIND_ONLY, Show::Both, false, true),
-    (AS_XIAOMI, Show::Both, false, true),
-    (BY_HAND, Show::Both, true, true),
-    (AS_XIAOMI, Show::Both, true, false),
-    (USUAL, Show::Both, true, false),
-    (USUAL, Show::Both, false, false),
+/// Previews, the picture, as a guest. Xiaomi's app always has two previews.
+///
+/// Raw comes first. To an app that is not its maker's the driver gives no finished picture: it copies
+/// the preview into that buffer, and sends the photo to a camera that only the system may open. Only
+/// guests are treated better, and Android keeps the mark of a guest to itself, as the driver forgot to
+/// list it. What the sensor saw is not copied from anywhere.
+const WHOLE: [(Asked, Show, Comes, bool); 12] = [
+    ((None, None, XIAOMI_RAW), Show::Both, Comes::RawToo, true),
+    (KIND_ONLY, Show::Both, Comes::RawToo, true),
+    ((None, None, XIAOMI_RAW), Show::Both, Comes::Raw, true),
+    (KIND_ONLY, Show::Both, Comes::Raw, true),
+    ((None, None, XIAOMI_PAST[0]), Show::Both, Comes::Raw, true),
+    ((None, None, XIAOMI_PAST[1]), Show::Both, Comes::Raw, true),
+    (USUAL, Show::Both, Comes::Raw, true),
+    (KIND_ONLY, Show::Both, Comes::Loose, true),
+    (BY_HAND, Show::Both, Comes::Loose, true),
+    (AS_XIAOMI, Show::Both, Comes::Jpeg, true),
+    (USUAL, Show::Both, Comes::Loose, false),
+    (USUAL, Show::Both, Comes::Jpeg, false),
 ];
 /// The ways to every photosite through this door, as [`ways`].
 pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
-    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, loose, guest)| (Way { door, name, usage, steady: true }, Whole { kind, show, loose, guest })).collect();
+    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, comes, guest)| (Way { door, name, usage, steady: true }, Whole { kind, show, comes, guest })).collect();
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
     }
@@ -326,7 +354,7 @@ pub fn rising(kinds: &[Vec<usize>]) -> Option<Vec<usize>> {
 /// answers only go to the log. The last part says whether there is a picture, of the usual size.
 pub fn doubts(door: usize, xiaomi: (bool, bool)) -> Vec<(&'static str, Way, Whole, bool)> {
     let way = |usage| Way { door, name: Some(XIAOMI_APP).filter(|_| xiaomi.1), usage: Some(usage).filter(|_| xiaomi.0), steady: true };
-    let w = |kind, show| Whole { kind, show, loose: false, guest: true };
+    let w = |kind, show| Whole { kind, show, comes: Comes::Jpeg, guest: true };
     vec![
         ("its 50 megapixel kind, only a preview", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), false),
         ("its 50 megapixel kind, 12 megapixels", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), true),
@@ -474,17 +502,19 @@ pub(crate) mod tests {
     #[test]
     fn every_photosite_is_asked_for_in_turns() {
         let all = wholes(1, (true, true), "");
-        assert_eq!(all.len(), 8);
-        // What only the driver may call them: one of them stops the camera for every app.
+        assert_eq!(all.len(), 12);
+        // What the sensor saw comes before what a driver may have copied from the preview.
+        assert!(all[..7].iter().all(|w| w.1.comes.raw()) && !all[7..].iter().any(|w| w.1.comes.raw()));
+        // One that only the driver may use stops the camera for every app.
         let kinds: Vec<i32> = all.iter().map(|w| w.1.kind).chain(doubts(1, (true, true)).iter().map(|d| d.2.kind)).collect();
-        assert!(kinds.iter().all(|k| *k == 0 || (0x9000..0x9010).contains(k)), "{kinds:x?}");
+        assert!(kinds.iter().all(|k| [0, 0x80f3].contains(k) || (0x9000..0x9010).contains(k)), "{kinds:x?}");
         assert!(all.iter().all(|w| w.0.door == 1));
         // No two ask for the same.
         assert!(all.iter().enumerate().all(|(i, a)| !all[..i].contains(a)));
         // What worked before comes first, and nothing is lost.
         let best = format!("{:?}", all[4]);
         let again = wholes(1, (true, true), &best);
-        assert_eq!((again[0], again.len()), (all[4], 8));
+        assert_eq!((again[0], again.len()), (all[4], 12));
         assert_eq!(again[1], all[0]);
         // Without the maker's settings only the plain ways are left.
         assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));

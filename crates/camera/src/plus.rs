@@ -249,6 +249,11 @@ const CLEAR: f32 = 1.0;
 /// The burst as one exposure, 0..1 and above black, and which of the shots it looks like.
 pub fn merge(b: &Burst) -> (Vec<f32>, usize) {
     let (w, h) = (b.w, b.h);
+    if let [one] = b.shots[..] {
+        // Nothing to lay on it.
+        let span = b.black.map(|k| 1.0 / (b.white - k).max(1.0));
+        return (one.par_iter().enumerate().map(|(i, v)| { let c = (i / w & 1) * 2 + (i % w & 1); (*v as f32 - b.black[c]) * span[c] }).collect(), 0);
+    }
     let greys: Vec<Levels> = b.shots.iter().map(|s| Levels::of(s, w, h, b.white)).collect();
     let base = (0..greys.len().min(3)).max_by(|i, j| greys[*i].sharp().total_cmp(&greys[*j].sharp())).unwrap_or(0);
     let others: Vec<(&[u16], Moves)> = (0..b.shots.len()).filter(|i| *i != base).map(|i| (b.shots[i], align(&greys[base], &greys[i]))).collect();

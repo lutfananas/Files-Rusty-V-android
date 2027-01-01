@@ -3,14 +3,14 @@ use crate::clock;
 use crate::phone::Phone;
 use crate::session;
 use crate::tape::{Feeder, Pace, Spec, Tape};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use camera::dng::{self, Raw};
 use camera::eyes::Eyes;
 use camera::feed::Feed;
 use camera::flow::{Motion, Watch};
-use camera::lens::{PLAIN, Show, Way, Whole};
+use camera::lens::{Comes, PLAIN, Show, Way, Whole};
 use camera::rig::*;
-use camera::series::{Raws, Series};
+use camera::series::{Kind, Raws, Series};
 use droid::cams::{self, Cam, Manager, Meta};
 use droid::log;
 use lumina::gfx::{Device as Chip, Tex};
@@ -350,6 +350,15 @@ unsafe extern "C" fn on_jpeg(p: *mut c_void, r: *mut sys::AImageReader) {
 }
 /// Every photosite without compression. It is packed right here: nothing else waits for this thread.
 unsafe extern "C" fn on_loose(p: *mut c_void, r: *mut sys::AImageReader) {
+    // SAFETY: as the camera calls it.
+    unsafe { loose(p, r, true) }
+}
+/// The same next to a raw one, which is the one that counts.
+unsafe extern "C" fn on_beside(p: *mut c_void, r: *mut sys::AImageReader) {
+    // SAFETY: as above.
+    unsafe { loose(p, r, false) }
+}
+unsafe fn loose(p: *mut c_void, r: *mut sys::AImageReader, wanted: bool) {
     let c = unsafe { ctx(p) };
     let closed = c.closed.read().unwrap();
     if *closed {
@@ -369,6 +378,15 @@ unsafe extern "C" fn on_loose(p: *mut c_void, r: *mut sys::AImageReader) {
         return;
     };
     let l = camera::still::Loose { w: f.w as usize, h: f.h as usize, y: f.y, y_row: f.y_row, u: f.u, v: f.v, c_row: f.c_row, c_step: f.c_step };
+    let came = camera::whole::loose(&l);
+    log::info!("every photosite: finished picture {} x {}, rows of {} and {}: {came:?}", f.w, f.h, f.y_row, f.c_row);
+    if !wanted {
+        return;
+    }
+    if !came.good() {
+        let _ = c.tx.send(Msg::Lost(c.serial));
+        return;
+    }
     match camera::still::packed(l, 92) {
         Ok(d) => {
             log::info!("every photosite: {} x {} packed in {} ms", f.w, f.h, (clock::us() - start) / 1000);
@@ -415,6 +433,8 @@ unsafe extern "C" fn on_raw(p: *mut c_void, r: *mut sys::AImageReader) {
             }
             if px.len() == (w * h) as usize {
                 let _ = c.tx.send(Msg::Raw(c.serial, w as usize, h as usize, px));
+            } else {
+                log::warn!("raw {w}x{h}: {n} bytes in rows of {row} are not enough");
             }
         }
     }
@@ -488,6 +508,14 @@ impl Plan {
     /// Gets a camera that was just opened: the driver may have decided things back then.
     fn fresh(&self) -> bool {
         self.quick() || self.whole.is_some()
+    }
+    /// Every photosite comes as the sensor saw it.
+    fn sees(&self) -> bool {
+        self.whole.is_some_and(|w| w.comes.raw())
+    }
+    /// The size of its photos.
+    fn size(&self) -> Option<(i32, i32)> {
+        if self.sees() { self.raw } else { self.jpeg }
     }
 }
 /// The settings that need a new session when they change.
@@ -599,6 +627,24 @@ impl Request {
     fn f32(&self, t: sys::acamera_metadata_tag, v: f32) {
         // SAFETY: as above.
         unsafe { sys::ACaptureRequest_setEntry_float(self.0, t.0, 1, &v) };
+    }
+}
+
+/// Whether a file that should have every photosite is a picture all over.
+fn whole_file(d: &[u8], size: (u32, u32)) -> bool {
+    if size.0 as u64 * (size.1 as u64) < 30_000_000 {
+        return true;
+    }
+    match lumina::meta::unjpeg(d) {
+        Ok(i) => {
+            let came = camera::whole::photo(&i);
+            log::info!("every photosite: file of {} x {}, fine detail {:.2}: {came:?}", i.w, i.h, camera::still::fine(&i));
+            came.good()
+        }
+        Err(e) => {
+            log::warn!("every photosite: not readable: {e:#}");
+            false
+        }
     }
 }
 
@@ -824,10 +870,10 @@ const WAIT: i64 = 12 * SEC;
 /// Stands for the best way where none was good.
 const NONE: &str = "none";
 /// The same for every photosite. The number grows with new ways, so that they get their chance.
-const NOWHERE: &str = "none of 4";
-/// Older versions wrote these lines differently.
+const NOWHERE: &str = "none of 5";
+/// Older versions wrote these lines differently, and took a copied preview for every photosite.
 fn known(line: &str) -> bool {
-    line.contains("name:") || line.ends_with(NONE) || line.ends_with(NOWHERE)
+    line.contains("name:") && !line.contains("loose:") || line.ends_with(NONE) || line.ends_with(NOWHERE)
 }
 impl Engine {
     pub fn start(cams: Arc<Vec<Known>>, phone: Arc<Phone>, shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<std::thread::JoinHandle<()>> {
@@ -920,7 +966,7 @@ impl Engine {
                 self.seen = m;
             }
             Msg::Jpeg(s, mut d) if s == now => {
-                let loose = self.ses.as_ref().is_some_and(|s| s.plan.whole.is_some_and(|w| w.loose));
+                let loose = self.ses.as_ref().is_some_and(|s| s.plan.whole.is_some_and(|w| w.comes == Comes::Loose));
                 if let Some(p) = self.pending.iter_mut().find(|p| !p.whole()) {
                     if loose {
                         camera::still::turned(&mut d, p.turn);
@@ -930,6 +976,14 @@ impl Engine {
                 }
             }
             Msg::Raw(s, w, h, px) if s == now => {
+                if self.whole() {
+                    let came = camera::whole::raw(&px, w, h);
+                    let (least, most) = px.iter().step_by(997).fold((u16::MAX, 0), |(a, b), v| (a.min(*v), b.max(*v)));
+                    log::info!("every photosite: raw {w}x{h}, values {least}..{most}: {came:?}");
+                    if !came.good() {
+                        return self.take(Msg::Lost(s));
+                    }
+                }
                 if let Some(p) = self.pending.iter_mut().find(|p| p.px.len() < p.raws) {
                     p.news = clock::us();
                     p.px.push((w, h, px));
@@ -1123,7 +1177,7 @@ impl Engine {
     }
     /// The test picture of a session for every photosite is here, or will not come.
     fn judge(&mut self, got: Option<(u32, u32)>) {
-        let Some((key, size)) = self.ses.as_ref().and_then(|s| Some((format!("{:?}", (s.plan.way, s.plan.whole?)), s.plan.jpeg?))) else { return };
+        let Some((key, size)) = self.ses.as_ref().and_then(|s| Some((format!("{:?}", (s.plan.way, s.plan.whole?)), s.plan.size()?))) else { return };
         log::info!("every photosite: wanted {size:?}, got {got:?} by {key}");
         if got != Some((size.0 as u32, size.1 as u32)) {
             self.next_way();
@@ -1224,7 +1278,7 @@ impl Engine {
                 let d = k.door(door);
                 // What the maker's app shows meanwhile.
                 let view = Some((1440, 1080)).filter(|v| d.has(cams::YUV, v.0, v.1) && ratio(size) < 1.4).unwrap_or_else(|| self.view(d, ratio(size), 1600, 24));
-                v.extend(camera::lens::wholes(door, (c.xiaomi, c.named), best).into_iter().take(most).map(|(way, whole)| Plan { view, jpeg: Some(size), raw: None, film: None, live: false, way, whole: Some(whole) }));
+                v.extend(camera::lens::wholes(door, (c.xiaomi, c.named), best).into_iter().take(most).map(|(way, whole)| Plan { view, jpeg: (whole.comes != Comes::Raw).then_some(size), raw: whole.comes.raw().then_some(size), film: None, live: false, way, whole: Some(whole) }));
             }
         }
         let size = k.lens.photos.get(w.photo).or(k.lens.photos.last()).map(|s| (s.0 as i32, s.1 as i32)).unwrap_or((640, 480));
@@ -1309,7 +1363,7 @@ impl Engine {
                     }
                     if w.whole {
                         match &p.whole {
-                            Some(x) if self.best(p.jpeg.map_or(0, |s| s.0 as u32)) == format!("{:?}", (p.way, x)) => self.event(Event::Whole(true)),
+                            Some(x) if self.best(p.size().map_or(0, |s| s.0 as u32)) == format!("{:?}", (p.way, x)) => self.event(Event::Whole(true)),
                             Some(_) => {
                                 (self.trial, self.skip, self.stuck) = (Some((clock::us(), false)), i, false);
                                 self.pass(i);
@@ -1357,6 +1411,10 @@ impl Engine {
             self.learn(s.0, NOWHERE);
         }
         (self.searched, self.skip, self.passed) = (true, 0, (0, 0));
+    }
+    /// This session is for every photosite.
+    fn whole(&self) -> bool {
+        self.ses.as_ref().is_some_and(|s| s.plan.whole.is_some())
     }
     /// It is not known yet how, or whether, this lens gives every photosite.
     fn searching(&self) -> bool {
@@ -1419,23 +1477,29 @@ impl Engine {
         let view = || Reader::new(cams::YUV, p.view, 5, 0, c, on_preview);
         let spare = || Reader::new(cams::PRIVATE, p.view, 4, 0, c, on_spare);
         let jpeg = |s| match p.whole {
-            Some(Whole { loose: true, .. }) => Reader::new(cams::YUV, s, 2, camera::lens::COMPUTE, c, on_loose),
+            Some(Whole { comes: Comes::Loose, .. }) => Reader::new(cams::YUV, s, 2, camera::lens::COMPUTE, c, on_loose),
+            Some(Whole { comes: Comes::RawToo, .. }) => Reader::new(cams::YUV, s, 2, camera::lens::COMPUTE, c, on_beside),
             Some(_) => Reader::new(cams::JPEG, s, 2, camera::lens::COMPUTE, c, on_jpeg),
             None => Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live { 2 } else { 10 }, 0, c, on_jpeg),
         };
-        let (view, spare, jpeg) = match (show, p.jpeg) {
-            (Show::Plain, s) => (view()?, None, s.map(jpeg).transpose()?),
-            (Show::Both, Some(s)) => {
-                // As Xiaomi's app has them: for the screen, the photo, for the processor.
-                let mut v = lined(&[&spare, &|| jpeg(s), &view])?;
-                (v.remove(2), Some(v.remove(0)), Some(v.remove(0)))
-            }
-            (Show::Both, None) => {
-                let mut v = lined(&[&spare, &view])?;
-                (v.remove(1), Some(v.remove(0)), None)
+        // A hundred megabytes each, when it is every photosite.
+        let raw = |s| if p.whole.is_some() { Reader::new(cams::RAW16, s, 2, camera::lens::COMPUTE, c, on_raw) } else { Reader::new(cams::RAW16, s, 8, 0, c, on_raw) };
+        let (view, spare, jpeg, raw) = match show {
+            Show::Plain => (view()?, None, p.jpeg.map(jpeg).transpose()?, p.raw.map(raw).transpose()?),
+            Show::Both => {
+                // As Xiaomi's app has them: for the screen, the photo, for the processor, raw.
+                let (photo, seen) = (p.jpeg.map(|s| move || jpeg(s)), p.raw.map(|s| move || raw(s)));
+                let mut all: Vec<&dyn Fn() -> Result<Reader>> = vec![&spare];
+                all.extend(photo.as_ref().map(|f| f as &dyn Fn() -> Result<Reader>));
+                all.push(&view);
+                all.extend(seen.as_ref().map(|f| f as &dyn Fn() -> Result<Reader>));
+                let mut v = lined(&all)?.into_iter();
+                let mut next = || v.next().context("an output is missing");
+                let spare = next()?;
+                let photo = photo.is_some().then(&mut next).transpose()?;
+                (next()?, Some(spare), photo, seen.is_some().then(next).transpose()?)
             }
         };
-        let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 8, 0, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
         let mut s = Session { ptr: null_mut(), view, spare, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
         let mut all = s.views();
@@ -1548,7 +1612,11 @@ impl Engine {
             }
             if x.guest {
                 r.u8(T(cams::tag::XIAOMI_GUEST), 1);
-                r.u8(T(cams::tag::XIAOMI_LOOSE), x.loose as u8);
+                r.u8(T(cams::tag::XIAOMI_LOOSE), (x.comes == Comes::Loose) as u8);
+            }
+            if still && x.comes.raw() {
+                // The chip's own word for it.
+                r.i32s(T(cams::tag::MTK_ORDER), &[1]);
             }
         }
         // Where to look.
@@ -1676,7 +1744,7 @@ impl Engine {
             self.held = Some(n);
             return Ok(());
         }
-        ensure!(self.ses.as_ref().is_some_and(|s| s.jpeg.is_some()), "{}", tr("No photo while filming at this size", "Tidak bisa memotret saat merekam ukuran ini"));
+        ensure!(self.ses.as_ref().is_some_and(|s| s.jpeg.is_some() || s.plan.sees()), "{}", tr("No photo while filming at this size", "Tidak bisa memotret saat merekam ukuran ini"));
         let c = &self.cams[w.lens].cam;
         let light = c.flash && !w.mode.films() && (w.flash == Flash::On || w.flash == Flash::Auto && self.seen.ae == 4);
         if light {
@@ -1769,10 +1837,11 @@ impl Engine {
         let film = s.tape.is_some() && !s.plan.live;
         let mut all = vec![];
         // Only for those who asked for the file.
-        let raw = s.raw.is_some() && n == 1 && w.keep;
+        let sees = s.plan.sees();
+        let raw = s.raw.is_some() && (n == 1 && w.keep || sees);
         for _ in 0..n {
             // Next to a photo of every photosite Xiaomi's app only asks for the picture for the screen.
-            let mut to = s.spare.as_ref().filter(|_| s.jpeg.is_some()).map_or_else(|| s.views(), |r| vec![r.1]);
+            let mut to = s.spare.as_ref().filter(|_| s.jpeg.is_some() || sees).map_or_else(|| s.views(), |r| vec![r.1]);
             to.extend([s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().filter(|_| raw).map(|r| r.1)].into_iter().flatten());
             // The film goes on while a picture is taken.
             if let Some(t) = s.tape.as_ref().and_then(|t| t.window.as_ref())
@@ -1793,7 +1862,7 @@ impl Engine {
         let e = unsafe { sys::ACameraCaptureSession_capture(s.ptr, &mut cb, ps.len() as c_int, ps.as_mut_ptr(), null_mut()) };
         ensure!(e.0 == 0, "{} ({})", tr("The camera refused the picture", "Kamera menolak pengambilan"), e.0);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
-        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0, test });
+        self.pending.push_back(Pending { n: n as usize, each: if sees { 1 } else { 1 + raw as usize }, shot, raws: if sees { n as usize } else { raw as usize }, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0, test });
         Ok(())
     }
     /// Passes on what is complete.
@@ -1809,16 +1878,22 @@ impl Engine {
             }
             let Some(mut p) = self.pending.pop_front() else { return };
             if p.test {
-                self.judge(p.shot.jpegs.first().and_then(|j| camera::still::size(j)));
+                let got = p.px.first().map(|r| (r.0 as u32, r.1 as u32)).or_else(|| p.shot.jpegs.first().and_then(|j| camera::still::size(j)).filter(|s| !self.whole() || whole_file(&p.shot.jpegs[0], *s)));
+                self.judge(got);
                 return;
             }
-            if p.shot.jpegs.is_empty() && self.ses.as_ref().is_some_and(|s| s.plan.whole.is_some()) {
+            let sees = self.ses.as_ref().is_some_and(|s| s.plan.sees());
+            if p.shot.jpegs.is_empty() && p.px.is_empty() && self.whole() {
                 // What worked once does not any more: all ways are tried anew.
-                let wide = self.ses.as_ref().and_then(|s| s.plan.jpeg).map_or(0, |s| s.0);
+                let wide = self.ses.as_ref().and_then(|s| s.plan.size()).map_or(0, |s| s.0);
                 self.learn(wide as u32, "");
                 self.setup = None;
             }
-            if p.shot.jpegs.is_empty() && (p.series.is_none() || p.px.is_empty() || p.seen.is_none()) {
+            if sees && p.seen.is_none() {
+                // What the preview was taken with is near enough.
+                p.seen = Some(Box::new(self.seen.clone()));
+            }
+            if p.shot.jpegs.is_empty() && (p.series.is_none() && !sees || p.px.is_empty() || p.seen.is_none()) {
                 self.trouble(tr("The camera gave no picture", "Kamera tidak memberi gambar"));
                 continue;
             }
@@ -1832,7 +1907,9 @@ impl Engine {
                     // It is meant for the whole sensor.
                     about.shade = None;
                 }
-                if let Some(x) = p.series {
+                if sees {
+                    p.shot.raws = Some(Raws { about, shots: p.px.drain(..).take(1).map(|p| p.2).collect(), noise: m.noise, zoom: 1.0, kind: Kind::Day, mirror: p.mirror });
+                } else if let Some(x) = p.series {
                     log::info!("series: {} raw of {}, {} lost, noise {:?}, neutral {:?}, shading {:?}", p.px.len(), p.raws, p.lost, m.noise, m.neutral, about.shade.as_ref().map(|s| (s.0, s.1, s.2.len())));
                     p.shot.raws = Some(Raws { about, shots: p.px.drain(..).map(|p| p.2).collect(), noise: m.noise, zoom: p.zoom, kind: x.kind, mirror: p.mirror });
                 } else {
@@ -1858,10 +1935,11 @@ impl Engine {
     }
     /// All about a raw picture but its values.
     fn raw(&self, w: usize, h: usize, m: &Seen, turn: i32, taken: i64) -> Raw {
-        let k = &self.cams[self.setup.as_ref().map_or(0, |s| s.lens)];
+        let lens = self.setup.as_ref().map_or(0, |s| s.lens);
+        let k = &self.cams[lens];
         let empty = || Raw { w, h, ..Default::default() };
         let mut r = empty();
-        if let Ok(t) = self.mgr.traits(&k.lens.id) {
+        if let Ok(t) = self.mgr.traits(if self.whole() { &self.cam(lens).id } else { &k.lens.id }) {
             let f = |x: sys::acamera_metadata_tag| t.f32s(x.0);
             let i = |x: sys::acamera_metadata_tag| t.i32s(x.0);
             r.order = i(T::ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT).first().copied().unwrap_or(0) as u8;

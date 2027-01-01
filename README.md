@@ -159,15 +159,22 @@ that app, neither code nor models.
   +21 and +10 is added. Skin and yellow that the camera painted too strong are brought nearer to what faces are
   (`still::soothe`); other colours stay.
 * **50 MP** (Photo, main lens, 1×): every photosite by itself instead of four joined. Xiaomi drivers list the size apart
-  from Android's, and want their own kind of session (0x9004, "SuperHD" in the phone's `mivivendorstreamconfig.json`; the
-  0x80F3 next to it is only for the driver itself), for which the NDK has no word: `session.rs` writes it into the message to
-  the camera service. That driver goes by the place of an output to see what it is for: preview for the screen, photo, pictures
-  for the processor. The NDK sorts them by address, so `lined` makes buffers until the addresses rise in that order; in any
-  other, the photo never comes, or each picture of the preview is taken for one. Up to 8 ways are tried, each with a test
-  picture, and the one that worked is kept: as another app or under Xiaomi's name, with the picture uncompressed
-  (`still::packed` makes the JPEG) or as a JPEG. A driver that crashes over one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to
-  write into the log what the driver does not like. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
-  It is for good light: in the dark the merged 12 MP are cleaner.
+  from Android's, and want their own kinds of session (`mivivendorstreamconfig.json` on the phone), for which the NDK has no
+  word: `session.rs` writes them into the message to the camera service. That driver goes by the place of an output to see
+  what it is for: preview for the screen, photo, pictures for the processor, raw. The NDK sorts them by address, so `lined`
+  makes buffers until the addresses rise in that order; in any other, the photo never comes, or each picture of the preview is
+  taken for one.
+* An app that is not its maker's gets a fake from that driver: it copies the 1440×1080 preview to the front of the 50 MP
+  buffer, leaves the rest at zero, which looks green, and sends the photo to a camera only the system may open. It would treat
+  a guest better, but Android drops the mark of a guest, as the driver does not list it among its session settings. So
+  the app asks for what the sensor saw (RAW16, 8192×6144) first, which takes no such detour, and develops it like an HDR+
+  photo of one exposure. `whole.rs` looks at every picture before it counts: no empty rows or columns, and no numbers in the
+  wrong order. It also brings photosites that stand in fours into the usual order, and finds out how many bits there are.
+  Up to 12 ways are tried, each with a test picture (`lens::wholes`); the first good one is kept. A driver that crashes over
+  one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to write
+  into the log what the driver does not like. Whether the raw ways work on a phone was read from its driver and is not
+  proven yet. Finished pictures are taken half a stop darker and lifted afterwards, as bright places burn out
+  sooner. 50 MP is for good light: in the dark the merged 12 MP are cleaner.
 
 `config.rs` reads configs of GCam ports, which are Android settings files: a value for every lens in every profile.
 Settings with a counterpart here are translated: sharpness, noise, chroma noise, contrast curve, black point,

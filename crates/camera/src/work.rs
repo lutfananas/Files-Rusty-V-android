@@ -117,7 +117,7 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
                     }
                 }
             };
-            if let Some(series::Done { img, zoom, raw, map }) = shot.raws.take().and_then(|r| crew(|| series::finish(r, &look, keep))) {
+            if let Some(series::Done { img, zoom, raw, notes, map }) = shot.raws.take().and_then(|r| crew(|| series::finish(r, &look, keep))) {
                 if let Some(r) = raw {
                     store.save(&r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
                 }
@@ -128,9 +128,9 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
                 let img = still::develop(dev, still::cut(img, cut), &recipe)?;
                 let map = map.filter(|_| alone).map(|m| lumina::hdr::Map { img: still::cut(m.img, cut), ..m });
                 let img = both(img);
-                let exif = shot.jpegs.first().and_then(|j| lumina::meta::exif_for_copy(j));
+                let exif = shot.jpegs.first().and_then(|j| lumina::meta::exif_for_copy(j)).unwrap_or(notes);
                 let film = shot.film.as_ref().map(|(f, us)| (f.as_slice(), *us));
-                let data = lumina::hdr::file(&img, exif.as_deref(), map.as_ref(), film, look.tune.quality)?;
+                let data = lumina::hdr::file(&img, Some(&exif), map.as_ref(), film, look.tune.quality)?;
                 let uri = store.save(&data, &format!("{name}{}.jpg", if film.is_some() { ".MP" } else { "" }), "image/jpeg", shot.taken)?;
                 return Ok((small(&img), uri));
             }
@@ -141,7 +141,9 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
             // Nothing to do to it: the camera's own file is the best one.
             let mut one = upright(first)?;
             if one.w as f32 * one.h as f32 > 3e7 {
-                log::info!("every photosite: {}x{}, fine detail {:.2}", one.w, one.h, still::fine(&one));
+                let came = crate::whole::photo(&one);
+                log::info!("every photosite: {}x{}, fine detail {:.2}, {came:?}", one.w, one.h, still::fine(&one));
+                anyhow::ensure!(came.good(), "{}", lumina::util::tr("the camera sent an empty 50 MP picture", "kamera mengirim foto 50 MP yang kosong"));
             }
             let (w, h) = (one.w as f32, one.h as f32);
             let same = (w.min(h) / w.max(h) - cut.aspect.min(1.0 / cut.aspect)).abs() < 0.01;

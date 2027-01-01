@@ -141,9 +141,14 @@ pub struct Done {
     /// How much of its middle is still to be cut out.
     pub zoom: f32,
     pub raw: Option<Vec<u8>>,
+    /// How it was taken, for the file.
+    pub notes: Vec<u8>,
     /// Its light beyond white.
     pub map: Option<lumina::hdr::Map>,
 }
+/// More photosites than that are read one by one instead of four together, which not every driver
+/// does as it says.
+const LARGE: usize = 30_000_000;
 /// The finished picture, upright; how much of its middle is still to be cut out; and, if asked
 /// for, all exposures as one raw file.
 pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
@@ -153,6 +158,9 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
         return None;
     }
     let began = std::time::Instant::now();
+    if w * h > LARGE {
+        r.shots.iter_mut().for_each(|s| crate::whole::tidy(s, &mut r.about));
+    }
     let white = r.about.white as f32;
     if matches!(r.kind, Kind::Night | Kind::Stars) {
         let black = r.about.black;
@@ -201,7 +209,7 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
         img = lumina::hdr::turned(img, 2);
         map = map.map(|m| lumina::hdr::Map { img: lumina::hdr::turned(m.img, 2), ..m });
     }
-    Some(Done { img, zoom: left, raw, map })
+    Some(Done { img, zoom: left, raw, notes: dng::notes(&r.about), map })
 }
 
 #[cfg(test)]
@@ -295,6 +303,35 @@ mod tests {
             let mean = i.px.iter().map(|v| *v as f64).sum::<f64>() / i.px.len() as f64;
             println!("{n} shots, finest {finest}: {:?}, mean {mean:.0}", at.elapsed());
             assert!(raw.is_none() && (60.0..220.0).contains(&mean), "{mean}");
+        }
+    }
+    /// One raw picture of fifty megapixels, as a phone would send it: its colours in fours.
+    #[test]
+    #[ignore = "takes a while, and most of a gigabyte"]
+    fn every_photosite_becomes_a_photo() {
+        let (w, h) = (8192, 6144);
+        let cfa = [0, 1, 1, 2];
+        let px: Vec<u16> = (0..w * h).into_par_iter().map(|i| {
+            let (x, y) = (i % w, i / w);
+            let c = cfa[(y >> 1 & 1) * 2 + (x >> 1 & 1)];
+            // Sky above, leaves below, and a wall with thin lines.
+            let paint = if y < h / 3 { [0.32, 0.50, 0.75] } else if x < w / 2 { [0.16, 0.25, 0.08] } else { [0.5, 0.48, 0.42] };
+            let line = if x > w / 2 && (x + y / 9) % 48 < 6 { 0.25 } else { 1.0 };
+            let grain = ((i as u32).wrapping_mul(2_654_435_761) >> 27) as f32 - 16.0;
+            (64.0 + paint[c] * [0.5, 1.0, 0.6][c] * line * 800.0 + grain).max(1.0) as u16
+        }).collect();
+        let about = Raw { w, h, black: [64.0; 4], white: 1023, color: [vec![3.13, -1.62, -0.49, -0.98, 1.92, 0.03, 0.07, -0.23, 1.4], vec![]], forward: [vec![0.436, 0.385, 0.143, 0.222, 0.717, 0.061, 0.014, 0.097, 0.714], vec![]], light: [23, 0], neutral: [0.5, 1.0, 0.6], turn: 6, iso: 100, seconds: 0.01, ..Default::default() };
+        let at = std::time::Instant::now();
+        let d = finish(Raws { about, shots: vec![px], noise: [0.0; 2], zoom: 1.0, kind: Kind::Day, mirror: false }, &Look { mean: 0.5, ..Look::default() }, false).unwrap();
+        assert_eq!((d.img.w, d.img.h), (6144, 8192));
+        let dot = |x: u32, y: u32| { let p = &d.img.px[((y * d.img.w + x) * 4) as usize..][..3]; [p[0], p[1], p[2]] };
+        // A quarter turn clockwise: the sky is on the right, and the leaves are in the upper half.
+        let (sky, leaf) = (dot(5200, 4000), dot(1500, 2000));
+        println!("{:?}, sky {sky:?}, leaf {leaf:?}, fine detail {:.2}", at.elapsed(), crate::still::fine(&d.img));
+        assert!(sky[2] > sky[0] + 20 && leaf[1] > leaf[2] + 20 && crate::whole::photo(&d.img).good());
+        let small = d.img.fit_within(900);
+        if let Ok(f) = std::env::var("LUMINA_SEE") {
+            std::fs::write(f, lumina::meta::jpeg(&small, 92, Some(&d.notes)).unwrap()).unwrap();
         }
     }
 }

@@ -145,6 +145,8 @@ pub mod tag {
     /// `xiaomi.remosaic.enabled` and `com.xiaomi.control.qcfa.isSuperRemosaic`: bring the colours of
     /// single photosites into the usual order.
     pub const XIAOMI_ORDER: [u32; 2] = [0x9100_009b, 0xf003_0001];
+    /// `com.mediatek.control.capture.remosaicenable`, a whole number: the same to the chip's driver.
+    pub const MTK_ORDER: u32 = 0x800b_0006;
     /// `com.xiaomi.camera.sdk.enabled`, for apps of others, and for those among them that take their
     /// pictures uncompressed `com.xiaomi.sessionparams.thirdPartyYUVSnapshot`.
     pub const XIAOMI_GUEST: u32 = 0x9101_00bb;

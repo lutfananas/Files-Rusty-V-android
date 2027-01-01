@@ -33,9 +33,9 @@ pub enum Step {
 pub const STEPS: [Step; 9] = [Step::Root, Step::Maker, Step::System, Step::Cameras, Step::Files, Step::Libs, Step::Jars, Step::Configs, Step::Sensors];
 
 const PLACES: &str = "/system /system_ext /product /vendor /odm /odm_dlkm /vendor_dlkm /system_dlkm /my_product /my_engineering /my_company /my_carrier /my_region /my_heytap /my_stock /my_preload /my_bigball /my_manifest";
-const WORDS: [&str; 34] = [
+const WORDS: [&str; 35] = [
     "camera", "imgsensor", "imgsys", "camx", "chi.", "mtkcam", "camsys", "libcam", "/cam", "_cam", "sensorlistener", "arcsoft", "megvii", "vidhance", "libaps", "apsclient", "libhdr", "bokeh", "eeprom", "tuning", "ispfeature", "libisp", "faceunity",
-    "sensetime", "portrait", "superres", "nightscene", "mfnr", "aidepth", "ultrahdr", "videostab", "eis", "flashlight", "ocs",
+    "sensetime", "portrait", "superres", "nightscene", "mfnr", "aidepth", "ultrahdr", "videostab", "eis", "flashlight", "ocs", "ecoengine",
 ];
 pub fn about_camera(path: &str) -> bool {
     let p = path.to_ascii_lowercase();
@@ -128,7 +128,7 @@ fn walk(d: &std::path::Path, deep: u32, out: &mut Vec<(u64, String)>) {
 const CHOOSERS: [&str; 2] = ["ThirdAppNameList", "VideoDefaultMdeo"];
 /// Files that come along whole as well: they decide which sessions a camera takes, without a word
 /// about why not.
-const DECIDERS: [&str; 6] = ["/libmicamera_", "/libmtkcam_hal_android_device", "/libmtkcam_hal_core_device", "/libcom.xiaomi.sensorpolicy", "/libcom.xiaomi.metadatautils", "/libmetatagwrapper"];
+const DECIDERS: [&str; 7] = ["/libmicamera_", "/libmtkcam_hal_android_device", "/libmtkcam_hal_core_device", "/libcom.xiaomi.sensorpolicy", "/libcom.xiaomi.metadatautils", "/libmetatagwrapper", "/libecoengine"];
 fn decides(path: &str) -> bool {
     path.ends_with(".so") && DECIDERS.iter().any(|d| path.contains(d))
 }
@@ -388,7 +388,7 @@ mod tests {
         // Only new streams make a new state; others' sessions do not count.
         assert_eq!(state(&at("com.android.camera", "9")), Some(s));
         assert_eq!((state(&at("org.other", "5")), state(&at("com.android.cameraextensions", "5")), state("== static info")), (None, None, None));
-        assert!(decides("/vendor/lib64/libmicamera_hal_core.so") && !decides("/vendor/lib64/libcamlog.so") && !decides("/x/libmicamera_a.json"));
+        assert!(decides("/vendor/lib64/libmicamera_hal_core.so") && decides("/vendor/lib64/libecoengine.so") && !decides("/vendor/lib64/libcamlog.so") && !decides("/x/libmicamera_a.json"));
     }
     #[test]
     fn knows_sensor_names() {
@@ -399,6 +399,7 @@ mod tests {
     fn picks_camera_files() {
         assert!(about_camera("/vendor/lib64/hw/android.hardware.camera.provider@2.7-impl-mediatek.so"));
         assert!(about_camera("/odm/lib64/libarcsoft_portrait.so"));
+        assert!(about_camera("/vendor/lib64/libecoengine.so"));
         assert!(about_camera("/vendor/lib64/lib_eis.so"));
         assert!(!about_camera("/system/lib64/libweistring.so"));
         assert!(!about_camera("/system/framework/services.jar"));
