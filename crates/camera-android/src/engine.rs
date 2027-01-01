@@ -1705,7 +1705,7 @@ impl Engine {
         let e = unsafe { sys::ACameraCaptureSession_capture(s.ptr, &mut cb, ps.len() as c_int, ps.as_mut_ptr(), null_mut()) };
         ensure!(e.0 == 0, "{} ({})", tr("The camera refused the picture", "Kamera menolak pengambilan"), e.0);
         let shot = Shot { taken: clock::wall(), ..Default::default() };
-        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: if test { 9 * SEC } else { WAIT }, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0, test });
+        self.pending.push_back(Pending { n: n as usize, each: 1 + raw as usize, shot, raws: raw as usize, px: vec![], series: None, zoom: 1.0, seen: None, live: s.plan.live && w.live, at: None, news: clock::us(), wait: WAIT, turn: self.upright(w), mirror: w.mirror, lost: 0, began: 0, test });
         Ok(())
     }
     /// Passes on what is complete.
