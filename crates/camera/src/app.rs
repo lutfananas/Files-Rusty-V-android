@@ -101,6 +101,8 @@ pub struct Prefs {
     /// Name of the config in use, if any, and the profile chosen in it instead of its own.
     pub config: String,
     pub profile: Option<u32>,
+    /// 50 MP may use root to change what the camera driver offers to apps, until the phone restarts.
+    pub deep: bool,
     /// Also its corrections for the colours of the sensor it was made for.
     pub sensor: bool,
     /// Which arrangement of the screen the pins were chosen for; 0 before there were several.
@@ -170,6 +172,7 @@ impl Default for Prefs {
             warm: WARM,
             config: String::new(),
             profile: None,
+            deep: false,
             sensor: false,
             layout: LAYOUT,
         }
@@ -646,7 +649,7 @@ impl App {
     pub(crate) fn whole_on(&self) -> bool {
         self.whole && self.mode == Mode::Photo && (self.zoom.now() - 1.0).abs() < 0.01 && self.lens_now().is_some_and(|l| l.whole.is_some())
     }
-    fn set_whole(&mut self, on: bool) {
+    pub(crate) fn set_whole(&mut self, on: bool) {
         self.whole = on;
         if on {
             (self.motion, self.add) = (0, Add::Off);
@@ -671,6 +674,7 @@ impl App {
             film: if self.mode == Mode::TimeLapse { Film { fps: 30, ..film } } else { film },
             photo: self.prefs.photo,
             whole: self.whole_on(),
+            deep: self.prefs.deep,
             raw: self.many() || self.keeps(),
             keep: self.keeps(),
             live: self.prefs.live && self.mode == Mode::Photo && !self.whole,
@@ -1078,7 +1082,7 @@ impl App {
                 Event::Whole(true) => self.say(if self.rig.light().iso > 500.0 { tr("50 MP ready. In poor light 12 MP is cleaner", "50 MP siap. Di tempat redup 12 MP lebih bersih") } else { tr("50 MP ready. Hold still", "50 MP siap. Tahan diam") }),
                 Event::Whole(false) => {
                     self.set_whole(false);
-                    self.say(tr("This ROM's camera gives no 50 MP to apps", "Kamera ROM ini tidak memberi 50 MP ke aplikasi"));
+                    self.say(if self.prefs.deep { tr("This ROM's camera gives no 50 MP to apps", "Kamera ROM ini tidak memberi 50 MP ke aplikasi") } else { tr("The driver refuses. Try Settings › 50 MP with Root", "Ditolak driver. Coba Pengaturan › 50 MP lewat Root") });
                 }
                 Event::Trouble(t) => {
                     log::warn!("trouble: {t}");

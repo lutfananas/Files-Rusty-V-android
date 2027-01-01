@@ -267,15 +267,20 @@ pub enum Comes {
     Jpeg,
     /// As the camera's own chip finished it, without compression. Becomes a JPEG here.
     Loose,
+    /// The same, with an output for raw ones set up that is never asked for: with it the driver lets
+    /// the sensor read every photosite, however dark it is.
+    Beside,
     /// As the sensor saw it, and everything else is done here; next to one of the first kind, which
     /// is thrown away.
     RawToo,
-    /// The same without the other one.
-    Raw,
 }
 impl Comes {
     pub fn raw(self) -> bool {
-        matches!(self, Comes::RawToo | Comes::Raw)
+        self == Comes::RawToo
+    }
+    /// Finished, but not packed yet.
+    pub fn loose(self) -> bool {
+        matches!(self, Comes::Loose | Comes::Beside)
     }
 }
 /// What is asked for on top of a [`Way`] to get every photosite of a sensor.
@@ -292,46 +297,57 @@ pub struct Whole {
 /// about to the nearest it knows, unless it is meant for something that cannot do with another.
 pub const COMPUTE: u64 = 1 << 20;
 /// Xiaomi's kinds of session as an app has to ask for them, "VendorOpMode" in the phone's
-/// mivivendorstreamconfig.json: "SuperHD", with which its camera app takes 50 megapixels, the same
-/// with settings by hand, "ManualHdRaw", which has raw pictures of that size and nothing else, and
-/// "Single" for one lens at the usual size. Asked for with 0x80f3 or 0x900a, the driver passes
-/// everything on to the chip's own one; that has no finished pictures of this size, but may have raw
-/// ones. 0x8005 is only for the driver itself and makes it crash.
+/// mivivendorstreamconfig.json: "SuperHD", with which its camera app takes 50 megapixels, and the same
+/// with settings by hand. In the first the sensor reads every photosite only when it is bright; in the
+/// second always, as long as there is an output for raw pictures. 0x8005 is only for the driver itself
+/// and makes it crash, and so does 0x900e as soon as it has a picture to take.
 const XIAOMI_WHOLE: i32 = 0x9004;
 const XIAOMI_HAND: i32 = 0x9007;
-const XIAOMI_ONE: i32 = 0x9005;
-const XIAOMI_RAW: i32 = 0x900e;
-const XIAOMI_PAST: [i32; 2] = [0x80f3, 0x900a];
-const XIAOMI_APP: &str = "com.android.camera\0";
-/// Its number, the app's name, kind of session: the likeliest first.
+/// What a guest, an app of somebody else, asks for in a session of the usual kind. The driver looks it
+/// up in its [`GUESTS`] and finds one of its own kinds there. The first is for settings by hand.
+const GUEST: i32 = 0xff0a;
+/// Not in that list, unless [`invited`] wrote them into it.
+const GUEST_HAND: i32 = 0xff5a;
+const GUEST_WHOLE: i32 = 0xff5b;
+/// Its usage, the app's name, kind of session.
 type Asked = (Option<i32>, Option<&'static str>, i32);
-const AS_XIAOMI: Asked = (Some(XIAOMI_WHOLE), Some(XIAOMI_APP), XIAOMI_WHOLE);
-const BY_HAND: Asked = (Some(XIAOMI_HAND), Some(XIAOMI_APP), XIAOMI_HAND);
-const KIND_ONLY: Asked = (None, None, XIAOMI_WHOLE);
-const USUAL: Asked = (None, None, 0);
-/// Previews, the picture, as a guest. Xiaomi's app always has two previews.
+/// Previews, the picture, marked as a guest. Xiaomi's app always has two previews.
 ///
-/// Raw comes first. To an app that is not its maker's the driver gives no finished picture: it copies
-/// the preview into that buffer, and sends the photo to a camera that only the system may open. Only
-/// guests are treated better, and Android keeps the mark of a guest to itself, as the driver forgot to
-/// list it. What the sensor saw is not copied from anywhere.
-const WHOLE: [(Asked, Show, Comes, bool); 12] = [
-    ((None, None, XIAOMI_RAW), Show::Both, Comes::RawToo, true),
-    (KIND_ONLY, Show::Both, Comes::RawToo, true),
-    ((None, None, XIAOMI_RAW), Show::Both, Comes::Raw, true),
-    (KIND_ONLY, Show::Both, Comes::Raw, true),
-    ((None, None, XIAOMI_PAST[0]), Show::Both, Comes::Raw, true),
-    ((None, None, XIAOMI_PAST[1]), Show::Both, Comes::Raw, true),
-    (USUAL, Show::Both, Comes::Raw, true),
-    (KIND_ONLY, Show::Both, Comes::Loose, true),
-    (BY_HAND, Show::Both, Comes::Loose, true),
-    (AS_XIAOMI, Show::Both, Comes::Jpeg, true),
-    (USUAL, Show::Both, Comes::Loose, false),
-    (USUAL, Show::Both, Comes::Jpeg, false),
+/// To an app that it takes for its maker's the driver gives no finished picture: it copies the preview
+/// into that buffer, and sends the photo to a camera that only the system may open. Guests get the
+/// photo itself. Android drops the mark of a guest, as the driver forgot to list it, but what a guest
+/// asks for is passed on, and the driver then sets the mark by itself. Alas, its list has no kind with
+/// every photosite: that is what the first four are for.
+const WHOLE: [(Asked, Show, Comes, bool); 7] = [
+    ((Some(GUEST_HAND), None, 0), Show::Both, Comes::Beside, true),
+    ((Some(GUEST_HAND), None, 0), Show::Both, Comes::RawToo, true),
+    ((Some(GUEST_WHOLE), None, 0), Show::Both, Comes::Loose, true),
+    ((Some(GUEST_WHOLE), None, 0), Show::Both, Comes::RawToo, true),
+    ((Some(GUEST), None, 0), Show::Both, Comes::RawToo, true),
+    ((None, None, XIAOMI_HAND), Show::Both, Comes::RawToo, true),
+    ((None, None, XIAOMI_WHOLE), Show::Both, Comes::RawToo, true),
 ];
-/// The ways to every photosite through this door, as [`ways`].
-pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
-    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, comes, guest)| (Way { door, name, usage, steady: true }, Whole { kind, show, comes, guest })).collect();
+/// Where the driver keeps what guests may ask for. It reads the file once, when it starts.
+pub const GUESTS: &str = "/odm/etc/camera/xiaomi/ecoModeconfig.json";
+/// Stands in the file as soon as it is [`invited`].
+pub const INVITED: &str = "0xff5a";
+/// That list with the two kinds for every photosite added in front; what was there stays as it is.
+/// None if it does not look as expected, or has them already.
+pub fn invited(list: &str) -> Option<String> {
+    let modes = list.find("\"ModeList\"")?;
+    let at = modes + list[modes..].find("\"Mode\"")?;
+    let at = at + list[at..].find('[')? + 1;
+    if list.contains(INVITED) || !list[at..].trim_start().starts_with('{') {
+        return None;
+    }
+    // Roles: the main lens, and the long one of phones that have it. The features are those of 0xff0a.
+    let one = |ask: i32, kind: i32, name: &str| format!("\n{{\"Source\":{{\"SdkOpMode\":\"{ask:#x}\",\"RoleId\":[0,20]}},\"Target\":{{\"VendorOpMode\":\"{kind:#x}\",\"FeatureMask\":\"0x200002\",\"Signature\":\"{name}\"}}}},");
+    Some([&list[..at], &one(GUEST_HAND, XIAOMI_HAND, "ManualSuperHD"), &one(GUEST_WHOLE, XIAOMI_WHOLE, "SuperHD"), &list[at..]].concat())
+}
+/// The ways to every photosite through this door, as [`ways`]. `invited`: the driver's list for guests
+/// has the kinds for it.
+pub fn wholes(door: usize, xiaomi: (bool, bool), invited: bool, best: &str) -> Vec<(Way, Whole)> {
+    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0) && (invited || ![Some(GUEST_HAND), Some(GUEST_WHOLE)].contains(u))).map(|((usage, name, kind), show, comes, guest)| (Way { door, name, usage, steady: true }, Whole { kind, show, comes, guest })).collect();
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
     }
@@ -349,19 +365,6 @@ pub fn rising(kinds: &[Vec<usize>]) -> Option<Vec<usize>> {
         last = *a;
         Some(i)
     }).collect()
-}
-/// Questions to a driver that refused all of [`wholes`]: what is it that it does not like? Their
-/// answers only go to the log. The last part says whether there is a picture, of the usual size.
-pub fn doubts(door: usize, xiaomi: (bool, bool)) -> Vec<(&'static str, Way, Whole, bool)> {
-    let way = |usage| Way { door, name: Some(XIAOMI_APP).filter(|_| xiaomi.1), usage: Some(usage).filter(|_| xiaomi.0), steady: true };
-    let w = |kind, show| Whole { kind, show, comes: Comes::Jpeg, guest: true };
-    vec![
-        ("its 50 megapixel kind, only a preview", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), false),
-        ("its 50 megapixel kind, 12 megapixels", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), true),
-        ("its kind for one lens, only a preview", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), false),
-        ("its kind for one lens, 12 megapixels", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), true),
-        ("the usual kind, two previews", Way { door, ..PLAIN }, w(0, Show::Both), true),
-    ]
 }
 /// Writes the kind of session into the message with which an app sets up its camera. Android has a
 /// place for it there, and lets apps fill it in, but the NDK has no word for it. `data` is the
@@ -501,24 +504,40 @@ pub(crate) mod tests {
     }
     #[test]
     fn every_photosite_is_asked_for_in_turns() {
-        let all = wholes(1, (true, true), "");
-        assert_eq!(all.len(), 12);
-        // What the sensor saw comes before what a driver may have copied from the preview.
-        assert!(all[..7].iter().all(|w| w.1.comes.raw()) && !all[7..].iter().any(|w| w.1.comes.raw()));
-        // One that only the driver may use stops the camera for every app.
-        let kinds: Vec<i32> = all.iter().map(|w| w.1.kind).chain(doubts(1, (true, true)).iter().map(|d| d.2.kind)).collect();
-        assert!(kinds.iter().all(|k| [0, 0x80f3].contains(k) || (0x9000..0x9010).contains(k)), "{kinds:x?}");
+        let all = wholes(1, (true, true), true, "");
+        assert_eq!(all.len(), 7);
+        // Kinds that are known to stop the camera for every app.
+        assert!(all.iter().all(|w| ![0x8005, 0x900e].contains(&w.1.kind)));
         assert!(all.iter().all(|w| w.0.door == 1));
         // No two ask for the same.
         assert!(all.iter().enumerate().all(|(i, a)| !all[..i].contains(a)));
+        // The driver only looks at what a guest asks for when the session is of the usual kind.
+        assert!(all.iter().all(|w| (w.1.kind == 0) == w.0.usage.is_some()));
         // What worked before comes first, and nothing is lost.
         let best = format!("{:?}", all[4]);
-        let again = wholes(1, (true, true), &best);
-        assert_eq!((again[0], again.len()), (all[4], 12));
+        let again = wholes(1, (true, true), true, &best);
+        assert_eq!((again[0], again.len()), (all[4], 7));
         assert_eq!(again[1], all[0]);
+        // Uninvited, nobody asks for what the driver does not know.
+        assert_eq!(wholes(1, (true, true), false, ""), all[4..]);
         // Without the maker's settings only the plain ways are left.
-        assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
-        assert!(doubts(1, (false, false)).iter().all(|d| d.1.name.is_none() && d.1.usage.is_none()));
+        assert!(wholes(0, (false, false), true, "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
+    }
+    #[test]
+    fn guests_are_invited_once_and_nothing_else_changes() {
+        let old = "/* \u{6ce8} Mode: [ \n*/\n{\n  \"ModeList\":\n  {\n    \"Mode\": [\n      {\"Source\":{\"SdkOpMode\": \"0xff0a\",\"RoleId\": [0,20]},\"Target\":{\"VendorOpMode\": \"0x9008\"}}\n    ]\n  }\n}\n";
+        let new = invited(old).unwrap();
+        let body = |s: &str| serde_json::from_str::<serde_json::Value>(&s[s.find("*/").unwrap() + 2..]).unwrap()["ModeList"]["Mode"].as_array().unwrap().clone();
+        let (a, b) = (body(old), body(&new));
+        assert_eq!((b.len(), &b[2..]), (3, &a[..]));
+        assert_eq!((b[0]["Source"]["SdkOpMode"].as_str(), b[0]["Target"]["VendorOpMode"].as_str()), (Some("0xff5a"), Some("0x9007")));
+        assert_eq!((b[1]["Source"]["SdkOpMode"].as_str(), b[1]["Target"]["VendorOpMode"].as_str()), (Some("0xff5b"), Some("0x9004")));
+        assert!(new.contains(INVITED) && new.starts_with(&old[..40]));
+        // Not twice, and not when it is something else.
+        assert_eq!(invited(&new), None);
+        for s in ["", "{}", "{\"ModeList\":{\"Mode\":[]}}", "{\"ModeList\":{\"Mode\":1}}", "{\"Mode\":[{}]}"] {
+            assert_eq!(invited(s), None, "{s}");
+        }
     }
     #[test]
     fn outputs_are_picked_in_rising_order() {

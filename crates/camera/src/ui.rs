@@ -1286,7 +1286,7 @@ impl App {
                 format!("{fps} fps")
             }
         };
-        vec![
+        let mut v = vec![
             head(tr("CAPTURE", "PENGAMBILAN")),
             val(tr("Photo Resolution", "Resolusi Foto"), mp),
             val(tr("Record Video", "Rekam Video"), film(f)),
@@ -1304,7 +1304,12 @@ impl App {
             sw(tr("Scan QR Codes", "Pindai Kode QR"), p.codes),
             sw(tr("Camera Sounds", "Suara Kamera"), p.sound),
             sw(tr("Keep Last Mode", "Pertahankan Mode Terakhir"), p.keep),
-        ]
+        ];
+        // Last, so that the others keep their numbers on phones without it.
+        if self.lenses.iter().any(|l| l.whole.is_some()) {
+            v.push(sw(tr("50 MP with Root", "50 MP lewat Root"), p.deep));
+        }
+        v
     }
     pub(crate) fn row(&mut self, i: usize) {
         if self.shelf {
@@ -1330,6 +1335,14 @@ impl App {
             14 => p.codes = !p.codes,
             15 => p.sound = !p.sound,
             16 => p.keep = !p.keep,
+            17 => {
+                p.deep = !p.deep;
+                let on = p.deep;
+                if on {
+                    self.set_whole(true);
+                }
+                self.say(if on { tr("50 MP will change a camera setting as root, until the phone restarts", "50 MP akan mengubah setelan kamera lewat root, sampai HP dimulai ulang") } else { tr("The camera setting is back to normal", "Setelan kamera kembali seperti semula") });
+            }
             _ => {}
         }
     }

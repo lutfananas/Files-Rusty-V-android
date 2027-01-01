@@ -96,6 +96,8 @@ pub struct Want {
     pub photo: usize,
     /// Every single photosite instead: [`Lens::whole`].
     pub whole: bool,
+    /// For that the owner lets this app change the driver's list for guests, as root.
+    pub deep: bool,
     /// The sensor's own pictures as well: `keep` as files, else only for the making of better ones.
     pub raw: bool,
     pub keep: bool,

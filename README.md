@@ -164,17 +164,22 @@ that app, neither code nor models.
   what it is for: preview for the screen, photo, pictures for the processor, raw. The NDK sorts them by address, so `lined`
   makes buffers until the addresses rise in that order; in any other, the photo never comes, or each picture of the preview is
   taken for one.
-* An app that is not its maker's gets a fake from that driver: it copies the 1440×1080 preview to the front of the 50 MP
-  buffer, leaves the rest at zero, which looks green, and sends the photo to a camera only the system may open. It would treat
-  a guest better, but Android drops the mark of a guest, as the driver does not list it among its session settings. So
-  the app asks for what the sensor saw (RAW16, 8192×6144) first, which takes no such detour, and develops it like an HDR+
-  photo of one exposure. `whole.rs` looks at every picture before it counts: no empty rows or columns, and no numbers in the
-  wrong order. It also brings photosites that stand in fours into the usual order, and finds out how many bits there are.
-  Up to 12 ways are tried, each with a test picture (`lens::wholes`); the first good one is kept. A driver that crashes over
-  one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to write
-  into the log what the driver does not like. Whether the raw ways work on a phone was read from its driver and is not
-  proven yet. Finished pictures are taken half a stop darker and lifted afterwards, as bright places burn out
-  sooner. 50 MP is for good light: in the dark the merged 12 MP are cleaner.
+* To an app that it takes for its maker's, that driver gives a fake: it copies the 1440×1080 preview to the front of the 50 MP
+  buffer, leaves the rest at zero, which looks green, and sends the photo to a camera only the system may open. Only *guests*
+  get the photo itself. Android drops the mark of a guest, as the driver does not list it among its session settings, but a
+  session of the usual kind may say what it is for (`com.xiaomi.sessionparams.operation`); the driver looks that up in
+  `/odm/etc/camera/xiaomi/ecoModeconfig.json`, and marks the session by itself. No entry there has every photosite.
+* So there are two groups of ways (`lens::wholes`), each tried with a test picture; the first good one is kept. Three need
+  nothing: the guest's kind for settings by hand, and Xiaomi's own two with raw pictures. Four more need **Settings › 50 MP
+  with Root**, which is off at first: `droid::door` lays a copy of that list, with two lines more (`lens::invited`), over the
+  phone's own with a bind mount and restarts the camera driver. No file of the phone is changed; switching it off, or restarting
+  the phone, brings the old list back. All this was read from the driver of one phone and is not proven on it yet.
+* In dim light the sensor reads every photosite only if an output for raw pictures is set up in a session of the kind 0x9007;
+  the others then make 12 MP larger. `whole.rs` refuses pictures with empty rows or columns and raw ones with numbers in the wrong
+  order, brings photosites that stand in fours into the usual order, and finds out how many bits there are. How fine the details
+  are is written into the log. A driver that crashes over a way is given time to come back. If none works, photos stay at 12 MP.
+  Photos are taken half a stop darker and lifted afterwards, as bright places burn out sooner. 50 MP is for good light: in
+  the dark the merged 12 MP are cleaner.
 
 `config.rs` reads configs of GCam ports, which are Android settings files: a value for every lens in every profile.
 Settings with a counterpart here are translated: sharpness, noise, chroma noise, contrast curve, black point,

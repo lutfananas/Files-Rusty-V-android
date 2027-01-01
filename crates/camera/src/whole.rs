@@ -51,6 +51,18 @@ fn look(w: usize, h: usize, step: usize, at: impl Fn(usize, usize) -> Option<i32
     let torn = (across.max(down) + 4096) as f32 / (across.min(down) + 4096) as f32;
     if torn > 8.0 { Came::Torn(torn) } else { Came::Whole }
 }
+/// How much the smallest details differ from those twice as large, for the log: about 0.3 or less where
+/// a picture of a quarter of the size was made larger, or where everything is blurred; 1 in pure noise.
+pub fn fine(l: &Loose) -> f32 {
+    let bend = |by: usize| -> u64 {
+        (0..64).map(|i| (2 * i + 1) * l.h / 128).map(|y| {
+            let row = l.y.get(y * l.y_row..).unwrap_or_default();
+            let row = &row[..row.len().min(l.w)];
+            (by..row.len().saturating_sub(by)).step_by(7).map(|x| (row[x - by] as i32 + row[x + by] as i32 - 2 * row[x] as i32).unsigned_abs() as u64).sum::<u64>()
+        }).sum()
+    };
+    bend(1) as f32 / bend(2).max(1) as f32
+}
 pub fn loose(l: &Loose) -> Came {
     look(l.w, l.h, 1, |x, y| {
         let c = y / 2 * l.c_row + x / 2 * l.c_step;
@@ -215,6 +227,20 @@ mod tests {
     }
     fn quad(w: usize, h: usize) -> Vec<u16> {
         (0..w * h).map(|i| scene(i % w, i / w, CFA[(i / w >> 1 & 1) * 2 + (i % w >> 1 & 1)])).collect()
+    }
+    #[test]
+    fn enlarged_pictures_have_no_small_details() {
+        let (w, h) = (1024, 768);
+        let random = |i: usize| ((i as u32).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(0x85eb_ca6b) >> 25) as i32;
+        let (real, c) = ((0..w * h).map(|i| (60 + random(i)) as u8).collect::<Vec<_>>(), vec![128u8; w * h / 2]);
+        let big: Vec<u8> = (0..w * h).map(|i| {
+            let (x, y) = (i % w, i / w / 2);
+            let at = |x: usize| real[y * w + x / 2] as u32;
+            (at(x) + at(x + 1)).div_ceil(2) as u8
+        }).collect();
+        let f = |y: &[u8]| fine(&Loose { w, h, y, y_row: w, u: &c, v: &c, c_row: w, c_step: 2 });
+        assert!(f(&real) > 0.8 && f(&big) < 0.4, "{} {}", f(&real), f(&big));
+        assert!(f(&[]).is_finite());
     }
     #[test]
     fn a_preview_in_a_large_buffer_is_no_photo() {
