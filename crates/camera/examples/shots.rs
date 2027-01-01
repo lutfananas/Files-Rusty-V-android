@@ -699,6 +699,25 @@ fn main() {
         p.app.act_for_tests(Act::Choice(Tool::Motion, 1));
         p.run(0.6);
         p.shot("whole-off");
+        // As root only when the owner says so, and then 50 MP is on right away.
+        let deep = |p: &Phone| { let w = p.world.borrow(); let w = w.want.as_ref().unwrap(); (w.whole, w.deep) };
+        assert_eq!(deep(&p), (false, false));
+        p.app.act_for_tests(Act::Settings(true));
+        p.run(0.8);
+        p.drag((201.0, 760.0), (201.0, 200.0), 0.3);
+        p.run(1.0);
+        p.shot("whole-root-off");
+        p.app.act_for_tests(Act::Row(17));
+        p.run(0.5);
+        p.shot("whole-root-on");
+        assert_eq!(deep(&p), (true, true));
+        p.app.act_for_tests(Act::Row(17));
+        p.run(0.3);
+        assert!(!deep(&p).1);
+        p.app.back();
+        p.world.borrow_mut().events.push(Event::Whole(false));
+        p.run(0.5);
+        p.shot("whole-refused");
         assert!(!asked(&p).0);
     }
     if go("addme") {
