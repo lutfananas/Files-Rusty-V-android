@@ -160,8 +160,10 @@ that app, neither code nor models.
   (`still::soothe`); other colours stay.
 * **50 MP** (Photo, main lens, 1×): every photosite by itself instead of four joined. Xiaomi drivers list the size apart
   from Android's, and want their own kind of session (0x80F3), for which the NDK has no word: `session.rs` writes it into
-  the message to the camera service. Several ways are tried, each with a test picture, and the one that worked is kept;
-  if none does, photos stay at 12 MP. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
+  the message to the camera service. Up to 16 ways are tried, each with a test picture, and the one that worked is kept:
+  with a second preview in the maker's own layout, as its camera app has it, or with the picture uncompressed
+  (`still::packed` makes the JPEG). If none works, photos stay at 12 MP, and a few more sessions are asked for only to
+  write into the log what the driver does not like. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
   It is for good light: in the dark the merged 12 MP are cleaner.
 
 `config.rs` reads configs of GCam ports, which are Android settings files: a value for every lens in every profile.
@@ -203,8 +205,9 @@ sessions exist only in Java. The ultrawide lens of this phone films at up to 30,
 ## Lumina Probe
 
 `cargo xtask apk probe` builds an app that writes down what a phone's cameras can do: Camera2 characteristics
-with the maker's own keys, encoders and, with root, the HAL, JAR and configuration files, and the few libraries that choose the sensor's
-mode as a whole. The report is a ZIP
+with the maker's own keys, encoders and, with root, the HAL, JAR and configuration files, the few libraries that choose the sensor's
+mode or decide on sessions as a whole, and the log of the camera's drivers. Where Xiaomi's camera app is installed, it opens that and
+writes down how the app sets the camera up while the owner takes a picture at 50 MP. The report is a ZIP
 in Download; nothing is sent anywhere.
 
 ## Licences

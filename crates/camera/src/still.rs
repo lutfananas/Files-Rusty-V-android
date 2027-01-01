@@ -377,6 +377,55 @@ pub fn flipped(d: &[u8]) -> Option<Vec<u8>> {
     let i = lumina::hdr::turned(lumina::meta::unjpeg(d).ok()?, 2);
     lumina::meta::jpeg(&i, 97, lumina::meta::exif_for_copy(d).as_deref()).ok()
 }
+/// A picture as the camera's own chip makes it: brightness, and colours at half the size.
+pub struct Loose<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub y: &'a [u8],
+    pub y_row: usize,
+    pub u: &'a [u8],
+    pub v: &'a [u8],
+    pub c_row: usize,
+    pub c_step: usize,
+}
+impl jpeg_encoder::ImageBuffer for Loose<'_> {
+    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType {
+        jpeg_encoder::JpegColorType::Ycbcr
+    }
+    fn width(&self) -> u16 {
+        self.w as u16
+    }
+    fn height(&self) -> u16 {
+        self.h as u16
+    }
+    fn fill_buffers(&self, y: u16, to: &mut [Vec<u8>; 4]) {
+        let (y, c) = (y as usize * self.y_row, y as usize / 2 * self.c_row);
+        to[0].extend_from_slice(&self.y[y..y + self.w]);
+        for (to, from) in to[1..3].iter_mut().zip([self.u, self.v]) {
+            to.extend((0..self.w).map(|x| from[c + x / 2 * self.c_step]));
+        }
+    }
+}
+/// Writes into a file by how many degrees it is to be turned clockwise, where it has a place for it.
+pub fn turned(d: &mut [u8], degrees: i32) {
+    if let Some((p, le)) = note(d) {
+        d[p + !le as usize] = [1, 6, 3, 8][degrees.rem_euclid(360) as usize / 90];
+    }
+}
+/// Turns it into a JPEG file with a place for [`turned`].
+pub fn packed(l: Loose, quality: u8) -> anyhow::Result<Vec<u8>> {
+    let (w, h) = (l.w, l.h);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    anyhow::ensure!(w > 0 && h > 0 && w < 65_536 && h < 65_536 && l.y_row >= w && l.c_step > 0 && l.c_row > (cw - 1) * l.c_step, "odd picture {w}x{h}");
+    anyhow::ensure!(l.y.len() >= l.y_row * (h - 1) + w && l.u.len().min(l.v.len()) > l.c_row * (ch - 1) + (cw - 1) * l.c_step, "the picture is not complete");
+    let exif = [b"Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".as_slice(), &[1, 0, 0, 0], &[0; 4]].concat();
+    let mut out = Vec::with_capacity(w * h / 3);
+    let mut e = jpeg_encoder::Encoder::new(&mut out, quality);
+    e.set_sampling_factor(jpeg_encoder::SamplingFactor::F_2_2);
+    e.add_app_segment(1, &exif)?;
+    e.encode_image(l)?;
+    Ok(out)
+}
 /// Width and height of a JPEG file, by its head.
 pub fn size(d: &[u8]) -> Option<(u32, u32)> {
     let mut p = 2;
@@ -456,6 +505,23 @@ mod tests {
             }
         }
         f32::sqrt(s / n)
+    }
+    #[test]
+    fn loose_pictures_become_files() {
+        // Grey from left to right, red below; rows are longer than they have to be.
+        let (w, h, row) = (64usize, 48usize, 80usize);
+        let y: Vec<u8> = (0..row * h).map(|i| (i % row * 3) as u8).collect();
+        let c: Vec<u8> = (0..row * h / 2).map(|i| if i / row < h / 4 { 128 } else { [100, 200][i % 2] }).collect();
+        let l = |y| Loose { w, h, y, y_row: row, u: &c, v: &c[1..], c_row: row, c_step: 2 };
+        let mut f = packed(l(&y), 95).unwrap();
+        turned(&mut f, 90);
+        assert_eq!(size(&f), Some((64, 48)));
+        assert_eq!(f[note(&f).unwrap().0], 6);
+        let i = lumina::meta::unjpeg(&f).unwrap();
+        let at = |x: usize, y: usize| { let p = (y * i.w as usize + x) * 4; [i.px[p] as i32, i.px[p + 1] as i32, i.px[p + 2] as i32] };
+        assert!(at(40, 5).iter().all(|v| (v - 120).abs() < 8), "{:?}", at(40, 5));
+        assert!(at(40, 40)[0] > at(40, 40)[1] + 60, "{:?}", at(40, 40));
+        assert!(packed(l(&y[..row * 20]), 95).is_err());
     }
     #[test]
     fn a_shaky_night_shot_gets_calm() {

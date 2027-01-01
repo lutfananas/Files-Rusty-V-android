@@ -251,38 +251,83 @@ pub fn ways(doors: usize, xiaomi: (bool, bool), steady: bool, best: &str) -> Vec
     v
 }
 
+/// How the preview is asked for while every photosite is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Show {
+    /// As pictures for the processor: what this app does everywhere else.
+    Plain,
+    /// The same, but marked as meant for the screen as well.
+    Screen,
+    /// One in the maker's own layout only for the screen, which nobody looks at, and a plain one
+    /// next to it. So do the makers' apps, with one of the two for finding faces and scenes.
+    Both,
+    /// Only the first of the two: for [`doubts`].
+    Blind,
+}
 /// What is asked for on top of a [`Way`] to get every photosite of a sensor.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Whole {
     /// The maker's own kind of session; 0 is the usual one.
     pub kind: i32,
-    /// Further marks on the buffers. Android moves a size it was not told about to the nearest it
-    /// knows, unless they are marked as meant for something that cannot do with another size.
-    pub marks: u64,
+    pub show: Show,
+    /// The picture comes without compression, and becomes a JPEG here.
+    pub loose: bool,
 }
-/// Meant for computing on the graphics chip, and for an encoder of films.
-const COMPUTE: u64 = 1 << 20;
-const ENCODE: u64 = 1 << 16;
-/// Xiaomi's "StreamConfigModeUltraPixelPhotography", which its camera app uses for 50 megapixels.
+/// A mark on the buffers: for computing on the graphics chip. Android moves a size it was not told
+/// about to the nearest it knows, unless it is meant for something that cannot do with another.
+pub const COMPUTE: u64 = 1 << 20;
+/// Xiaomi's "StreamConfigModeUltraPixelPhotography", which its camera app uses for 50 megapixels,
+/// and its kind for a single lens at the usual size.
 const XIAOMI_WHOLE: i32 = 0x80f3;
-/// Its number, the app's name, kind of session, marks: the likeliest first.
-const WHOLE: [(Option<i32>, Option<&str>, i32, u64); 8] = [
-    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), XIAOMI_WHOLE, COMPUTE),
-    (None, None, XIAOMI_WHOLE, COMPUTE),
-    (None, None, 0, COMPUTE),
-    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), 0, COMPUTE),
-    (Some(XIAOMI_WHOLE), Some("com.oplus.camera\0"), XIAOMI_WHOLE, COMPUTE),
-    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), XIAOMI_WHOLE, ENCODE),
-    (None, None, XIAOMI_WHOLE, ENCODE),
-    (None, None, 0, ENCODE),
+const XIAOMI_ONE: i32 = 0x8005;
+const XIAOMI_APP: &str = "com.android.camera\0";
+/// Its number, the app's name, kind of session: the likeliest first.
+type Asked = (Option<i32>, Option<&'static str>, i32);
+const AS_XIAOMI: Asked = (Some(XIAOMI_WHOLE), Some(XIAOMI_APP), XIAOMI_WHOLE);
+const KIND_ONLY: Asked = (None, None, XIAOMI_WHOLE);
+const USUAL: Asked = (None, None, 0);
+/// A preview for the processor alone was refused by the phone this was made for, whatever else was
+/// asked for, so that comes last.
+const WHOLE: [(Asked, Show, bool); 16] = [
+    (AS_XIAOMI, Show::Both, false),
+    (KIND_ONLY, Show::Both, false),
+    (AS_XIAOMI, Show::Screen, false),
+    (KIND_ONLY, Show::Screen, false),
+    ((Some(XIAOMI_WHOLE), None, XIAOMI_WHOLE), Show::Both, false),
+    ((Some(XIAOMI_WHOLE), Some("com.android.camera"), XIAOMI_WHOLE), Show::Both, false),
+    (AS_XIAOMI, Show::Both, true),
+    (AS_XIAOMI, Show::Screen, true),
+    (KIND_ONLY, Show::Both, true),
+    (USUAL, Show::Both, false),
+    (USUAL, Show::Screen, false),
+    (USUAL, Show::Both, true),
+    (AS_XIAOMI, Show::Plain, false),
+    (KIND_ONLY, Show::Plain, false),
+    (AS_XIAOMI, Show::Plain, true),
+    (USUAL, Show::Plain, true),
 ];
 /// The ways to every photosite through this door, as [`ways`].
 pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
-    let mut v: Vec<_> = WHOLE.into_iter().filter(|(u, n, ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|(usage, name, kind, marks)| (Way { door, name, usage, steady: true }, Whole { kind, marks })).collect();
+    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, loose)| (Way { door, name, usage, steady: true }, Whole { kind, show, loose })).collect();
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
     }
     v
+}
+/// Questions to a driver that refused all of [`wholes`]: what is it that it does not like? Their
+/// answers only go to the log. The last part says whether there is a picture, of the usual size.
+pub fn doubts(door: usize, xiaomi: (bool, bool)) -> Vec<(&'static str, Way, Whole, bool)> {
+    let way = |usage| Way { door, name: Some(XIAOMI_APP).filter(|_| xiaomi.1), usage: Some(usage).filter(|_| xiaomi.0), steady: true };
+    let w = |kind, show| Whole { kind, show, loose: false };
+    vec![
+        ("its 50 megapixel kind, one preview for the screen", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Blind), true),
+        ("its 50 megapixel kind, 12 megapixels", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), true),
+        ("its 50 megapixel kind, only a preview", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), false),
+        ("its kind for one lens, one preview for the screen", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Blind), true),
+        ("its kind for one lens, two previews", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), true),
+        ("its kind for one lens, plain preview", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Plain), true),
+        ("the usual kind, two previews", Way { door, ..PLAIN }, w(0, Show::Both), true),
+    ]
 }
 /// Writes the kind of session into the message with which an app sets up its camera. Android has a
 /// place for it there, and lets apps fill it in, but the NDK has no word for it. `data` is the
@@ -423,15 +468,18 @@ pub(crate) mod tests {
     #[test]
     fn every_photosite_is_asked_for_in_turns() {
         let all = wholes(1, (true, true), "");
-        assert_eq!(all.len(), 8);
-        assert!(all.iter().all(|w| w.0.door == 1 && w.1.marks != 0));
+        assert_eq!(all.len(), 16);
+        assert!(all.iter().all(|w| w.0.door == 1));
+        // No two ask for the same.
+        assert!(all.iter().enumerate().all(|(i, a)| !all[..i].contains(a)));
         // What worked before comes first, and nothing is lost.
         let best = format!("{:?}", all[4]);
         let again = wholes(1, (true, true), &best);
-        assert_eq!((again[0], again.len()), (all[4], 8));
+        assert_eq!((again[0], again.len()), (all[4], 16));
         assert_eq!(again[1], all[0]);
         // Without the maker's settings only the plain ways are left.
         assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
+        assert!(doubts(1, (false, false)).iter().all(|d| d.1.name.is_none() && d.1.usage.is_none()));
     }
     #[test]
     fn only_the_right_message_gets_another_kind() {

@@ -8,7 +8,7 @@ use camera::dng::{self, Raw};
 use camera::eyes::Eyes;
 use camera::feed::Feed;
 use camera::flow::{Motion, Watch};
-use camera::lens::{PLAIN, Way, Whole};
+use camera::lens::{PLAIN, Show, Way, Whole};
 use camera::rig::*;
 use camera::series::{Raws, Series};
 use droid::cams::{self, Cam, Manager, Meta};
@@ -339,6 +339,40 @@ unsafe extern "C" fn on_jpeg(p: *mut c_void, r: *mut sys::AImageReader) {
         }
     }
 }
+/// Every photosite without compression. It is packed right here: nothing else waits for this thread.
+unsafe extern "C" fn on_loose(p: *mut c_void, r: *mut sys::AImageReader) {
+    let c = unsafe { ctx(p) };
+    let closed = c.closed.read().unwrap();
+    if *closed {
+        return;
+    }
+    let mut i = null_mut();
+    // SAFETY: a new image is owned from here on.
+    if unsafe { sys::AImageReader_acquireNextImage(r, &mut i) }.0 != 0 || i.is_null() {
+        return;
+    }
+    let i = Image(i);
+    let start = clock::us();
+    let Some(f) = i.frame(c.about, 1.0, None) else { return };
+    let l = camera::still::Loose { w: f.w as usize, h: f.h as usize, y: f.y, y_row: f.y_row, u: f.u, v: f.v, c_row: f.c_row, c_step: f.c_step };
+    match camera::still::packed(l, 92) {
+        Ok(d) => {
+            log::info!("every photosite: {} x {} packed in {} ms", f.w, f.h, (clock::us() - start) / 1000);
+            let _ = c.tx.send(Msg::Jpeg(c.serial, d));
+        }
+        Err(e) => log::error!("every photosite: {e:#}"),
+    }
+}
+/// A preview nobody looks at.
+unsafe extern "C" fn on_spare(p: *mut c_void, r: *mut sys::AImageReader) {
+    let c = unsafe { ctx(p) };
+    let closed = c.closed.read().unwrap();
+    let mut i = null_mut();
+    // SAFETY: given back at once.
+    if !*closed && unsafe { sys::AImageReader_acquireLatestImage(r, &mut i) }.0 == 0 && !i.is_null() {
+        drop(Image(i));
+    }
+}
 unsafe extern "C" fn on_raw(p: *mut c_void, r: *mut sys::AImageReader) {
     let c = unsafe { ctx(p) };
     let closed = c.closed.read().unwrap();
@@ -372,6 +406,8 @@ unsafe extern "C" fn on_raw(p: *mut c_void, r: *mut sys::AImageReader) {
     }
 }
 
+/// Marks on buffers: for the graphics chip, and for what puts the screen together.
+const SCREEN: u64 = 1 << 8 | 1 << 11;
 struct Reader(*mut sys::AImageReader, *mut sys::ANativeWindow);
 impl Reader {
     /// `marks`: more that the buffers are for.
@@ -379,8 +415,8 @@ impl Reader {
         // SAFETY: the reader is owned by the result; the listener's context is never freed.
         unsafe {
             let mut r = null_mut();
-            // 3: the processor reads it often. Else: for the film encoder.
-            let s = sys::AImageReader_newWithUsage(w, h, format, if format == cams::PRIVATE { 1 << 16 } else { 3 } | marks, most, &mut r);
+            // 3: the processor reads it often. Else: for the screen.
+            let s = sys::AImageReader_newWithUsage(w, h, format, if format == cams::PRIVATE { SCREEN } else { 3 } | marks, most, &mut r);
             ensure!(s.0 == 0 && !r.is_null(), "no buffers for {w}x{h} ({})", s.0);
             let mut me = Reader(r, null_mut());
             let mut l = sys::AImageReader_ImageListener { context: c as *const Ctx as *mut c_void, onImageAvailable: Some(f) };
@@ -443,6 +479,8 @@ impl Setup {
 struct Session {
     ptr: *mut sys::ACameraCaptureSession,
     view: Reader,
+    /// Another preview, which only the driver needs.
+    spare: Option<Reader>,
     jpeg: Option<Reader>,
     raw: Option<Reader>,
     tape: Option<Tape>,
@@ -450,6 +488,13 @@ struct Session {
     ctx: &'static Ctx,
     /// Pictures per second.
     fps: u32,
+}
+impl Session {
+    /// Where every picture of the preview goes.
+    fn views(&self) -> Vec<*mut sys::ANativeWindow> {
+        let blind = self.plan.whole.is_some_and(|w| w.show == Show::Blind);
+        [Some(self.view.1).filter(|_| !blind), self.spare.as_ref().map(|r| r.1)].into_iter().flatten().collect()
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -738,9 +783,11 @@ const SEC: i64 = 1_000_000;
 const WAIT: i64 = 12 * SEC;
 /// Stands for the best way where none was good.
 const NONE: &str = "none";
+/// The same for every photosite. The number grows with new ways, so that they get their chance.
+const NOWHERE: &str = "none of 2";
 /// Older versions wrote these lines differently.
 fn known(line: &str) -> bool {
-    line.contains("name:") || line.ends_with(NONE)
+    line.contains("name:") || line.ends_with(NONE) || line.ends_with(NOWHERE)
 }
 impl Engine {
     pub fn start(cams: Arc<Vec<Known>>, phone: Arc<Phone>, shared: Arc<Shared>, tx: Sender<Msg>, rx: Receiver<Msg>) -> Result<std::thread::JoinHandle<()>> {
@@ -832,8 +879,12 @@ impl Engine {
                 self.came += 1;
                 self.seen = m;
             }
-            Msg::Jpeg(s, d) if s == now => {
+            Msg::Jpeg(s, mut d) if s == now => {
+                let loose = self.ses.as_ref().is_some_and(|s| s.plan.whole.is_some_and(|w| w.loose));
                 if let Some(p) = self.pending.iter_mut().find(|p| !p.whole()) {
+                    if loose {
+                        camera::still::turned(&mut d, p.turn);
+                    }
                     p.news = clock::us();
                     p.shot.jpegs.push(d);
                 }
@@ -1099,9 +1150,11 @@ impl Engine {
         }
         if let Some(size) = k.lens.whole.filter(|_| w.whole).map(|s| (s.0 as i32, s.1 as i32)) {
             let best = self.best(size.0 as u32);
-            let most = if best == NONE { 3 } else { usize::MAX };
+            let most = if best == NOWHERE { 3 } else { usize::MAX };
             if let Some(door) = (1..=k.doors.len()).chain([0]).find(|d| k.door(*d).whole == Some(size)) {
-                let view = self.view(k.door(door), ratio(size), 1600, 24);
+                let d = k.door(door);
+                // What the maker's app shows meanwhile.
+                let view = Some((1440, 1080)).filter(|v| d.has(cams::YUV, v.0, v.1) && ratio(size) < 1.4).unwrap_or_else(|| self.view(d, ratio(size), 1600, 24));
                 v.extend(camera::lens::wholes(door, (c.xiaomi, c.named), best).into_iter().take(most).map(|(way, whole)| Plan { view, jpeg: Some(size), raw: None, film: None, live: false, way, whole: Some(whole) }));
             }
         }
@@ -1141,8 +1194,16 @@ impl Engine {
         let about = About { lens: w.lens, serial: self.serial, turn: k.cam.turn, mirror: k.lens.front, base: k.lens.base };
         let c: &'static Ctx = Box::leak(Box::new(Ctx { serial: self.serial, tx: self.tx.clone(), shared: self.shared.clone(), phone: self.phone.clone(), about, watch: Default::default(), live: Mutex::new(None), closed: RwLock::new(false) }));
         let t0 = clock::us();
+        let mut unknown = setup.whole && k.lens.whole.is_some_and(|s| !self.best(s.0).contains("Whole {") && self.best(s.0) != NOWHERE);
+        if unknown && self.skip == 0 {
+            self.trouble(tr("Looking for a way to 50 MP…", "Mencari jalan ke 50 MP…"));
+        }
         let mut last = anyhow::anyhow!("no way to set it up");
         for (i, p) in plans.into_iter().enumerate().skip(self.skip) {
+            if unknown && p.whole.is_none() {
+                unknown = false;
+                self.doubt(w, c);
+            }
             if self.dev.as_ref().is_some_and(|d| d.door != p.way.door || p.fresh() && d.used.get()) {
                 self.dev = None;
             }
@@ -1174,7 +1235,7 @@ impl Engine {
                             Some(_) => (self.trial, self.skip) = (Some((clock::us(), false)), i),
                             None => {
                                 if let Some(s) = k.lens.whole {
-                                    self.learn(s.0, NONE);
+                                    self.learn(s.0, NOWHERE);
                                 }
                                 self.event(Event::Whole(false));
                             }
@@ -1201,6 +1262,38 @@ impl Engine {
         }
         Err(last)
     }
+    /// Every photosite was refused in every way: finds out what it is that the driver does not
+    /// like. Once; only the log hears about it.
+    fn doubt(&mut self, w: &Want, c: &'static Ctx) {
+        let k = self.cams.clone();
+        let k = &k[w.lens];
+        let Some(door) = (1..=k.doors.len()).chain([0]).find(|d| k.door(*d).whole.is_some()) else { return };
+        let d = k.door(door);
+        let usual = photos(d).first().map(|s| (s.0 as i32, s.1 as i32));
+        let view = Some((1440, 1080)).filter(|v| d.has(cams::YUV, v.0, v.1)).unwrap_or_else(|| self.view(d, 4.0 / 3.0, 1600, 24));
+        for (what, way, whole, picture) in camera::lens::doubts(door, (d.xiaomi, d.named)) {
+            self.dev = None;
+            match self.device(w.lens, door, c) {
+                Ok(d) => self.dev = Some(d),
+                Err(e) => {
+                    log::warn!("doubt: {e:#}");
+                    return;
+                }
+            }
+            let p = Plan { view, jpeg: usual.filter(|_| picture), raw: None, film: None, live: false, way, whole: Some(whole) };
+            match self.build(w, &p, c) {
+                Ok(s) => {
+                    log::info!("doubt: {what}: taken");
+                    // SAFETY: open until here; nothing was ever asked of it.
+                    unsafe { sys::ACameraCaptureSession_close(s.ptr) };
+                    self.dev = None;
+                    drop(s);
+                }
+                Err(e) => log::info!("doubt: {what}: {e:#}"),
+            }
+        }
+        self.dev = None;
+    }
     fn device(&self, lens: usize, door: usize, c: &'static Ctx) -> Result<Device> {
         let id = CString::new(self.cams[lens].door(door).id.as_str())?;
         let mut cb = sys::ACameraDevice_StateCallbacks { context: c as *const Ctx as *mut c_void, onDisconnected: Some(on_gone), onError: Some(on_error) };
@@ -1220,12 +1313,19 @@ impl Engine {
     }
     fn build(&self, w: &Want, p: &Plan, c: &'static Ctx) -> Result<Session> {
         let Some(d) = &self.dev else { bail!("closed") };
-        let view = Reader::new(cams::YUV, p.view, 5, 0, c, on_preview)?;
-        let jpeg = p.jpeg.map(|s| Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live || p.whole.is_some() { 2 } else { 10 }, p.whole.map_or(0, |w| w.marks), c, on_jpeg)).transpose()?;
+        let show = p.whole.map_or(Show::Plain, |w| w.show);
+        let view = Reader::new(cams::YUV, p.view, 5, if show == Show::Screen { SCREEN } else { 0 }, c, on_preview)?;
+        let spare = matches!(show, Show::Both | Show::Blind).then(|| Reader::new(cams::PRIVATE, p.view, 4, 0, c, on_spare)).transpose()?;
+        let jpeg = p.jpeg.map(|s| match p.whole {
+            Some(Whole { loose: true, .. }) => Reader::new(cams::YUV, s, 2, camera::lens::COMPUTE, c, on_loose),
+            Some(_) => Reader::new(cams::JPEG, s, 2, camera::lens::COMPUTE, c, on_jpeg),
+            None => Reader::new(cams::JPEG, s, if p.film.is_some() && !p.live { 2 } else { 10 }, 0, c, on_jpeg),
+        }).transpose()?;
         let raw = p.raw.map(|s| Reader::new(cams::RAW16, s, 8, 0, c, on_raw)).transpose()?;
         let tape = p.film.map(|f| Tape::new(f, p.live)).transpose()?;
-        let mut s = Session { ptr: null_mut(), view, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
-        let all: Vec<*mut sys::ANativeWindow> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().and_then(|t| t.window.as_ref()).map(|t| t.ptr().as_ptr())].into_iter().flatten().collect();
+        let mut s = Session { ptr: null_mut(), view, spare, jpeg, raw, tape, plan: p.clone(), ctx: c, fps: p.film.filter(|_| !p.live).map_or(30, |f| f.fps) };
+        let mut all = s.views();
+        all.extend([s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().map(|r| r.1), s.tape.as_ref().and_then(|t| t.window.as_ref()).map(|t| t.ptr().as_ptr())].into_iter().flatten());
         // The frame rate is part of the setup: many drivers plan their buffers and clocks by it.
         let first = Request::new(d, if s.tape.is_some() && !p.live { 3 } else { 1 }, &[])?;
         self.dress(&first, w, &s, false);
@@ -1399,7 +1499,7 @@ impl Engine {
     /// The preview, and into the film while one is made.
     fn stream(&self, w: &Want) -> Result<Request> {
         let (Some(d), Some(s)) = (&self.dev, &self.ses) else { bail!("closed") };
-        let mut to = vec![s.view.1];
+        let mut to = s.views();
         let on = self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse);
         if let Some(t) = s.tape.as_ref().filter(|_| on).and_then(|t| t.window.as_ref()) {
             to.push(t.ptr().as_ptr());
@@ -1553,7 +1653,8 @@ impl Engine {
         // Only for those who asked for the file.
         let raw = s.raw.is_some() && n == 1 && w.keep;
         for _ in 0..n {
-            let mut to: Vec<_> = [Some(s.view.1), s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().filter(|_| raw).map(|r| r.1)].into_iter().flatten().collect();
+            let mut to = s.views();
+            to.extend([s.jpeg.as_ref().map(|r| r.1), s.raw.as_ref().filter(|_| raw).map(|r| r.1)].into_iter().flatten());
             // The film goes on while a picture is taken.
             if let Some(t) = s.tape.as_ref().and_then(|t| t.window.as_ref())
                 && self.recording.as_ref().is_some_and(|r| r.1 != Pace::Lapse)

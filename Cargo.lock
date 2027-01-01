@@ -225,6 +225,7 @@ version = "1.2.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "jpeg-encoder",
  "log",
  "lumina",
  "rawler",

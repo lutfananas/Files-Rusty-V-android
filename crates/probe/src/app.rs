@@ -113,7 +113,13 @@ fn work(e: &Env, st: &Shared) -> Result<()> {
     let (t, short) = cameras();
     st.lock().unwrap().cams = short;
     let mut r = Report::new(std::io::Cursor::new(vec![]));
-    let c = scan::run(&mut sh, &mut r, Some(t), &mut |s, c| {
+    let back = e.jvm.with(|env, act| {
+        let s = obj(env, act, "getPackageName", "()Ljava/lang/String;", &[])?;
+        Ok(droid::jvm::text(env, &s).unwrap_or_default())
+    })?;
+    // The one already open comes to the front again.
+    let back = format!("am start --activity-reorder-to-front -n {back}/android.app.NativeActivity");
+    let c = scan::run(&mut sh, &mut r, Some(t), Some(&back), &mut |s, c| {
         let mut st = st.lock().unwrap();
         (st.step, st.c) = (Some(s), c.clone());
         e.wake();
@@ -149,6 +155,7 @@ const GREEN: Color = Color::hex(0x30B858);
 fn title(s: Step) -> &'static str {
     match s {
         Step::Root => tr("Root access", "Akses root"),
+        Step::Maker => tr("Xiaomi's camera at 50 MP", "Kamera Xiaomi di 50 MP"),
         Step::System => tr("System and services", "Sistem dan layanan"),
         Step::Cameras => tr("Cameras", "Kamera"),
         Step::Files => tr("System files", "Berkas sistem"),
@@ -179,6 +186,7 @@ impl App {
         let c = &st.c;
         match s {
             Step::Root => if c.root { tr("granted", "diizinkan") } else { tr("not granted", "tidak diizinkan") }.into(),
+            Step::Maker => if c.states > 0 { format!("{}", c.states) } else { String::new() },
             Step::System => String::new(),
             Step::Cameras => format!("{}", st.cams.len()),
             Step::Files => format!("{}", c.files),
@@ -253,6 +261,13 @@ impl Host for App {
                 cv.label_max(l, c.x + 18.0, c.y + 22.0 + 24.0 * i as f32, 13.5, 450, INK, Align::Left, c.w - 36.0);
             }
             y = c.bottom() + 16.0;
+        }
+        if !started || !st.done && st.step.is_some_and(|s| matches!(s, Step::Root | Step::Maker)) {
+            let t = tr(
+                "If the phone has Xiaomi's camera app, it opens by itself in a moment. Choose 50 MP there and take one picture. Then this app comes back by itself.",
+                "Jika HP ini punya aplikasi kamera Xiaomi, aplikasi itu terbuka sendiri sebentar lagi. Pilih 50 MP di sana lalu ambil satu foto. Setelah itu aplikasi ini kembali sendiri.",
+            );
+            y += cv.paragraph(t, rect(20.0, y, w - 40.0, 110.0), 14.5, 500, Color::hex(0xC86400), Align::Left, 6) + 12.0;
         }
         if let Some(e) = &st.error {
             y += cv.paragraph(e, rect(20.0, y, w - 40.0, 90.0), 14.0, 450, Color::hex(0xE0352B), Align::Left, 4) + 12.0;

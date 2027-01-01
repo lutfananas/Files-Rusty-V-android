@@ -15,10 +15,13 @@ pub struct Counts {
     pub jars: usize,
     pub configs: usize,
     pub sensors: Vec<String>,
+    /// Different states the maker's own camera app was seen in.
+    pub states: usize,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Step {
     Root,
+    Maker,
     System,
     Files,
     Libs,
@@ -27,7 +30,7 @@ pub enum Step {
     Sensors,
     Cameras,
 }
-pub const STEPS: [Step; 8] = [Step::Root, Step::System, Step::Cameras, Step::Files, Step::Libs, Step::Jars, Step::Configs, Step::Sensors];
+pub const STEPS: [Step; 9] = [Step::Root, Step::Maker, Step::System, Step::Cameras, Step::Files, Step::Libs, Step::Jars, Step::Configs, Step::Sensors];
 
 const PLACES: &str = "/system /system_ext /product /vendor /odm /odm_dlkm /vendor_dlkm /system_dlkm /my_product /my_engineering /my_company /my_carrier /my_region /my_heytap /my_stock /my_preload /my_bigball /my_manifest";
 const WORDS: [&str; 34] = [
@@ -123,14 +126,88 @@ fn walk(d: &std::path::Path, deep: u32, out: &mut Vec<(u64, String)>) {
 
 /// Words out of the file that lists the sensor's modes, as only its reader knows them.
 const CHOOSERS: [&str; 2] = ["ThirdAppNameList", "VideoDefaultMdeo"];
+/// Files that come along whole as well: they decide which sessions a camera takes, without a word
+/// about why not.
+const DECIDERS: [&str; 6] = ["/libmicamera_", "/libmtkcam_hal_android_device", "/libmtkcam_hal_core_device", "/libcom.xiaomi.sensorpolicy", "/libcom.xiaomi.metadatautils", "/libmetatagwrapper"];
+fn decides(path: &str) -> bool {
+    path.ends_with(".so") && DECIDERS.iter().any(|d| path.contains(d))
+}
 
-pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<String>, step: &mut dyn FnMut(Step, &Counts)) -> Result<Counts> {
+/// The maker's own camera app, where a ROM of somebody else kept it.
+pub const MAKER: &str = "com.android.camera";
+const MAKER_FILE: &str = "/product/priv-app/MiuiCamera/MiuiCamera.apk";
+/// What tells one state of the camera service from another: kind of session, streams, and who.
+fn state(dump: &str) -> Option<String> {
+    let live = dump.split("static info").next()?;
+    // Further down the past clients are listed as well.
+    let who = live.split("Active Camera Clients").nth(1)?.split("Allowed user").next()?;
+    let k: Vec<&str> = live.lines().map(str::trim).filter(|l| ["Operation mode", "Dims:", "Stream["].iter().any(|w| l.contains(w))).collect();
+    let here = who.split(MAKER).skip(1).any(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '.'));
+    (!k.is_empty() && here).then(|| k.join("\n"))
+}
+/// Opens the maker's camera app, if there is one, and writes down how it sets the camera up, until
+/// the owner has taken a picture with every photosite or `wait` seconds are over. `back` brings
+/// this app to the front again.
+fn watch<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, c: &mut Counts, back: &str, wait: u32, step: &mut dyn FnMut(Step, &Counts)) -> Result<()> {
+    if !sh.root || sh.text(&format!("ls {MAKER_FILE}")).trim() != MAKER_FILE {
+        return Ok(());
+    }
+    // Time to read what will happen.
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    let said = sh.text(&format!("am start -a android.media.action.STILL_IMAGE_CAMERA -p {MAKER} 2>&1 || monkey -p {MAKER} 1 2>&1"));
+    let (start, mut seen, mut full) = (std::time::Instant::now(), BTreeSet::new(), None);
+    let mut idle = 0;
+    while start.elapsed().as_secs() < wait as u64 {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        let d = sh.text("dumpsys -t 6 media.camera");
+        match state(&d) {
+            Some(s) => {
+                idle = 0;
+                let big = s.contains("8192") || s.contains("8160");
+                if big && full.is_none() {
+                    full = Some(std::time::Instant::now());
+                }
+                if seen.len() < 6 && seen.insert(s) {
+                    c.states += 1;
+                    r.text(&format!("maker/state{}{}.txt", c.states, if big { "-whole" } else { "" }), &d)?;
+                    step(Step::Maker, c);
+                }
+            }
+            None => idle += 1,
+        }
+        // A while for the picture itself; or the owner has left.
+        if full.is_some_and(|t| t.elapsed().as_secs() >= 12) || idle >= 10 && (c.states > 0 || start.elapsed().as_secs() > 20) {
+            break;
+        }
+    }
+    r.text("maker/start.txt", &said)?;
+    sh.text(back);
+    Ok(())
+}
+
+const OURS: &str = "logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200";
+/// Everything the camera's drivers and Android's camera service wrote, whatever they call themselves.
+const HAL: &str = "for p in $(ps -A -o PID,NAME | grep -iE 'camerahal|camera.provider|cameraserver' | awk '{print $1}'); do echo \"--- $(cat /proc/$p/cmdline | tr '\\0' ' ')\"; logcat -d -b main,system -v time --pid=$p | tail -12000; done";
+
+pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<String>, back: Option<&str>, step: &mut dyn FnMut(Step, &Counts)) -> Result<Counts> {
     let mut c = Counts { root: sh.root, ..Default::default() };
     step(Step::Root, &c);
 
+    // The log keeps only the newest: what Lumina Camera wrote is saved before the other app writes.
+    let early = sh.text(OURS);
+    r.text("lumina-camera-early.txt", &early)?;
+    let hal = sh.text(HAL);
+    r.text("maker/log-before.txt", &hal)?;
+    if let Some(b) = back {
+        step(Step::Maker, &c);
+        watch(sh, r, &mut c, b, 60, step)?;
+        let hal = sh.text(HAL);
+        r.text("maker/log-after.txt", &hal)?;
+    }
+
     step(Step::System, &c);
     // First of all, before other apps push it out of the log: what Lumina Camera wrote.
-    let own = sh.text("logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200");
+    let own = sh.text(OURS);
     r.text("lumina-camera.txt", &own)?;
     // How the driver took it: the sensor mode it chose, at what rate, and why.
     let driver = sh.text("logcat -d -v time | grep -E 'MI operationMode|select size|candidate \\[|sensorMode:[0-9]+ fps|reqFps|[hH]fps|CameraDeviceClient|Camera3-Device|E/mtkcam|APP_NAME|[Ss]ensorModeSelect' | grep -v processInstantResult | tail -1500");
@@ -192,7 +269,7 @@ pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<Str
         }
         let Ok(all) = sh.run(&format!("cat {}", quote(p))) else { continue };
         // The few that choose the sensor's mode come along whole: how they do it is written nowhere.
-        if all.len() < room && CHOOSERS.iter().any(|w| all.windows(w.len()).any(|a| a == w.as_bytes())) {
+        if all.len() < room && (decides(p) || CHOOSERS.iter().any(|w| all.windows(w.len()).any(|a| a == w.as_bytes()))) {
             room -= all.len();
             r.add(&format!("hal/files{p}"), &all)?;
         }
@@ -298,6 +375,16 @@ mod tests {
     fn personal_things_stay_out() {
         let t = "[ro.serialno]: [ABC]\n[gsm.sim.state]: [READY]\n[ro.board.platform]: [mt6899]\nclient me@mail.com at aa:bb:cc:dd:ee:ff from 192.168.1.5\nandroid.hardware.camera.provider@2.7::ICameraProvider/internal/0\nversion 1.2.3.4\n";
         assert_eq!(clean(t), "[ro.board.platform]: [mt6899]\nclient [-] at [-] from [-]\nandroid.hardware.camera.provider@2.7::ICameraProvider/internal/0\nversion 1.2.3.4\n");
+    }
+    #[test]
+    fn knows_when_the_makers_app_has_the_camera() {
+        let at = |who: &str, rest: &str| format!("Active Camera Clients:\n[(Camera ID: 2, Client Package Name: {who}, x)]\nAllowed user IDs: 0\n CONNECT com.android.camera (PID 1)\n  Operation mode: CUSTOM (33011)\n  Stream[1]: Output\n      Dims: 8192 x 6144, format 0x21, dataspace 0x0\n      Frames produced: {rest}\n== internal/0 static info: ==\n Dims: 1\n");
+        let s = state(&at("com.android.camera", "5")).unwrap();
+        assert!(s.contains("33011") && s.contains("8192") && !s.contains("Dims: 1\n"));
+        // Only new streams make a new state; others' sessions do not count.
+        assert_eq!(state(&at("com.android.camera", "9")), Some(s));
+        assert_eq!((state(&at("org.other", "5")), state(&at("com.android.cameraextensions", "5")), state("== static info")), (None, None, None));
+        assert!(decides("/vendor/lib64/libmicamera_hal_core.so") && !decides("/vendor/lib64/libcamlog.so") && !decides("/x/libmicamera_a.json"));
     }
     #[test]
     fn knows_sensor_names() {
