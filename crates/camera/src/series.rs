@@ -35,12 +35,14 @@ impl Series {
     /// `clipped`: the part of the preview that is white already. `more`: takes its time.
     pub fn day(l: &Light, s: &Sensor, clipped: f32, more: bool) -> Self {
         // Kept darker than it will look, the more the sky burns out: light can be added afterwards.
+        // Not too much so: what stands in the shade needs that light more than the sky does.
         let t = ((clipped - 0.002) / 0.05).clamp(0.0, 1.0).sqrt();
-        let want = l.iso.max(1.0) * l.seconds.max(1e-5) * (0.7 * (1.0 - t) + 0.18 * t);
+        let want = l.iso.max(1.0) * l.seconds.max(1e-5) * (0.7 * (1.0 - t) + 0.27 * t);
         let (iso, seconds) = split(want, s, 1.0 / 100.0, 1.0 / 15.0);
         let dark = (iso / s.iso.0.max(1.0)).log2().clamp(0.0, 4.0);
-        let n = (4.0 + dark) * if more { 1.6 } else { 1.0 };
-        Series { frames: n.round() as u32, iso, seconds, kind: Kind::Day }
+        // And with more shots the shade gets its light back: short ones cost next to no time.
+        let n = (4.0 + dark + t * 2.0) * if more { 1.9 } else { 1.0 };
+        Series { frames: (n.round() as u32).min(15), iso, seconds, kind: Kind::Day }
     }
     /// `drift`: how fast the view moves, in heights a second. `still`: the phone stands on something.
     /// `mean`: how bright the preview is on the whole, 0..1: in the deepest dark it cannot follow.
@@ -157,9 +159,16 @@ pub fn finish(mut r: Raws, look: &Look, keep: bool) -> Option<Done> {
         r.shots.iter_mut().for_each(|s| mend(s, w, h, &black, white));
     }
     // Some say it in other units than they should; no sensor is as noisy as that.
+    let seen = plus::guess(&r.shots[0], w, h, r.about.black[0], white);
     if !(r.noise[0] > 0.0 && r.noise[0] < 0.05 && r.noise[1] < 0.05) {
-        r.noise = plus::guess(&r.shots[0], w, h, r.about.black[0], white);
+        r.noise = seen;
     }
+    // Some say more than there is, and details would go with the noise. What can be measured is
+    // never less than what there is.
+    let at = |n: [f32; 2]| n[0] * 0.05 + n[1];
+    let k = (at(seen) * 1.25 / at(r.noise).max(1e-9)).clamp(0.25, 1.0);
+    log::info!("series: noise {:?} measured {seen:?}", r.noise);
+    r.noise = r.noise.map(|n| n * k);
     let b = Burst { w, h, shots: r.shots.iter().map(|s| s.as_slice()).collect(), black: r.about.black, white, noise: r.noise };
     let zoom = r.zoom.max(1.0);
     let mut fine = false;
@@ -208,7 +217,8 @@ mod tests {
         let a = Series::day(&light(72.0, 1.0 / 2000.0), &MAIN, 0.0, false);
         assert!(a.iso == 72.0 && a.seconds < 1.0 / 2000.0 && a.frames == 4, "{a:?}");
         let b = Series::day(&light(72.0, 1.0 / 2000.0), &MAIN, 0.2, false);
-        assert!(b.seconds < a.seconds * 0.4, "{b:?}");
+        assert!(b.seconds < a.seconds * 0.4 && b.frames > a.frames, "{b:?}");
+        assert!(Series::day(&light(1600.0, 1.0 / 30.0), &MAIN, 0.2, true).frames <= 15);
         // Indoors: more of them, never longer than a hand can hold.
         let c = Series::day(&light(800.0, 1.0 / 30.0), &MAIN, 0.0, false);
         assert!(c.iso > 150.0 && c.seconds <= 0.067 && (5..=8).contains(&c.frames), "{c:?}");

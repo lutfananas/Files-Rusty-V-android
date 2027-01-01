@@ -242,7 +242,7 @@ const DOUBT: f32 = 8.0;
 const CALM: f32 = 1.0;
 /// By day less of that: what is taken for noise in the shade is its texture as often as not, and
 /// the last step knows better which.
-const GRAINY: f32 = 0.3;
+const GRAINY: f32 = 0.15;
 /// And how much of it after [`zoomed`].
 const CLEAR: f32 = 1.0;
 
@@ -372,15 +372,17 @@ pub fn guess(s: &[u16], w: usize, h: usize, black: f32, white: f32) -> [f32; 2] 
     // (brightness, variance) of small patches of one colour.
     let mut v: Vec<(f32, f32)> = (0..h / 16 - 1).into_par_iter().flat_map_iter(|j| {
         (0..w / 16 - 1).map(move |i| {
-            let (mut a, mut d) = (0.0, 0.0);
+            // Bends instead of slopes, along the calmer way: hair, leaves and cloth are no noise.
+            let (mut a, mut d) = (0.0, [0.0f32; 2]);
+            let at = |x: usize, y: usize| (s[(j * 16 + y * 2) * w + i * 16 + x * 2] as f32 - black) * span;
             for y in 0..8 {
-                for x in 0..7 {
-                    let at = |x: usize| (s[(j * 16 + y * 2) * w + i * 16 + x * 2] as f32 - black) * span;
-                    a += at(x);
-                    d += (at(x) - at(x + 1)).powi(2);
+                for x in 0..6 {
+                    a += at(x, y);
+                    d[0] += (at(x, y) - 2.0 * at(x + 1, y) + at(x + 2, y)).powi(2);
+                    d[1] += (at(y, x) - 2.0 * at(y, x + 1) + at(y, x + 2)).powi(2);
                 }
             }
-            (a / 56.0, d / 112.0)
+            (a / 48.0, d[0].min(d[1]) / (48.0 * 6.0))
         })
     }).collect();
     v.retain(|p| p.0 < 0.9);
@@ -392,7 +394,7 @@ pub fn guess(s: &[u16], w: usize, h: usize, black: f32, white: f32) -> [f32; 2] 
     let pts: Vec<(f32, f32)> = v.chunks(v.len() / 24).map(|c| {
         let mut d: Vec<f32> = c.iter().map(|p| p.1).collect();
         d.sort_by(f32::total_cmp);
-        (c.iter().map(|p| p.0).sum::<f32>() / c.len() as f32, d[d.len() / 10] * 1.3)
+        (c.iter().map(|p| p.0).sum::<f32>() / c.len() as f32, d[d.len() / 10] * 1.6)
     }).collect();
     let n = pts.len() as f32;
     let (mx, my) = (pts.iter().map(|p| p.0).sum::<f32>() / n, pts.iter().map(|p| p.1).sum::<f32>() / n);

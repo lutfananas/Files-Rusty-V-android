@@ -1,7 +1,8 @@
 //! Finishes bursts of the HDR+ dataset (hdrplusdata.org), to set the results beside Google's own.
 //! plus <folder with payload_N*.dng> <output.jpg> [how many] [zoom=2] [night] [dim=20]
 //! `dim` takes that much of the light away and adds the noise a phone has at ISO 4800; `clean`
-//! leaves the noise out, to compare with.
+//! leaves the noise out, to compare with. `phone=0.4` goes the whole way of the phone, with a
+//! preview of that brightness. `noise=2e-4` is for files that do not tell theirs.
 use camera::dng::Raw;
 use camera::{finish, plus};
 use rawler::decoders::{RawDecodeParams, WellKnownIFD};
@@ -71,12 +72,27 @@ fn darken(px: &mut [u16], about: &Raw, dim: f32, noise: [f32; 2], seed: u32) {
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
+    if a[1].ends_with(".jpg") {
+        // A finished picture as if a sensor had seen it: only to look at light and colours.
+        let i = lumina::meta::unjpeg(&std::fs::read(dir).unwrap()).unwrap();
+        let (w, h) = (i.w as usize & !1, i.h as usize & !1);
+        let dec = |v: u8| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+        let v = (0..w * h).map(|k| { let (x, y) = (k % w, k / w); dec(i.px[(y * i.w as usize + x) * 4 + [0, 1, 1, 2][(y & 1) * 2 + (x & 1)]]) }).collect();
+        let about = Raw { w, h, white: 1, neutral: [1.0; 3], ..Default::default() };
+        let mean = a.iter().find_map(|a| a.strip_prefix("phone=")?.parse().ok()).unwrap_or(0.0);
+        let (i, _) = finish::picture(&about, v, [2e-4, 1e-7], &finish::Look { mean, ..Default::default() });
+        std::fs::write(&a[2], lumina::meta::jpeg(&i, 95, None).unwrap()).unwrap();
+        return;
+    }
     let most = a.get(3).and_then(|v| v.parse().ok()).unwrap_or(20);
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("payload")).collect();
     files.sort();
     files.truncate(most);
     let mut all: Vec<_> = files.iter().map(|f| read(f)).collect();
     let mut noise = all[0].1;
+    if let Some(n) = a.iter().find_map(|a| a.strip_prefix("noise=")?.parse().ok()) {
+        noise = [n, 1e-6];
+    }
     let mut shots: Vec<Vec<u16>> = all.iter_mut().map(|r| std::mem::take(&mut r.0.px)).collect();
     let mut about = all.swap_remove(0).0;
     if let Some(dim) = a.iter().find_map(|a| a.strip_prefix("dim=")?.parse::<f32>().ok()) {
@@ -86,9 +102,22 @@ fn main() {
         shots.iter_mut().enumerate().for_each(|(i, s)| darken(s, &about, dim, noise, i as u32 + 1));
     }
     let s = std::fs::read(dir.join("lens_shading_map_N000.tiff")).unwrap();
-    about.shade = Some((17, 13, s[8..8 + 17 * 13 * 16].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()));
+    let (sw, sh) = (numbers(&s, 256)[0] as usize, numbers(&s, 257)[0] as usize);
+    // Some are packed in a way not worth reading here.
+    if s.len() >= 8 + sw * sh * 16 {
+        about.shade = Some((sw, sh, s[8..8 + sw * sh * 16].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()));
+    }
     println!("{}x{} order {} black {:?} white {} noise {noise:?} guessed {:?}", about.w, about.h, about.order, about.black, about.white, plus::guess(&shots[0], about.w, about.h, about.black[0], about.white as f32));
     println!("colours {:.3?}", finish::colours(&about));
+    if let Some(mean) = a.iter().find_map(|a| a.strip_prefix("phone=")?.parse().ok()) {
+        // All the way a photo goes on the phone, with a preview as bright as that.
+        let r = camera::series::Raws { about, shots, noise, zoom: 1.0, kind: Default::default(), mirror: false };
+        let t = Instant::now();
+        let d = camera::series::finish(r, &finish::Look { mean, finest: true, ultra: true, ..Default::default() }, false).unwrap();
+        println!("{:.0} ms", t.elapsed().as_secs_f32() * 1e3);
+        std::fs::write(&a[2], lumina::meta::jpeg(&d.img, 95, None).unwrap()).unwrap();
+        return;
+    }
     let t = Instant::now();
     let b = plus::Burst { w: about.w, h: about.h, shots: shots.iter().map(|s| s.as_slice()).collect(), black: about.black, white: about.white as f32, noise };
     let zoom: f32 = a.iter().find_map(|a| a.strip_prefix("zoom=")?.parse().ok()).unwrap_or(1.0);

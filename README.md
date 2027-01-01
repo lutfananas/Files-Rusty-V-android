@@ -144,6 +144,11 @@ that app, neither code nor models.
   (Mertens et al. 2007) carried over by a guided filter. Detail is made stronger on four scales, each measured
   against the noise there (à-trous wavelets), and set so that the bursts of the HDR+ dataset have as much of it as
   Google's own results. Photos are saved as JPEG with quality 97 and full colour resolution.
+  By day light is measured mostly in the middle and hardly in the sky, so somebody under trees or before a window
+  does not turn dark; the brightness of the preview counts less the more light comes from behind. A cast of leaves
+  is taken out as far as near-grey places show it, not from a sunset. Coloured rims at the edge of burnt-out sky go,
+  a little of the finest grain stays so that skin and leaves do not melt, and in poor light wide spots of colour
+  are removed too. The colours are a look of its own in the manner of compact cameras, made by eye.
 * `traces.rs` makes long exposures and action pans, `sphere.rs` the 360° photo.
 * `both.rs` finds how the second photo of Add Me lies on the first (squares that look alike, then the plane-to-plane
   map most of them agree on), looks for what differs, and takes from the second whatever stands out of its
@@ -161,7 +166,7 @@ The first exposures go without the preview, so it stands still for a fifth of a 
 pictures, or for sizes above the sensor's usual one, the camera's own picture is taken as before.
 
 ```sh
-cargo run --release -p camera --example plus -- burst_folder out.jpg [zoom=3] [night] [config=x.agc]   # a burst of hdrplusdata.org
+cargo run --release -p camera --example plus -- burst_folder out.jpg [zoom=3] [night] [config=x.agc] [phone=0.35] [noise=1e-4]   # a burst of hdrplusdata.org; phone: as the app does it, with the preview's mean brightness
 cargo run --release -p camera --example shots -- photo.jpg out plus sphere              # the whole way with a pretend sensor
 ```
 
