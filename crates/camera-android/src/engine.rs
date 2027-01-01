@@ -864,8 +864,11 @@ pub struct Engine {
     came: u32,
     /// The shutter was pressed meanwhile.
     held: Option<u32>,
-    /// Whether the driver's list for guests could be changed; None if nobody tried.
+    /// Whether the driver's list for guests has the kinds for every photosite, be it from the phone's
+    /// maker or changed as root; None if nobody tried.
     door: Option<bool>,
+    /// It may have them, but this app cannot look.
+    hope: bool,
 }
 
 const SEC: i64 = 1_000_000;
@@ -886,7 +889,7 @@ impl Engine {
         let Some(mgr) = Manager::new() else { bail!("no camera service") };
         let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default().lines().filter(|l| known(l)).collect::<Vec<_>>().join("\n");
         let mut e = Engine {
-            proving: None, best, armed: None, slow: vec![], trial: None, searched: false, passed: (0, 0), stuck: false, away: 0, came: 0, held: None, door: None,
+            proving: None, best, armed: None, slow: vec![], trial: None, searched: false, passed: (0, 0), stuck: false, away: 0, came: 0, held: None, door: None, hope: false,
             mgr, cams, phone, shared, tx, want: None, dev: None, ses: None, setup: None, last: None, old: vec![], serial: 0, running: String::new(), sent: 0, pending: VecDeque::new(), before: None,
             seen: Seen::default(), aimed: 0, aim_at: 0, recording: None, next_lapse: 0, lapses: 0, retry: 0, fails: 0, beats: vec![], skip: 0,
         };
@@ -1289,7 +1292,7 @@ impl Engine {
                 let d = k.door(door);
                 // What the maker's app shows meanwhile.
                 let view = Some((1440, 1080)).filter(|v| d.has(cams::YUV, v.0, v.1) && ratio(size) < 1.4).unwrap_or_else(|| self.view(d, ratio(size), 1600, 24));
-                v.extend(camera::lens::wholes(door, (c.xiaomi, c.named), self.door == Some(true), best).into_iter().take(most).map(|(way, whole)| Plan { view, jpeg: Some(size), raw: (whole.comes.raw() || whole.comes == Comes::Beside).then_some(size), film: None, live: false, way, whole: Some(whole) }));
+                v.extend(camera::lens::wholes(door, (c.xiaomi, c.named), self.door == Some(true) || self.hope, best).into_iter().take(most).map(|(way, whole)| Plan { view, jpeg: Some(size), raw: (whole.comes.raw() || whole.comes == Comes::Beside).then_some(size), film: None, live: false, way, whole: Some(whole) }));
             }
         }
         let size = k.lens.photos.get(w.photo).or(k.lens.photos.last()).map(|s| (s.0 as i32, s.1 as i32)).unwrap_or((640, 480));
@@ -1303,8 +1306,19 @@ impl Engine {
         v
     }
     /// Writes the kinds of every photosite into the driver's list for guests, once the owner wants it.
+    /// Phones whose own list has them need no root for it.
     fn invite(&mut self, w: &Want) {
-        if !(w.whole && w.deep && !w.mode.films()) || self.door.is_some() {
+        if !(w.whole && !w.mode.films()) || self.door.is_some() {
+            return;
+        }
+        let welcome = camera::lens::welcome(|f| std::fs::read_to_string(f));
+        self.hope = welcome.is_none();
+        if welcome == Some(true) {
+            log::info!("the driver's list for guests: has every photosite already");
+            (self.door, self.searched, self.skip, self.passed) = (Some(true), false, 0, (0, 0));
+            return;
+        }
+        if !w.deep {
             return;
         }
         let r = droid::door::open(camera::lens::GUESTS, camera::lens::INVITED, |old| {

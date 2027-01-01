@@ -331,6 +331,19 @@ const WHOLE: [(Asked, Show, Comes, bool); 7] = [
 pub const GUESTS: &str = "/odm/etc/camera/xiaomi/ecoModeconfig.json";
 /// Stands in the file as soon as it is [`invited`].
 pub const INVITED: &str = "0xff5a";
+/// Whether the phone's own software [`invited`] guests already, which takes no root to see: whoever
+/// builds it can put the two kinds into the list. The driver looks in the second place only if there
+/// is nothing in the first. None if this app may not read it: then only trying tells.
+pub fn welcome(read: impl Fn(&str) -> std::io::Result<String>) -> Option<bool> {
+    for f in [GUESTS, "/vendor/etc/camera/xiaomi/ecoModeconfig.json"] {
+        match read(f) {
+            Ok(t) => return Some(t.to_ascii_lowercase().contains(INVITED)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(false)
+}
 /// That list with the two kinds for every photosite added in front; what was there stays as it is.
 /// None if it does not look as expected, or has them already.
 pub fn invited(list: &str) -> Option<String> {
@@ -522,6 +535,17 @@ pub(crate) mod tests {
         assert_eq!(wholes(1, (true, true), false, ""), all[4..]);
         // Without the maker's settings only the plain ways are left.
         assert!(wholes(0, (false, false), true, "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
+    }
+    #[test]
+    fn a_phone_that_welcomes_guests_needs_no_root() {
+        use std::io::{Error, ErrorKind::*};
+        let odm = |t: &'static str| move |f: &str| if f == GUESTS { Ok(t.to_owned()) } else { Ok("0xff5a".into()) };
+        assert_eq!(welcome(odm("{\"SdkOpMode\": \"0xFF5A\"}")), Some(true));
+        // The driver does not look any further either.
+        assert_eq!(welcome(odm("{\"SdkOpMode\": \"0xff0a\"}")), Some(false));
+        assert_eq!(welcome(|f: &str| if f == GUESTS { Err(Error::from(NotFound)) } else { Ok("0xff5a".into()) }), Some(true));
+        assert_eq!(welcome(|_: &str| Err(Error::from(NotFound))), Some(false));
+        assert_eq!(welcome(|_: &str| Err(Error::from(PermissionDenied))), None);
     }
     #[test]
     fn guests_are_invited_once_and_nothing_else_changes() {

@@ -173,7 +173,9 @@ that app, neither code nor models.
   nothing: the guest's kind for settings by hand, and Xiaomi's own two with raw pictures. Four more need **Settings › 50 MP
   with Root**, which is off at first: `droid::door` lays a copy of that list, with two lines more (`lens::invited`), over the
   phone's own with a bind mount and restarts the camera driver. No file of the phone is changed; switching it off, or restarting
-  the phone, brings the old list back. All this was read from the driver of one phone and is not proven on it yet.
+  the phone, brings the old list back. On a POCO X8 Pro the first of them gives real 8192×6144. Software for the phone that
+  brings the two lines along needs no root: `lens::welcome` looks for them. What its makers have to change stands in
+  [docs/50mp-rom.md](docs/50mp-rom.md).
 * In dim light the sensor reads every photosite only if an output for raw pictures is set up in a session of the kind 0x9007;
   the others then make 12 MP larger. `whole.rs` refuses pictures with empty rows or columns and raw ones with numbers in the wrong
   order, brings photosites that stand in fours into the usual order, and finds out how many bits there are. How fine the details
