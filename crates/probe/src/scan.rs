@@ -187,7 +187,11 @@ fn watch<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, c: &mut Counts, bac
 
 const OURS: &str = "logcat -d -v time -s LuminaCamera:V | tail -3000; echo '--- crashes'; logcat -d -b crash -v time | grep -i lumina | tail -200";
 /// Everything the camera's drivers and Android's camera service wrote, whatever they call themselves.
-const HAL: &str = "for p in $(ps -A -o PID,NAME | grep -iE 'camerahal|camera.provider|cameraserver' | awk '{print $1}'); do echo \"--- $(cat /proc/$p/cmdline | tr '\\0' ' ')\"; logcat -d -b main,system -v time --pid=$p | tail -12000; done";
+/// A driver that crashed is another process afterwards, so the end goes by the names it is known to
+/// use, and has where it crashed.
+const HAL: &str = "for p in $(ps -A -o PID,NAME | grep -iE 'camerahal|camera.provider|cameraserver' | awk '{print $1}'); do echo \"--- $(cat /proc/$p/cmdline | tr '\\0' ' ')\"; logcat -d -b main,system -v time --pid=$p | tail -12000; done; \
+echo '--- by name'; logcat -d -b main,system,crash -v time | grep -iE '^[^ ]+ [^ ]+ [A-Z]/[^(]*(cam|mivi|mialgo|misensor|mtk|DEBUG|libc )' | tail -12000; \
+for t in $(ls -t /data/tombstones/tombstone_* 2>/dev/null | grep -v pb | head -6); do if head -12 $t | grep -qi camera; then echo \"--- $t\"; grep -v '^ *[0-9a-f]\\{16\\} ' $t | head -70; fi; done";
 
 pub fn run<W: Write + Seek>(sh: &mut Shell, r: &mut Report<W>, extra: Option<String>, back: Option<&str>, step: &mut dyn FnMut(Step, &Counts)) -> Result<Counts> {
     let mut c = Counts { root: sh.root, ..Default::default() };

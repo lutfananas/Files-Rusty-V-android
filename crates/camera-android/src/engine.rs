@@ -490,10 +490,9 @@ struct Session {
     fps: u32,
 }
 impl Session {
-    /// Where every picture of the preview goes.
+    /// Where every picture of the preview goes, in the order Xiaomi's app has them.
     fn views(&self) -> Vec<*mut sys::ANativeWindow> {
-        let blind = self.plan.whole.is_some_and(|w| w.show == Show::Blind);
-        [Some(self.view.1).filter(|_| !blind), self.spare.as_ref().map(|r| r.1)].into_iter().flatten().collect()
+        [self.spare.as_ref().map(|r| r.1), Some(self.view.1)].into_iter().flatten().collect()
     }
 }
 impl Drop for Session {
@@ -772,6 +771,8 @@ pub struct Engine {
     /// Since when a session for every photosite waits for its test picture, and whether that one was
     /// asked for already.
     trial: Option<(i64, bool)>,
+    /// No way to every photosite was found since the app started.
+    searched: bool,
     /// Preview pictures this session gave.
     came: u32,
     /// The shutter was pressed meanwhile.
@@ -784,7 +785,7 @@ const WAIT: i64 = 12 * SEC;
 /// Stands for the best way where none was good.
 const NONE: &str = "none";
 /// The same for every photosite. The number grows with new ways, so that they get their chance.
-const NOWHERE: &str = "none of 2";
+const NOWHERE: &str = "none of 3";
 /// Older versions wrote these lines differently.
 fn known(line: &str) -> bool {
     line.contains("name:") || line.ends_with(NONE) || line.ends_with(NOWHERE)
@@ -794,7 +795,7 @@ impl Engine {
         let Some(mgr) = Manager::new() else { bail!("no camera service") };
         let best = std::fs::read_to_string(phone.file("sixty")).unwrap_or_default().lines().filter(|l| known(l)).collect::<Vec<_>>().join("\n");
         let mut e = Engine {
-            proving: None, best, armed: None, slow: vec![], trial: None, came: 0, held: None,
+            proving: None, best, armed: None, slow: vec![], trial: None, searched: false, came: 0, held: None,
             mgr, cams, phone, shared, tx, want: None, dev: None, ses: None, setup: None, last: None, old: vec![], serial: 0, running: String::new(), sent: 0, pending: VecDeque::new(), before: None,
             seen: Seen::default(), aimed: 0, aim_at: 0, recording: None, next_lapse: 0, lapses: 0, retry: 0, fails: 0, beats: vec![], skip: 0,
         };
@@ -902,9 +903,15 @@ impl Engine {
             }
             Msg::Gone(s, e) if s == now || self.ses.is_none() => {
                 log::warn!("camera gone ({e})");
-                let proving = (self.proving.take().is_some() | self.trial.take().is_some()) && e > 0;
+                // While a way to every photosite is being tried, a driver that crashed looks the same
+                // as another app that took the camera.
+                let proving = self.proving.take().is_some() && e > 0 || self.trial.take().is_some();
                 self.close(true);
                 self.retry = clock::us() + SEC;
+                if !proving && self.searching() {
+                    // Whoever asked for the session knows already, and goes on with the next way.
+                    return;
+                }
                 if proving {
                     // That way was too much for the driver. The next one, without a word.
                     self.skip += 1;
@@ -1150,7 +1157,8 @@ impl Engine {
         }
         if let Some(size) = k.lens.whole.filter(|_| w.whole).map(|s| (s.0 as i32, s.1 as i32)) {
             let best = self.best(size.0 as u32);
-            let most = if best == NOWHERE { 3 } else { usize::MAX };
+            // When nothing worked, the likeliest get another chance each time the app starts.
+            let most = if self.searched { 0 } else if best == NOWHERE { 3 } else { usize::MAX };
             if let Some(door) = (1..=k.doors.len()).chain([0]).find(|d| k.door(*d).whole == Some(size)) {
                 let d = k.door(door);
                 // What the maker's app shows meanwhile.
@@ -1194,7 +1202,7 @@ impl Engine {
         let about = About { lens: w.lens, serial: self.serial, turn: k.cam.turn, mirror: k.lens.front, base: k.lens.base };
         let c: &'static Ctx = Box::leak(Box::new(Ctx { serial: self.serial, tx: self.tx.clone(), shared: self.shared.clone(), phone: self.phone.clone(), about, watch: Default::default(), live: Mutex::new(None), closed: RwLock::new(false) }));
         let t0 = clock::us();
-        let mut unknown = setup.whole && k.lens.whole.is_some_and(|s| !self.best(s.0).contains("Whole {") && self.best(s.0) != NOWHERE);
+        let mut unknown = self.searching();
         if unknown && self.skip == 0 {
             self.trouble(tr("Looking for a way to 50 MP…", "Mencari jalan ke 50 MP…"));
         }
@@ -1202,6 +1210,8 @@ impl Engine {
         for (i, p) in plans.into_iter().enumerate().skip(self.skip) {
             if unknown && p.whole.is_none() {
                 unknown = false;
+                // Kept first: should the driver crash over the questions, they are not asked again.
+                self.give_up(k.lens.whole);
                 self.doubt(w, c);
             }
             if self.dev.as_ref().is_some_and(|d| d.door != p.way.door || p.fresh() && d.used.get()) {
@@ -1234,9 +1244,7 @@ impl Engine {
                             Some(x) if self.best(p.jpeg.map_or(0, |s| s.0 as u32)) == format!("{:?}", (p.way, x)) => self.event(Event::Whole(true)),
                             Some(_) => (self.trial, self.skip) = (Some((clock::us(), false)), i),
                             None => {
-                                if let Some(s) = k.lens.whole {
-                                    self.learn(s.0, NOWHERE);
-                                }
+                                self.give_up(k.lens.whole);
                                 self.event(Event::Whole(false));
                             }
                         }
@@ -1253,14 +1261,33 @@ impl Engine {
                 }
                 Err(e) => {
                     log::warn!("plan {i} {p:?}: {e:#}");
+                    let crashed = p.whole.is_some() && !format!("{e}").ends_with("-10009)");
                     last = e;
                     if self.dev.is_none() {
                         break;
+                    }
+                    if crashed {
+                        // Not a no, but a driver that is starting again. The next way, when it is back.
+                        self.close(true);
+                        (self.skip, self.retry) = (i + 1, clock::us() + 2 * SEC);
+                        return Ok(());
                     }
                 }
             }
         }
         Err(last)
+    }
+    /// No way to every photosite: from here on only the usual ones are in the row.
+    fn give_up(&mut self, size: Option<(u32, u32)>) {
+        if let Some(s) = size {
+            self.learn(s.0, NOWHERE);
+        }
+        (self.searched, self.skip) = (true, 0);
+    }
+    /// It is not known yet how, or whether, this lens gives every photosite.
+    fn searching(&self) -> bool {
+        let size = self.want.as_ref().filter(|w| w.whole && !w.mode.films()).and_then(|w| self.cams.get(w.lens)?.lens.whole);
+        size.is_some_and(|s| !self.best(s.0).contains("Whole {") && self.best(s.0) != NOWHERE)
     }
     /// Every photosite was refused in every way: finds out what it is that the driver does not
     /// like. Once; only the log hears about it.
@@ -1314,8 +1341,8 @@ impl Engine {
     fn build(&self, w: &Want, p: &Plan, c: &'static Ctx) -> Result<Session> {
         let Some(d) = &self.dev else { bail!("closed") };
         let show = p.whole.map_or(Show::Plain, |w| w.show);
-        let view = Reader::new(cams::YUV, p.view, 5, if show == Show::Screen { SCREEN } else { 0 }, c, on_preview)?;
-        let spare = matches!(show, Show::Both | Show::Blind).then(|| Reader::new(cams::PRIVATE, p.view, 4, 0, c, on_spare)).transpose()?;
+        let view = Reader::new(cams::YUV, p.view, 5, 0, c, on_preview)?;
+        let spare = (show == Show::Both).then(|| Reader::new(cams::PRIVATE, p.view, 4, 0, c, on_spare)).transpose()?;
         let jpeg = p.jpeg.map(|s| match p.whole {
             Some(Whole { loose: true, .. }) => Reader::new(cams::YUV, s, 2, camera::lens::COMPUTE, c, on_loose),
             Some(_) => Reader::new(cams::JPEG, s, 2, camera::lens::COMPUTE, c, on_jpeg),
@@ -1428,9 +1455,13 @@ impl Engine {
                 log::warn!("name {n:?} refused ({r})");
             }
         }
-        if s.plan.whole.is_some() {
+        if let Some(x) = s.plan.whole {
             for t in cams::tag::XIAOMI_ORDER {
                 r.u8(T(t), 1);
+            }
+            if x.guest {
+                r.u8(T(cams::tag::XIAOMI_GUEST), 1);
+                r.u8(T(cams::tag::XIAOMI_LOOSE), x.loose as u8);
             }
         }
         // Where to look.

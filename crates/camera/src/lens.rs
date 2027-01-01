@@ -256,13 +256,9 @@ pub fn ways(doors: usize, xiaomi: (bool, bool), steady: bool, best: &str) -> Vec
 pub enum Show {
     /// As pictures for the processor: what this app does everywhere else.
     Plain,
-    /// The same, but marked as meant for the screen as well.
-    Screen,
     /// One in the maker's own layout only for the screen, which nobody looks at, and a plain one
     /// next to it. So do the makers' apps, with one of the two for finding faces and scenes.
     Both,
-    /// Only the first of the two: for [`doubts`].
-    Blind,
 }
 /// What is asked for on top of a [`Way`] to get every photosite of a sensor.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -272,43 +268,45 @@ pub struct Whole {
     pub show: Show,
     /// The picture comes without compression, and becomes a JPEG here.
     pub loose: bool,
+    /// Says that this is not the maker's app, so that the picture comes through the session itself.
+    pub guest: bool,
 }
 /// A mark on the buffers: for computing on the graphics chip. Android moves a size it was not told
 /// about to the nearest it knows, unless it is meant for something that cannot do with another.
 pub const COMPUTE: u64 = 1 << 20;
-/// Xiaomi's "StreamConfigModeUltraPixelPhotography", which its camera app uses for 50 megapixels,
-/// and its kind for a single lens at the usual size.
-const XIAOMI_WHOLE: i32 = 0x80f3;
-const XIAOMI_ONE: i32 = 0x8005;
+/// Xiaomi's kinds of session as an app has to ask for them, "VendorOpMode" in the phone's
+/// mivivendorstreamconfig.json: "SuperHD", with which its camera app takes 50 megapixels, the same
+/// with settings by hand, and "Single" for one lens at the usual size. Those next to them in that
+/// file, 0x80f3 and 0x8005, are only for the driver itself: asked for with the first, it passes
+/// everything on to the chip's own driver, which has no such size; the second makes it crash.
+const XIAOMI_WHOLE: i32 = 0x9004;
+const XIAOMI_HAND: i32 = 0x9007;
+const XIAOMI_ONE: i32 = 0x9005;
 const XIAOMI_APP: &str = "com.android.camera\0";
 /// Its number, the app's name, kind of session: the likeliest first.
 type Asked = (Option<i32>, Option<&'static str>, i32);
 const AS_XIAOMI: Asked = (Some(XIAOMI_WHOLE), Some(XIAOMI_APP), XIAOMI_WHOLE);
+const BY_HAND: Asked = (Some(XIAOMI_HAND), Some(XIAOMI_APP), XIAOMI_HAND);
 const KIND_ONLY: Asked = (None, None, XIAOMI_WHOLE);
 const USUAL: Asked = (None, None, 0);
-/// A preview for the processor alone was refused by the phone this was made for, whatever else was
-/// asked for, so that comes last.
-const WHOLE: [(Asked, Show, bool); 16] = [
-    (AS_XIAOMI, Show::Both, false),
-    (KIND_ONLY, Show::Both, false),
-    (AS_XIAOMI, Show::Screen, false),
-    (KIND_ONLY, Show::Screen, false),
-    ((Some(XIAOMI_WHOLE), None, XIAOMI_WHOLE), Show::Both, false),
-    ((Some(XIAOMI_WHOLE), Some("com.android.camera"), XIAOMI_WHOLE), Show::Both, false),
-    (AS_XIAOMI, Show::Both, true),
-    (AS_XIAOMI, Show::Screen, true),
-    (KIND_ONLY, Show::Both, true),
-    (USUAL, Show::Both, false),
-    (USUAL, Show::Screen, false),
-    (USUAL, Show::Both, true),
-    (AS_XIAOMI, Show::Plain, false),
-    (KIND_ONLY, Show::Plain, false),
-    (AS_XIAOMI, Show::Plain, true),
-    (USUAL, Show::Plain, true),
+/// Previews, uncompressed, as a guest. Xiaomi's app always has two previews.
+const WHOLE: [(Asked, Show, bool, bool); 12] = [
+    (AS_XIAOMI, Show::Both, false, true),
+    (AS_XIAOMI, Show::Both, true, true),
+    (AS_XIAOMI, Show::Both, false, false),
+    (AS_XIAOMI, Show::Both, true, false),
+    (KIND_ONLY, Show::Both, false, true),
+    (KIND_ONLY, Show::Both, true, true),
+    (BY_HAND, Show::Both, false, true),
+    (BY_HAND, Show::Both, true, true),
+    (AS_XIAOMI, Show::Plain, false, true),
+    (AS_XIAOMI, Show::Plain, true, true),
+    (USUAL, Show::Both, false, false),
+    (USUAL, Show::Plain, true, false),
 ];
 /// The ways to every photosite through this door, as [`ways`].
 pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
-    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, loose)| (Way { door, name, usage, steady: true }, Whole { kind, show, loose })).collect();
+    let mut v: Vec<_> = WHOLE.into_iter().filter(|((u, n, _), ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|((usage, name, kind), show, loose, guest)| (Way { door, name, usage, steady: true }, Whole { kind, show, loose, guest })).collect();
     if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
         v[..=i].rotate_right(1);
     }
@@ -318,14 +316,12 @@ pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)
 /// answers only go to the log. The last part says whether there is a picture, of the usual size.
 pub fn doubts(door: usize, xiaomi: (bool, bool)) -> Vec<(&'static str, Way, Whole, bool)> {
     let way = |usage| Way { door, name: Some(XIAOMI_APP).filter(|_| xiaomi.1), usage: Some(usage).filter(|_| xiaomi.0), steady: true };
-    let w = |kind, show| Whole { kind, show, loose: false };
+    let w = |kind, show| Whole { kind, show, loose: false, guest: true };
     vec![
-        ("its 50 megapixel kind, one preview for the screen", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Blind), true),
-        ("its 50 megapixel kind, 12 megapixels", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), true),
         ("its 50 megapixel kind, only a preview", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), false),
-        ("its kind for one lens, one preview for the screen", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Blind), true),
-        ("its kind for one lens, two previews", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), true),
-        ("its kind for one lens, plain preview", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Plain), true),
+        ("its 50 megapixel kind, 12 megapixels", way(XIAOMI_WHOLE), w(XIAOMI_WHOLE, Show::Both), true),
+        ("its kind for one lens, only a preview", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), false),
+        ("its kind for one lens, 12 megapixels", way(XIAOMI_ONE), w(XIAOMI_ONE, Show::Both), true),
         ("the usual kind, two previews", Way { door, ..PLAIN }, w(0, Show::Both), true),
     ]
 }
@@ -468,14 +464,17 @@ pub(crate) mod tests {
     #[test]
     fn every_photosite_is_asked_for_in_turns() {
         let all = wholes(1, (true, true), "");
-        assert_eq!(all.len(), 16);
+        assert_eq!(all.len(), 12);
+        // What only the driver may call them: one of them stops the camera for every app.
+        let kinds: Vec<i32> = all.iter().map(|w| w.1.kind).chain(doubts(1, (true, true)).iter().map(|d| d.2.kind)).collect();
+        assert!(kinds.iter().all(|k| *k == 0 || (0x9000..0x9010).contains(k)), "{kinds:x?}");
         assert!(all.iter().all(|w| w.0.door == 1));
         // No two ask for the same.
         assert!(all.iter().enumerate().all(|(i, a)| !all[..i].contains(a)));
         // What worked before comes first, and nothing is lost.
         let best = format!("{:?}", all[4]);
         let again = wholes(1, (true, true), &best);
-        assert_eq!((again[0], again.len()), (all[4], 16));
+        assert_eq!((again[0], again.len()), (all[4], 12));
         assert_eq!(again[1], all[0]);
         // Without the maker's settings only the plain ways are left.
         assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
@@ -494,12 +493,12 @@ pub(crate) mod tests {
         let who = "android.hardware.camera2.ICameraDeviceUser";
         let (mut m, at) = message(who, &[0, 640, 1, 2, 3, 4]);
         let before = m.clone();
-        assert!(rename(&mut m, 0x80f3));
-        assert_eq!((&m[at..at + 4], &m[..at], &m[at + 4..]), (&0x80f3i32.to_le_bytes()[..], &before[..at], &before[at + 4..]));
+        assert!(rename(&mut m, 0x9004));
+        assert_eq!((&m[at..at + 4], &m[..at], &m[at + 4..]), (&0x9004i32.to_le_bytes()[..], &before[..at], &before[at + 4..]));
         // Not twice, not the end of a stream, not for somebody else, not when cut off.
         for (mut m, _) in [(m, at), message(who, &[0]), message(who, &[1, 2, 3, 4, 5, 6]), message("android.hardware.ICameraService", &[0; 9]), message(who, &[])] {
             let before = m.clone();
-            assert!(!rename(&mut m, 0x80f3));
+            assert!(!rename(&mut m, 0x9004));
             assert_eq!(m, before);
         }
         assert!(!rename(&mut [], 1));

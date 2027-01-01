@@ -145,6 +145,10 @@ pub mod tag {
     /// `xiaomi.remosaic.enabled` and `com.xiaomi.control.qcfa.isSuperRemosaic`: bring the colours of
     /// single photosites into the usual order.
     pub const XIAOMI_ORDER: [u32; 2] = [0x9100_009b, 0xf003_0001];
+    /// `com.xiaomi.camera.sdk.enabled`, for apps of others, and for those among them that take their
+    /// pictures uncompressed `com.xiaomi.sessionparams.thirdPartyYUVSnapshot`.
+    pub const XIAOMI_GUEST: u32 = 0x9101_00bb;
+    pub const XIAOMI_LOOSE: u32 = 0x9101_00ca;
     /// In results: `xiaomi.streaming.sensormode`, `xiaomi.quadraw.mode`, `xiaomi.remosaic.detected`.
     pub const XIAOMI_MODES: [u32; 3] = [0x9100_0184, 0x9100_00c9, 0x9100_0099];
     pub const FAST: u32 = T::ACAMERA_CONTROL_AE_ANTIBANDING_MODE.0 + 35;

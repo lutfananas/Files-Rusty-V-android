@@ -159,10 +159,11 @@ that app, neither code nor models.
   +21 and +10 is added. Skin and yellow that the camera painted too strong are brought nearer to what faces are
   (`still::soothe`); other colours stay.
 * **50 MP** (Photo, main lens, 1×): every photosite by itself instead of four joined. Xiaomi drivers list the size apart
-  from Android's, and want their own kind of session (0x80F3), for which the NDK has no word: `session.rs` writes it into
-  the message to the camera service. Up to 16 ways are tried, each with a test picture, and the one that worked is kept:
-  with a second preview in the maker's own layout, as its camera app has it, or with the picture uncompressed
-  (`still::packed` makes the JPEG). If none works, photos stay at 12 MP, and a few more sessions are asked for only to
+  from Android's, and want their own kind of session (0x9004, "SuperHD" in the phone's `mivivendorstreamconfig.json`; the
+  0x80F3 next to it is only for the driver itself), for which the NDK has no word: `session.rs` writes it into the message to
+  the camera service. Up to 12 ways are tried, each with a test picture, and the one that worked is kept: with a second preview
+  in the maker's own layout, as its camera app has it, or with the picture uncompressed (`still::packed` makes the JPEG). A
+  driver that crashes over one is given time to come back. If none works, photos stay at 12 MP, and a few more sessions are asked for only to
   write into the log what the driver does not like. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
   It is for good light: in the dark the merged 12 MP are cleaner.
 
