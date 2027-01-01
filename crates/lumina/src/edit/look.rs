@@ -144,7 +144,7 @@ fn lin_rgb(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 /// Back to sRGB, giving up chroma rather than clipping channels (which twists hues).
-fn from_oklab(c: [f32; 3]) -> [f32; 3] {
+pub fn from_oklab(c: [f32; 3]) -> [f32; 3] {
     let ok = |v: &[f32; 3]| v.iter().all(|x| (-0.0008..=1.0008).contains(x));
     let l = c[0].clamp(0.0, 1.0);
     let at = |k: f32| lin_rgb([l, c[1] * k, c[2] * k]);

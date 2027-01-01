@@ -56,6 +56,7 @@ pub(crate) fn tool_icon(t: Tool) -> &'static str {
         Tool::Smooth => "circle_grid_hex",
         Tool::Contrast => "circle_lefthalf_fill",
         Tool::Glide => "film",
+        Tool::Whole => "viewfinder",
         Tool::AddMe => "person_2",
     }
 }
@@ -88,6 +89,7 @@ fn tool_name(t: Tool) -> &'static str {
         Tool::Smooth => tr("NOISE", "DERAU"),
         Tool::Contrast => tr("CONTRAST", "KONTRAS"),
         Tool::Glide => "CINEMATIC PAN",
+        Tool::Whole => "50 MP",
         Tool::AddMe => "ADD ME",
     }
 }
@@ -120,8 +122,9 @@ impl App {
     fn tools(&self) -> Vec<Tool> {
         // Only for cameras that show what their sensor saw.
         let own = |t: &Tool| !matches!(t, Tool::Hdr | Tool::Motion | Tool::Iso | Tool::Shutter | Tool::Focus | Tool::Sharp | Tool::Smooth) || self.lens_now().is_some_and(|l| l.sensor.is_some());
+        let own = |t: &Tool| own(t) && (*t != Tool::Whole || self.whole || !self.front && self.lenses.iter().any(|l| !l.front && l.whole.is_some()));
         let v = match self.mode {
-            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Vivid, Tool::Styles, Tool::Motion, Tool::AddMe, Tool::Depth, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
+            Mode::Photo => vec![Tool::Flash, Tool::Hdr, Tool::Whole, Tool::Night, Tool::Live, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Vivid, Tool::Styles, Tool::Motion, Tool::AddMe, Tool::Depth, Tool::Iso, Tool::Shutter, Tool::Focus, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Aspect, Tool::Format, Tool::Grid, Tool::Level, Tool::Classic],
             Mode::Portrait => vec![Tool::Flash, Tool::Hdr, Tool::Depth, Tool::Timer, Tool::Exposure, Tool::Shadows, Tool::Warmth, Tool::Vivid, Tool::Styles, Tool::Sharp, Tool::Smooth, Tool::Contrast, Tool::Grid, Tool::Level],
             Mode::Pano => vec![Tool::Exposure, Tool::Styles, Tool::Level],
             Mode::Sphere => vec![Tool::Exposure, Tool::Level],
@@ -133,6 +136,9 @@ impl App {
     /// "12" for 12 megapixels.
     fn pixels(&self, i: usize) -> String {
         let of = |s: &(u32, u32)| format!("{:.0}", (s.0 as f32 * s.1 as f32 / 1e6).round());
+        if let Some(s) = self.lens_now().and_then(|l| l.whole).filter(|_| self.whole && i == self.prefs.photo) {
+            return of(&s);
+        }
         self.lens_now().and_then(|l| l.photos.get(i.min(l.photos.len().saturating_sub(1)))).map_or(String::new(), of)
     }
     fn lit(&self, t: Tool) -> bool {
@@ -164,6 +170,7 @@ impl App {
             Tool::Smooth => p.smooth != 0.0,
             Tool::Contrast => p.contrast != 0.0,
             Tool::Glide => self.glide,
+            Tool::Whole => self.whole,
             Tool::AddMe => self.add != Add::Off,
             _ => false,
         }
@@ -288,6 +295,7 @@ impl App {
                     self.slash(x, y, size, c);
                 }
             }
+            Tool::Whole => self.word("50", x, y, size * 0.72, 700, c),
             Tool::Shadows | Tool::Warmth | Tool::Vivid | Tool::Sharp | Tool::Smooth | Tool::Contrast if self.lit(t) => {
                 let v = *self.value(t);
                 self.word(&format!("{:+.0}", v * 100.0), x, y, size * 0.56, 600, c);

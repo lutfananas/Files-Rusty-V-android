@@ -81,6 +81,9 @@ impl Rig for Fake {
             s.dark = 9;
             s.pipe.clear();
         }
+        if w.whole && s.want.as_ref().is_none_or(|o| !o.whole) {
+            s.events.push(Event::Whole(true));
+        }
         s.want = Some(w.clone());
     }
     fn send(&mut self, c: Cmd) {
@@ -90,7 +93,8 @@ impl Rig for Fake {
                 let t = s.time;
                 s.heard.push(('p', t));
                 s.events.push(Event::Exposed);
-                let i = see(&s, s.want.as_ref().unwrap().zoom, 0.75, 1024);
+                let tall = if s.want.as_ref().unwrap().whole { 8192 } else { 1024 };
+                let i = see(&s, s.want.as_ref().unwrap().zoom, 0.75, tall);
                 let j = lumina::meta::jpeg(&i, 92, None).unwrap();
                 let film = s.want.as_ref().unwrap().live.then(|| (b"\0\0\0\x18ftypisom0000".to_vec(), 1));
                 s.events.push(Event::Shot(Shot { jpegs: vec![j; n as usize], film, taken: 1_798_650_902_123, ..Default::default() }));
@@ -282,7 +286,8 @@ fn lens(id: &str, front: bool, base: f32, range: (f32, f32)) -> Lens {
         close: false,
         films: vec![f(3840, 2160, 60), f(3840, 2160, 30), f(1920, 1080, 60), f(1920, 1080, 30)],
         fast: vec![f(1920, 1080, 120)],
-        photos: vec![(4096, 3072), (8192, 6144)],
+        photos: vec![(4096, 3072)],
+        whole: (!front && base == 1.0).then_some((8192, 6144)),
         steady: true,
         quick_from: base,
         sensor: Some(Sensor { size: (4096, 3072), iso: (72.0, 6400.0), seconds: (51e-6, 30.0) }),
@@ -664,6 +669,37 @@ fn main() {
         p.run(0.6);
         take(&mut p, "lifted", 0.3);
         println!("  by hand: {:?} focus {:?}", p.world.borrow().want.as_ref().unwrap().hand, p.world.borrow().want.as_ref().unwrap().focus);
+    }
+    // Every photosite: on, a photo, and off again by zooming.
+    if go("whole") {
+        p.app.act_for_tests(Act::Panel);
+        p.run(1.0);
+        p.shot("whole-panel");
+        p.app.act_for_tests(Act::Tool(Tool::Whole));
+        p.run(0.8);
+        p.app.back();
+        p.run(0.8);
+        p.shot("whole-on");
+        let asked = |p: &Phone| { let w = p.world.borrow(); let w = w.want.as_ref().unwrap(); (w.whole, w.raw, w.live, (w.ev * 10.0).round() as i32) };
+        assert_eq!(asked(&p), (true, false, false, -5));
+        let start = std::time::Instant::now();
+        p.tap(201.0, 720.0);
+        let d = loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            p.run(0.02);
+            if let Some(d) = store.0.lock().unwrap().iter().find(|(n, _)| n.ends_with(".jpg")) {
+                break d.1.clone();
+            }
+            assert!(start.elapsed().as_secs() < 60, "nothing was saved");
+        };
+        println!("  saved {:?} in {:.1} s", camera::still::size(&d), start.elapsed().as_secs_f32());
+        std::fs::write(format!("{}/whole.jpg", p.out), d).unwrap();
+        p.app.act_for_tests(Act::Panel);
+        p.run(0.6);
+        p.app.act_for_tests(Act::Choice(Tool::Motion, 1));
+        p.run(0.6);
+        p.shot("whole-off");
+        assert!(!asked(&p).0);
     }
     if go("addme") {
         p.app.act_for_tests(Act::Tool(Tool::AddMe));

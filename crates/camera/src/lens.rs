@@ -251,12 +251,63 @@ pub fn ways(doors: usize, xiaomi: (bool, bool), steady: bool, best: &str) -> Vec
     v
 }
 
+/// What is asked for on top of a [`Way`] to get every photosite of a sensor.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Whole {
+    /// The maker's own kind of session; 0 is the usual one.
+    pub kind: i32,
+    /// Further marks on the buffers. Android moves a size it was not told about to the nearest it
+    /// knows, unless they are marked as meant for something that cannot do with another size.
+    pub marks: u64,
+}
+/// Meant for computing on the graphics chip, and for an encoder of films.
+const COMPUTE: u64 = 1 << 20;
+const ENCODE: u64 = 1 << 16;
+/// Xiaomi's "StreamConfigModeUltraPixelPhotography", which its camera app uses for 50 megapixels.
+const XIAOMI_WHOLE: i32 = 0x80f3;
+/// Its number, the app's name, kind of session, marks: the likeliest first.
+const WHOLE: [(Option<i32>, Option<&str>, i32, u64); 8] = [
+    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), XIAOMI_WHOLE, COMPUTE),
+    (None, None, XIAOMI_WHOLE, COMPUTE),
+    (None, None, 0, COMPUTE),
+    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), 0, COMPUTE),
+    (Some(XIAOMI_WHOLE), Some("com.oplus.camera\0"), XIAOMI_WHOLE, COMPUTE),
+    (Some(XIAOMI_WHOLE), Some("com.android.camera\0"), XIAOMI_WHOLE, ENCODE),
+    (None, None, XIAOMI_WHOLE, ENCODE),
+    (None, None, 0, ENCODE),
+];
+/// The ways to every photosite through this door, as [`ways`].
+pub fn wholes(door: usize, xiaomi: (bool, bool), best: &str) -> Vec<(Way, Whole)> {
+    let mut v: Vec<_> = WHOLE.into_iter().filter(|(u, n, ..)| (n.is_none() || xiaomi.1) && (u.is_none() || xiaomi.0)).map(|(usage, name, kind, marks)| (Way { door, name, usage, steady: true }, Whole { kind, marks })).collect();
+    if let Some(i) = v.iter().position(|w| format!("{w:?}") == best) {
+        v[..=i].rotate_right(1);
+    }
+    v
+}
+/// Writes the kind of session into the message with which an app sets up its camera. Android has a
+/// place for it there, and lets apps fill it in, but the NDK has no word for it. `data` is the
+/// message: three numbers, the name of who it is for, and then the kind. False if it is another
+/// message, or if it does not look as expected: then nothing was changed.
+pub fn rename(data: &mut [u8], kind: i32) -> bool {
+    const WHO: &str = "android.hardware.camera2.ICameraDeviceUser";
+    let mut head: Vec<u8> = (WHO.len() as i32).to_le_bytes().to_vec();
+    head.extend(WHO.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+    head.resize(head.len().next_multiple_of(4), 0);
+    let at = 12 + head.len();
+    // What ends one stream has a 0 there too, but nothing behind it; the settings are long.
+    if data.len() < at + 20 || data[12..at] != head[..] || data[at..at + 4] != [0; 4] {
+        return false;
+    }
+    data[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+    true
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     pub fn lens(id: &str, front: bool, base: f32, range: (f32, f32)) -> Lens {
         let films = vec![Film { w: 3840, h: 2160, fps: 60 }, Film { w: 1920, h: 1080, fps: 30 }];
-        Lens { id: id.into(), front, mm: 26.0 * base, base, range, flash: true, ev: (-2.0, 2.0), raw: false, focus: true, close: false, films, fast: vec![], photos: vec![(4096, 3072)], steady: true, quick_from: range.0, sensor: None }
+        Lens { id: id.into(), front, mm: 26.0 * base, base, range, flash: true, ev: (-2.0, 2.0), raw: false, focus: true, close: false, films, fast: vec![], photos: vec![(4096, 3072)], whole: None, steady: true, quick_from: range.0, sensor: None }
     }
     #[test]
     fn two_lenses_share_the_wheel() {
@@ -368,5 +419,41 @@ pub(crate) mod tests {
         // Without a place for the name only the usages are left.
         assert_eq!(ways(1, (true, false), false, "").iter().map(|w| w.usage).collect::<Vec<_>>(), [Some(0x803c), None, Some(0x8004), Some(0x803c)]);
         assert_eq!(ways(2, (false, false), false, "").len(), 3);
+    }
+    #[test]
+    fn every_photosite_is_asked_for_in_turns() {
+        let all = wholes(1, (true, true), "");
+        assert_eq!(all.len(), 8);
+        assert!(all.iter().all(|w| w.0.door == 1 && w.1.marks != 0));
+        // What worked before comes first, and nothing is lost.
+        let best = format!("{:?}", all[4]);
+        let again = wholes(1, (true, true), &best);
+        assert_eq!((again[0], again.len()), (all[4], 8));
+        assert_eq!(again[1], all[0]);
+        // Without the maker's settings only the plain ways are left.
+        assert!(wholes(0, (false, false), "none").iter().all(|w| w.0.name.is_none() && w.0.usage.is_none()));
+    }
+    #[test]
+    fn only_the_right_message_gets_another_kind() {
+        let message = |who: &str, rest: &[i32]| {
+            let mut v = [7i32, -1, 0x5359_5354, who.len() as i32].iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<u8>>();
+            v.extend(who.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+            v.resize(v.len().next_multiple_of(4), 0);
+            let at = v.len();
+            v.extend(rest.iter().flat_map(|n| n.to_le_bytes()));
+            (v, at)
+        };
+        let who = "android.hardware.camera2.ICameraDeviceUser";
+        let (mut m, at) = message(who, &[0, 640, 1, 2, 3, 4]);
+        let before = m.clone();
+        assert!(rename(&mut m, 0x80f3));
+        assert_eq!((&m[at..at + 4], &m[..at], &m[at + 4..]), (&0x80f3i32.to_le_bytes()[..], &before[..at], &before[at + 4..]));
+        // Not twice, not the end of a stream, not for somebody else, not when cut off.
+        for (mut m, _) in [(m, at), message(who, &[0]), message(who, &[1, 2, 3, 4, 5, 6]), message("android.hardware.ICameraService", &[0; 9]), message(who, &[])] {
+            let before = m.clone();
+            assert!(!rename(&mut m, 0x80f3));
+            assert_eq!(m, before);
+        }
+        assert!(!rename(&mut [], 1));
     }
 }

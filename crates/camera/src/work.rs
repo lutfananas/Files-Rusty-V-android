@@ -139,10 +139,14 @@ fn make(dev: &Device, store: &dyn Store, j: Job, tx: &Sender<Done>) -> Result<(I
                 store.save(r, &format!("{name}.dng"), "image/x-adobe-dng", shot.taken)?;
             }
             // Nothing to do to it: the camera's own file is the best one.
-            let one = upright(first)?;
+            let mut one = upright(first)?;
+            if one.w as f32 * one.h as f32 > 3e7 {
+                log::info!("every photosite: {}x{}, fine detail {:.2}", one.w, one.h, still::fine(&one));
+            }
             let (w, h) = (one.w as f32, one.h as f32);
             let same = (w.min(h) / w.max(h) - cut.aspect.min(1.0 / cut.aspect)).abs() < 0.01;
-            if alone && !night && same && recipe.plain_colors() && recipe.blur == 0.0 {
+            let calmed = !night && still::soothe(&mut one);
+            if alone && !night && !calmed && same && recipe.plain_colors() && recipe.blur == 0.0 {
                 let data = match &shot.film {
                     Some((f, us)) => lumina::hdr::attach(first, f, *us)?,
                     None => first.clone(),

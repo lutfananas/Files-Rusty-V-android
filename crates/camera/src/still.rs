@@ -313,6 +313,40 @@ pub fn cut(img: Image, c: Cut) -> Image {
     }
     img.crop((img.w - cw) / 2, (img.h - ch) / 2, cw, ch)
 }
+/// Cameras like to paint skin and everything else between orange and yellow far too strong,
+/// most of all where light comes back from a yellow wall. Only what is stronger than faces are is
+/// brought nearer to them; other colours, and brightness, stay. False if there was nothing to do.
+pub fn soothe(img: &mut Image) -> bool {
+    use lumina::edit::look::{from_oklab, oklab};
+    const FACE: f32 = 0.075;
+    let step = |a: f32, b: f32, x: f32| { let t = ((x - a) / (b - a)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+    let calm = move |p: &[u8]| -> Option<[u8; 3]> {
+        if (p[0] as i32) < p[2] as i32 + 24 {
+            return None;
+        }
+        let o = oklab([p[0], p[1], p[2]].map(|v| v as f32 / 255.0));
+        let (c, hue) = (o[1].hypot(o[2]), o[2].atan2(o[1]));
+        let much = step(0.45, 0.8, hue) * (1.0 - step(1.75, 2.05, hue));
+        if much <= 0.0 || c <= FACE * 0.6 {
+            return None;
+        }
+        let to = c - (c - FACE).max(0.0) * much * 0.55;
+        // Yellow faces turn a little towards red as well.
+        let hue = hue - 0.12 * much * step(1.0, 1.25, hue) * step(FACE * 0.6, FACE * 1.4, c);
+        Some(from_oklab([o[0], to * hue.cos(), to * hue.sin()]).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
+    };
+    let far = |p: &&[u8]| calm(p).is_some_and(|n| n.iter().zip(*p).any(|(a, b)| a.abs_diff(*b) > 12));
+    let all = (img.px.len() / (4 * 97)).max(1);
+    if img.px.chunks_exact(4).step_by(97).filter(far).count() * 200 < all {
+        return false;
+    }
+    img.px.par_chunks_exact_mut(4).with_min_len(4096).for_each(|p| {
+        if let Some(n) = calm(p) {
+            p[..3].copy_from_slice(&n);
+        }
+    });
+    true
+}
 /// Style and lens blur, on the graphics chip.
 pub fn develop(d: &Device, img: Image, r: &Recipe) -> anyhow::Result<Image> {
     if r.plain_colors() && r.blur == 0.0 {
@@ -342,6 +376,38 @@ pub fn flipped(d: &[u8]) -> Option<Vec<u8>> {
     }
     let i = lumina::hdr::turned(lumina::meta::unjpeg(d).ok()?, 2);
     lumina::meta::jpeg(&i, 97, lumina::meta::exif_for_copy(d).as_deref()).ok()
+}
+/// Width and height of a JPEG file, by its head.
+pub fn size(d: &[u8]) -> Option<(u32, u32)> {
+    let mut p = 2;
+    while d.get(p)? == &0xFF {
+        let m = *d.get(p + 1)?;
+        let two = |q: usize| Some(u16::from_be_bytes([*d.get(q)?, *d.get(q + 1)?]) as u32);
+        if matches!(m, 0xC0..=0xCF) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
+            return Some((two(p + 7)?, two(p + 5)?));
+        }
+        p += 2 + two(p + 2)? as usize;
+    }
+    None
+}
+/// How much of what the finest lines of a picture can hold is there, compared with lines twice as
+/// wide: next to nothing where a smaller picture was only blown up.
+pub fn fine(i: &Image) -> f32 {
+    let (w, h) = (i.w as usize, i.h as usize);
+    let (n, m) = (w.min(1024), h.min(1024));
+    if n < 16 || m < 16 {
+        return 0.0;
+    }
+    let g = |x: usize, y: usize| i.px[(y * w + x) * 4 + 1] as f32;
+    let (x0, y0) = ((w - n) / 2, (h - m) / 2);
+    let (mut a, mut b) = (0.0f64, 0.0f64);
+    for y in y0..y0 + m {
+        for x in x0 + 4..x0 + n - 4 {
+            let bend = |d: usize| (g(x, y) - (g(x - d, y) + g(x + d, y)) / 2.0).powi(2) as f64;
+            (a, b) = (a + bend(1), b + bend(2));
+        }
+    }
+    if b > 0.0 { (a / b) as f32 } else { 0.0 }
 }
 /// Where the orientation's two bytes stand in the file, and whether the lower one is first.
 fn note(d: &[u8]) -> Option<(usize, bool)> {
@@ -460,6 +526,32 @@ mod tests {
         assert_eq!(c(i(300, 400), 1.0, 1.0), (300, 300));
         assert_eq!(c(i(400, 300), 9.0 / 16.0, 1.0), (400, 225));
         assert_eq!(c(i(300, 400), 0.75, 2.0), (150, 200));
+    }
+    #[test]
+    fn faces_are_not_yellow_and_the_rest_stays() {
+        let one = |c: [u8; 3]| { let mut i = Image { w: 32, h: 32, px: [c[0], c[1], c[2], 255].repeat(1024) }; let did = soothe(&mut i); (did, [i.px[0], i.px[1], i.px[2]]) };
+        // Foreheads as a phone painted them: blue comes back, brightness stays.
+        for c in [[190, 133, 52], [151, 94, 41], [199, 129, 4]] {
+            let (did, n) = one(c);
+            let light = |c: [u8; 3]| c[0] as f32 * 0.21 + c[1] as f32 * 0.72 + c[2] as f32 * 0.07;
+            assert!(did && n[2] > c[2] + 12 && n[0] < c[0], "{c:?} {n:?}");
+            assert!((light(n) - light(c)).abs() < 8.0, "{c:?} {n:?}");
+        }
+        // Good skin, white, sky, leaves and a red flower.
+        for c in [[224, 184, 160], [240, 240, 236], [90, 150, 220], [70, 130, 50], [200, 30, 60]] {
+            assert_eq!(one(c), (false, c));
+        }
+    }
+    #[test]
+    fn the_size_and_the_detail_of_a_file_are_known() {
+        let t = town(640, 480, 0, 0);
+        let d = lumina::meta::jpeg(&t, 95, None).unwrap();
+        assert_eq!((size(&d), size(&d[..20]), size(b"")), (Some((640, 480)), None, None));
+        // Blown up to twice the size there is nothing new in it.
+        let noise = Image { w: 256, h: 256, px: (0..65536u32).flat_map(|i| [(i.wrapping_mul(2654435761) >> 25) as u8; 4]).collect() };
+        let at = |x: usize, y: usize| noise.px[(y.min(255) * 256 + x.min(255)) * 4] as u32;
+        let big = Image { w: 512, h: 512, px: (0..512 * 512).flat_map(|i| { let (x, y) = (i % 512, i / 512); [((at(x / 2, y / 2) + at(x.div_ceil(2), y / 2)) / 2) as u8; 4] }).collect() };
+        assert!(fine(&noise) > 0.6 && fine(&big) < 0.35, "{} {}", fine(&noise), fine(&big));
     }
     #[test]
     fn a_mirrored_file_is_a_mirrored_picture() {

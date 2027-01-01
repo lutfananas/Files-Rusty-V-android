@@ -61,6 +61,9 @@ pub struct Lens {
     pub fast: Vec<Film>,
     /// Pictures of 4:3, largest first.
     pub photos: Vec<(u32, u32)>,
+    /// The picture of every single photosite, where the sensor usually joins four into one. Only
+    /// some phones let apps have it, which shows when it is tried.
+    pub whole: Option<(u32, u32)>,
     pub steady: bool,
     /// Least zoom for films above 30 pictures a second: often only the main lens is that quick.
     pub quick_from: f32,
@@ -91,6 +94,8 @@ pub struct Want {
     pub film: Film,
     /// Which of the lens's picture sizes.
     pub photo: usize,
+    /// Every single photosite instead: [`Lens::whole`].
+    pub whole: bool,
     /// The sensor's own pictures as well: `keep` as files, else only for the making of better ones.
     pub raw: bool,
     pub keep: bool,
@@ -207,6 +212,8 @@ pub enum Event {
     Recording,
     /// The finished film: its address and a picture of it.
     Filmed(Option<String>),
+    /// Whether photos of every photosite can be had after all.
+    Whole(bool),
     /// What went wrong, for people.
     Trouble(String),
 }

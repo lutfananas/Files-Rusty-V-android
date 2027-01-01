@@ -138,6 +138,15 @@ pub mod tag {
     pub const XIAOMI_USAGE: u32 = 0x9101_00c5;
     /// `com.xiaomi.sessionparams.clientName`: the app it does so for.
     pub const XIAOMI_NAME: u32 = 0x9101_00c7;
+    /// `com.xiaomi.scaler.availableSuperResolutionStreamConfigurations`: format, width, height and
+    /// direction of pictures with every photosite, and whether its sensor joins four into one.
+    pub const XIAOMI_WHOLE: u32 = 0x9101_0039;
+    pub const XIAOMI_JOINS: u32 = 0x9101_0037;
+    /// `xiaomi.remosaic.enabled` and `com.xiaomi.control.qcfa.isSuperRemosaic`: bring the colours of
+    /// single photosites into the usual order.
+    pub const XIAOMI_ORDER: [u32; 2] = [0x9100_009b, 0xf003_0001];
+    /// In results: `xiaomi.streaming.sensormode`, `xiaomi.quadraw.mode`, `xiaomi.remosaic.detected`.
+    pub const XIAOMI_MODES: [u32; 3] = [0x9100_0184, 0x9100_00c9, 0x9100_0099];
     pub const FAST: u32 = T::ACAMERA_CONTROL_AE_ANTIBANDING_MODE.0 + 35;
     macro_rules! tags { ($($n:ident = $t:ident),* $(,)?) => { $(pub const $n: u32 = T::$t.0;)* } }
     tags! {
@@ -199,6 +208,8 @@ pub struct Cam {
     pub xiaomi: bool,
     /// Whether the name of the app is.
     pub named: bool,
+    /// The JPEG of every photosite. Xiaomi lists it apart from the usual sizes.
+    pub whole: Option<(i32, i32)>,
     pub ev: (i32, i32, f32),
     pub af: Vec<i32>,
     pub iso: (i32, i32),
@@ -222,6 +233,10 @@ impl Cam {
         let z = m.f32s(tag::ZOOMS);
         let (s, d) = (m.i64s(tag::SHUTTER), m.i64s(tag::SHORTEST));
         let (e, r) = (pair(m.i32s(tag::EV)), m.i32s(tag::REGIONS));
+        // 33 is how the system itself calls JPEG.
+        let most = |v: Vec<i32>| v.chunks_exact(4).filter(|c| c[0] == 33 && c[3] == 0).map(|c| (c[1], c[2])).max_by_key(|s| s.0 as i64 * s.1 as i64);
+        let usual = m.i32s(tag::STREAMS).chunks_exact(4).filter(|c| c[0] == JPEG && c[3] == 0).map(|c| c[1] as i64 * c[2] as i64).max().unwrap_or(0);
+        let whole = most(m.i32s(tag::XIAOMI_WHOLE)).filter(|s| m.int(tag::XIAOMI_JOINS) == Some(1) && s.0 as i64 * s.1 as i64 > usual * 2);
         let physical = match m.get(tag::PHYSICAL) {
             Some(Val::U8(v)) => v.split(|c| *c == 0).filter(|p| !p.is_empty()).map(|p| String::from_utf8_lossy(p).into_owned()).collect(),
             _ => vec![],
@@ -249,6 +264,7 @@ impl Cam {
             sixty: m.i32s(tag::SESSION_KEYS).contains(&(tag::MTK_SIXTY as i32)).then(|| m.i32s(tag::MTK_SIXTY_SIZES)),
             xiaomi: m.i32s(tag::SESSION_KEYS).contains(&(tag::XIAOMI_USAGE as i32)),
             named: m.i32s(tag::SESSION_KEYS).contains(&(tag::XIAOMI_NAME as i32)),
+            whole,
             ev: (e.0, e.1, f(tag::EV_STEP)),
             af: m.i32s(tag::AF),
             iso: pair(m.i32s(tag::ISO)),

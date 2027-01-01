@@ -155,6 +155,14 @@ that app, neither code nor models.
 * `both.rs` finds how the second photo of Add Me lies on the first (squares that look alike, then the plane-to-plane
   map most of them agree on), looks for what differs, and takes from the second whatever stands out of its
   background there.
+* Pictures the camera makes itself (HDR+ off, 50 MP) have about that much colour already, so there only what differs from
+  +21 and +10 is added. Skin and yellow that the camera painted too strong are brought nearer to what faces are
+  (`still::soothe`); other colours stay.
+* **50 MP** (Photo, main lens, 1×): every photosite by itself instead of four joined. Xiaomi drivers list the size apart
+  from Android's, and want their own kind of session (0x80F3), for which the NDK has no word: `session.rs` writes it into
+  the message to the camera service. Several ways are tried, each with a test picture, and the one that worked is kept;
+  if none does, photos stay at 12 MP. Taken half a stop darker and lifted afterwards, as bright places burn out sooner.
+  It is for good light: in the dark the merged 12 MP are cleaner.
 
 `config.rs` reads configs of GCam ports, which are Android settings files: a value for every lens in every profile.
 Settings with a counterpart here are translated: sharpness, noise, chroma noise, contrast curve, black point,

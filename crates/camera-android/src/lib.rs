@@ -3,6 +3,7 @@
 mod clock;
 mod engine;
 mod phone;
+mod session;
 mod tape;
 
 use camera::App;

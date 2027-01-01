@@ -53,6 +53,8 @@ pub enum Tool {
     Vivid,
     /// A slow, calm sweep over a place, at half the speed.
     Glide,
+    /// Every photosite by itself: 50 megapixels instead of 12.
+    Whole,
     /// Two photos by two people become one of all.
     AddMe,
 }
@@ -124,6 +126,13 @@ impl Prefs {
         Some(p)
     }
 }
+/// How strong and how warm photos made of raw ones are at first. The camera's own pictures, and so
+/// the preview, have about as much of both already: there only what the owner changed is added.
+const VIVID: f32 = 0.21;
+const WARM: f32 = 0.10;
+/// Every photosite by itself has little room for bright places, so these photos are taken this many
+/// stops darker, and made brighter again afterwards.
+const ROOM: f32 = 0.5;
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
@@ -157,8 +166,8 @@ impl Default for Prefs {
             sharp: 0.0,
             smooth: 0.0,
             contrast: 0.0,
-            vivid: 0.21,
-            warm: 0.10,
+            vivid: VIVID,
+            warm: WARM,
             config: String::new(),
             profile: None,
             sensor: false,
@@ -380,6 +389,8 @@ pub struct App {
     /// For the next photos: 0 as always, 1 traces of what moves, 2 the phone follows something,
     /// 3 the sky at night.
     pub(crate) motion: u8,
+    /// Every photosite by itself is wished for; see [`App::whole_on`].
+    pub(crate) whole: bool,
     /// How fast the view moves, in heights a second, and since when it stands still.
     drift: f32,
     rest: f64,
@@ -523,6 +534,7 @@ impl App {
             glide: false,
             add: Add::Off,
             motion: 0,
+            whole: false,
             drift: 0.0,
             rest: 0.0,
             pull: [0.0; 3],
@@ -629,9 +641,22 @@ impl App {
         let Some(l) = self.lens_now() else { return vec![] };
         if self.mode == Mode::SloMo && !l.fast.is_empty() { l.fast.clone() } else { l.films.clone() }
     }
+    /// Whether the camera is to give every photosite by itself. It opens anew for that, so not
+    /// while the zoom is on its way.
+    pub(crate) fn whole_on(&self) -> bool {
+        self.whole && self.mode == Mode::Photo && (self.zoom.now() - 1.0).abs() < 0.01 && self.lens_now().is_some_and(|l| l.whole.is_some())
+    }
+    fn set_whole(&mut self, on: bool) {
+        self.whole = on;
+        if on {
+            (self.motion, self.add) = (0, Add::Off);
+            self.zoom.go(1.0);
+        }
+        self.veil_on();
+    }
     /// Whether what the sensor saw is saved as well.
     fn keeps(&self) -> bool {
-        self.prefs.raw && self.mode == Mode::Photo && self.lens_now().is_some_and(|l| l.raw)
+        self.prefs.raw && !self.whole && self.mode == Mode::Photo && self.lens_now().is_some_and(|l| l.raw)
     }
     fn want(&self) -> Want {
         let film = self.film();
@@ -645,12 +670,13 @@ impl App {
             mode: self.mode,
             film: if self.mode == Mode::TimeLapse { Film { fps: 30, ..film } } else { film },
             photo: self.prefs.photo,
+            whole: self.whole_on(),
             raw: self.many() || self.keeps(),
             keep: self.keeps(),
-            live: self.prefs.live && self.mode == Mode::Photo,
+            live: self.prefs.live && self.mode == Mode::Photo && !self.whole,
             steady: self.prefs.steady || self.glides(),
             zoom,
-            ev: self.ev,
+            ev: self.ev - if self.whole_on() { ROOM } else { 0.0 },
             flash: if self.night() > 0 { Flash::Off } else { self.prefs.flash },
             torch: self.torch && self.mode.films(),
             point: self.focus.as_ref().map(|f| { let p = self.picture; (((f.x - p.x) / p.w.max(1.0)).clamp(0.0, 1.0), ((f.y - p.y) / p.h.max(1.0)).clamp(0.0, 1.0), f.n) }),
@@ -671,7 +697,7 @@ impl App {
     pub(crate) fn night(&self) -> u32 {
         let l = self.rig.light();
         let dark = l.iso * l.seconds;
-        if self.mode != Mode::Photo || self.by_hand().is_some() || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
+        if self.mode != Mode::Photo || self.whole || self.by_hand().is_some() || !self.prefs.night || self.prefs.flash == Flash::On || dark < 60.0 { 0 } else if dark < 130.0 { 5 } else { 8 }
     }
     /// The exposures the next photo is made of, when it is made of raw ones.
     pub(crate) fn series(&self) -> Option<Series> {
@@ -759,7 +785,7 @@ impl App {
     pub(crate) fn many(&self) -> bool {
         let Some(l) = self.lens_now() else { return false };
         let px = |s: &(u32, u32)| s.0 as f32 * s.1 as f32;
-        matches!(self.mode, Mode::Photo | Mode::Portrait) && self.prefs.hdr > 0 && l.sensor.is_some_and(|s| l.photos.get(self.prefs.photo.min(l.photos.len().saturating_sub(1))).is_none_or(|p| px(p) < px(&s.size) * 1.2))
+        matches!(self.mode, Mode::Photo | Mode::Portrait) && !self.whole && self.prefs.hdr > 0 && l.sensor.is_some_and(|s| l.photos.get(self.prefs.photo.min(l.photos.len().saturating_sub(1))).is_none_or(|p| px(p) < px(&s.size) * 1.2))
     }
     pub(crate) fn recipe(&self) -> Recipe {
         let p = &self.prefs;
@@ -777,10 +803,15 @@ impl App {
             set(Adj::Shadows, (self.shadows + t.shadows) * 0.6);
             // A sphere is put together without them.
             let taste = (self.mode != Mode::Sphere) as u8 as f32;
-            set(Adj::Warmth, p.warm * taste + t.warm);
+            set(Adj::Warmth, (p.warm - WARM) * taste + t.warm);
             set(Adj::Contrast, (p.contrast + t.contrast) * 0.5 + (t.steep - 1.0) * 0.5 + (t.deep - 1.0) * 0.15);
             set(Adj::Brightness, t.bright * 0.3 + t.add - (t.gamma - 1.0) * 0.4);
-            set(Adj::Saturation, t.strong - 1.0 + p.vivid * taste);
+            set(Adj::Saturation, t.strong - 1.0 + (p.vivid - VIVID) * taste);
+            if self.whole_on() {
+                // 1.6 stops are the whole way of this one.
+                set(Adj::Exposure, ROOM / 1.6);
+                set(Adj::Highlights, -0.25);
+            }
         }
         r
     }
@@ -931,6 +962,12 @@ impl App {
                 self.torch = false;
             }
         }
+        // Only the main lens has it, and only as it is. Whoever zooms wants something else.
+        if self.whole && (self.mode != Mode::Photo || self.front || (self.zoom.goal() - 1.0).abs() > 0.02 || self.motion != 0 || self.add != Add::Off) {
+            let zoomed = (self.zoom.goal() - 1.0).abs() > 0.02;
+            self.set_whole(false);
+            self.say(if zoomed { tr("50 MP Off: only at 1×", "50 MP Nonaktif: hanya di 1×") } else { tr("50 MP Off", "50 MP Nonaktif") });
+        }
         let w_ = self.want();
         self.rig.want(&w_);
         self.look();
@@ -1037,6 +1074,11 @@ impl App {
                     if let Some(m) = self.quick.take() {
                         self.set_mode(m);
                     }
+                }
+                Event::Whole(true) => self.say(if self.rig.light().iso > 500.0 { tr("50 MP ready. In poor light 12 MP is cleaner", "50 MP siap. Di tempat redup 12 MP lebih bersih") } else { tr("50 MP ready. Hold still", "50 MP siap. Tahan diam") }),
+                Event::Whole(false) => {
+                    self.set_whole(false);
+                    self.say(tr("This ROM's camera gives no 50 MP to apps", "Kamera ROM ini tidak memberi 50 MP ke aplikasi"));
                 }
                 Event::Trouble(t) => {
                     log::warn!("trouble: {t}");
@@ -1583,7 +1625,7 @@ impl App {
             Hand::Shutter { film, burst, locked } => {
                 if *film && dx > 60.0 {
                     *locked = true;
-                } else if !*film && !*burst && dx < -34.0 && matches!(self.mode, Mode::Photo | Mode::Portrait) {
+                } else if !*film && !*burst && !self.whole && dx < -34.0 && matches!(self.mode, Mode::Photo | Mode::Portrait) {
                     *burst = true;
                     self.fire(Cmd::Shoot(1));
                 }
@@ -1875,6 +1917,10 @@ impl App {
             Tool::Steady => p.steady = !p.steady,
             Tool::Classic => p.classic = !p.classic,
             Tool::Glide => self.glide = !self.glide,
+            Tool::Whole => {
+                let on = !self.whole;
+                self.set_whole(on);
+            }
             Tool::AddMe => self.add = if self.add == Add::Off { Add::First } else { Add::Off },
             // Depth is what the portrait mode is for.
             Tool::Depth if self.mode != Mode::Portrait => {
@@ -1895,6 +1941,9 @@ impl App {
         }
         if t == Tool::Live {
             self.say(if self.prefs.live { tr("Live On", "Live Aktif") } else { tr("Live Off", "Live Nonaktif") });
+        }
+        if t == Tool::Whole {
+            self.say(if self.whole { tr("Preparing 50 MP…", "Menyiapkan 50 MP…") } else { tr("50 MP Off", "50 MP Nonaktif") });
         }
         if t == Tool::Glide {
             self.veil_on();
