@@ -15,15 +15,18 @@ const LONGEST: Duration = Duration::from_secs(45);
 /// camera driver; Android starts it again at once. It is found by the library that reads the file.
 const HEAD: &str = r#"N="nsenter -t 1 -m --"
 $N true 2>/dev/null || N=
-drivers() { p=$(pidof camerahalserver); [ -n "$p" ] || p=$(grep -l libecoengine.so /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3); echo $p; }
+named() { pidof camerahalserver; }
+loaded() { grep -l libecoengine.so /proc/[0-9]*/maps 2>/dev/null | cut -d/ -f3; }
 restart() {
-old=$(drivers)
+drivers=named
+old=$(named)
+[ -n "$old" ] || { drivers=loaded; old=$(loaded); }
 [ -n "$old" ] || { echo "no camera driver is running"; return 1; }
 kill $old
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
 sleep 0.5
 [ $i = 6 ] && kill -9 $old 2>/dev/null
-new=$(drivers)
+new=$($drivers)
 [ -n "$new" ] && [ "$new" != "$old" ] && { echo "driver $old is $new now"; return 0; }
 done
 echo "the camera driver did not come back"
@@ -35,9 +38,11 @@ $N cat "$F""#;
 /// Takes the new text from its input. In `/dev` nothing survives a restart; if files there cannot get
 /// the label the driver needs, one in the folder for tests can.
 const LAY: &str = r#"label=$(ls -Z "$F" 2>/dev/null | cut -d' ' -f1)
-text=$(cat; echo .)
-for T in /dev/.lumina-guests /data/local/tmp/.lumina-guests; do
-printf %s "${text%.}" > $T && chmod 644 $T || continue
+I=/dev/.lumina-guests
+cat > $I || { echo "no place for it"; exit 4; }
+for T in $I /data/local/tmp/.lumina-guests; do
+[ $T = $I ] || cat $I > $T || continue
+chmod 644 $T || continue
 case "$label" in *:*) chcon "$label" $T || continue;; esac
 $N mount -o bind $T "$F" && laid=1 && break
 done
