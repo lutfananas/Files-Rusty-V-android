@@ -7,6 +7,8 @@ public final class XposedHelpers {
 
     public static Object callMethod(Object obj, String name, Object... args) { throw new UnsupportedOperationException(); }
 
+    public static Object callStaticMethod(Class<?> cls, String name, Object... args) { throw new UnsupportedOperationException(); }
+
     public static Object getObjectField(Object obj, String name) { throw new UnsupportedOperationException(); }
 
     public static Object getStaticObjectField(Class<?> cls, String name) { throw new UnsupportedOperationException(); }
