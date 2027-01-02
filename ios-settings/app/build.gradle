@@ -1,0 +1,23 @@
+plugins { id 'com.android.application' }
+
+android {
+    namespace 'id.iossettings.skin'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'id.iossettings.skin'
+        minSdk 33
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+    // A personal module: the local debug key is enough, and a release build is not debuggable.
+    buildTypes { release { signingConfig signingConfigs.debug } }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint { checkReleaseBuilds false }
+}
+
+dependencies { compileOnly project(':xposed-stubs') }
